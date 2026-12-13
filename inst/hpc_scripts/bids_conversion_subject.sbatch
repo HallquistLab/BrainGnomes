@@ -56,9 +56,11 @@ if [[ -n "${conversion_stage:-}" ]]; then
   complete_file="$stage/conversion_complete"
   mkdir -p -m 700 "$stage"
   mkdir "$stage/dataset"
-  python3 "$pkg_dir/bids_generation.py" prepare "$stage" "$loc_bids_root" "$sub_id" "${ses_id:-}"
+  if [[ $debug_pipeline -eq 0 ]]; then
+    python3 "$pkg_dir/bids_generation.py" prepare "$stage" "$loc_bids_root" "$sub_id" "${ses_id:-}"
+  fi
   loc_bids_root="$stage/dataset"
-else
+elif [[ $debug_pipeline -eq 0 ]]; then
   bg_bids_lock "$loc_bids_root" exclusive
 fi
 
@@ -115,7 +117,7 @@ else
 fi
 
 if [[ $cmd_status -eq 0 ]]; then
-  if [[ -n "${conversion_stage:-}" ]]; then
+  if [[ -n "${conversion_stage:-}" && $debug_pipeline -eq 0 ]]; then
     python3 "$pkg_dir/bids_generation.py" ready "$stage" "$sub_id" "${ses_id:-}" "$BG_ATTEMPT_ID"
   fi
   cleanup_fail_marker "$complete_file"

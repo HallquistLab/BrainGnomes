@@ -325,14 +325,16 @@ insert_tracked_job = function(sqlite_db, job_id, tracking_args = list()) {
   }
 
   if (checkmate::test_string(tracking_args$contract_id)) {
-    attempts <- read_job_submission_attempts(sqlite_db)
+    attempts <- retry_sqlite_busy(function() read_job_submission_attempts(sqlite_db))
     if (nrow(attempts) && tracking_args$contract_id %in% attempts$contract_id) {
       # Prepared external workers may bind themselves before the submitter's
       # legacy insertion helper runs. Never reset their STARTED/terminal state.
       bind_job_submission(sqlite_db, tracking_args$contract_id, job_id)
       if (!is.null(tracking_args$job_obj)) {
-        submit_tracking_query("UPDATE job_tracking SET job_obj = ? WHERE job_id = ?",
-                              sqlite_db, param = list(tracking_args$job_obj, job_id))
+        retry_sqlite_busy(function() submit_tracking_query(
+          "UPDATE job_tracking SET job_obj = ? WHERE job_id = ?",
+          sqlite_db, param = list(tracking_args$job_obj, job_id)
+        ))
       }
       return(invisible(NULL))
     }
@@ -378,7 +380,9 @@ insert_tracked_job = function(sqlite_db, job_id, tracking_args = list()) {
   }
   
   # order the tracking arguments to match the query; status is always 'QUEUED' when first added to the database
-  submit_tracking_query(str = insert_job_sql, sqlite_db = sqlite_db, param = param)
+  retry_sqlite_busy(function() submit_tracking_query(
+    str = insert_job_sql, sqlite_db = sqlite_db, param = param
+  ))
 }
 
 

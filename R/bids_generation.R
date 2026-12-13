@@ -7,6 +7,47 @@ needs_bids_gate <- function(steps) {
     any(names(steps)[steps] %in% c("mriqc", "fmriprep", "aroma", "postprocess", "extract_rois"))
 }
 
+#' Verify Python runtime required by cohort BIDS publication
+#'
+#' Checks that `python3` is available on `PATH` and meets the minimum version
+#' required by `inst/bids_generation.py`.
+#'
+#' @param min_version Character scalar minimum Python version (default `"3.9"`).
+#' @return Detected Python version string, invisibly. Errors if `python3` is
+#'   missing, cannot run, or is older than `min_version`.
+#' @noRd
+check_cohort_python_runtime <- function(min_version = "3.9") {
+  py <- unname(Sys.which("python3"))
+  if (!nzchar(py)) {
+    stop("Cohort BIDS publication requires python3 (>= ", min_version, ") on PATH.", call. = FALSE)
+  }
+  out <- suppressWarnings(tryCatch(
+    system2(
+      py,
+      c("-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')"),
+      stdout = TRUE, stderr = TRUE
+    ),
+    error = function(e) structure(conditionMessage(e), status = 1L)
+  ))
+  status <- attr(out, "status")
+  version <- if (length(out) >= 1L) trimws(out[[1L]]) else ""
+  if ((!is.null(status) && status != 0L) || !grepl("^[0-9]+\\.[0-9]+", version)) {
+    stop(
+      "Cohort BIDS publication could not determine python3 version (requires >= ",
+      min_version, "): ", paste(out, collapse = " "),
+      call. = FALSE
+    )
+  }
+  if (utils::compareVersion(version, min_version) < 0L) {
+    stop(
+      "Cohort BIDS publication requires python3 >= ", min_version,
+      " (found ", version, " at ", py, ").",
+      call. = FALSE
+    )
+  }
+  invisible(version)
+}
+
 #' Find the previously dispatched controller for a generation after a requeue
 #' @param db Tracking database.
 #' @param generation Run identity.
@@ -153,49 +194,67 @@ submit_bids_generation <- function(scfg, subjects, steps, sequence_id, parent_id
 run_generation_controller <- function(plan, phase) {
   scfg <- plan$scfg
   db <- scfg$metadata$sqlite_db
+  debug_mode <- isTRUE(scfg$debug)
   validation <- file.path(plan$run, "bids-validated")
   if (phase == "bids_publication") {
-    reconcile_worker_receipts(db)
-    con <- tracking_db_connect(db)
-    on.exit(DBI::dbDisconnect(con))
-    attempts <- unique(unlist(lapply(plan$units, function(u) u$attempt), use.names = FALSE))
-    if (length(attempts) && DBI::dbExistsTable(con, "job_tracking")) {
-      placeholders <- paste(rep("?", length(attempts)), collapse = ",")
-      rows <- DBI::dbGetQuery(con, paste(
-        "SELECT job_id, contract_id, unit_key, job_role, scheduler, status FROM job_tracking",
-        "WHERE contract_id IN (", placeholders, ")"
-      ), params = as.list(attempts))
-      pending <- rows[is.na(rows$status) | rows$status %in% c("STARTED", "QUEUED", "UNKNOWN"), , drop = FALSE]
-      if (nrow(pending)) {
-        reconcile_tracked_jobs(db, dry_run = FALSE, jobs = pending)
+    if (debug_mode) {
+      # Debug runs must never mutate canonical BIDS or write completion markers.
+      message("Running bids_publication in debug mode; skipping canonical BIDS publication.")
+      eligible <- unique(as.character(plan$subjects$sub_id))
+      eligible <- eligible[!is.na(eligible) & nzchar(eligible)]
+      write_json_atomic(list(
+        generation = plan$generation,
+        dataset = plan$root,
+        eligible = I(eligible),
+        rejected = setNames(list(), character()),
+        debug = TRUE
+      ), file.path(plan$run, "publication.json"))
+    } else {
+      reconcile_worker_receipts(db)
+      con <- tracking_db_connect(db)
+      on.exit(DBI::dbDisconnect(con))
+      attempts <- unique(unlist(lapply(plan$units, function(u) u$attempt), use.names = FALSE))
+      if (length(attempts) && DBI::dbExistsTable(con, "job_tracking")) {
+        placeholders <- paste(rep("?", length(attempts)), collapse = ",")
+        rows <- DBI::dbGetQuery(con, paste(
+          "SELECT job_id, contract_id, unit_key, job_role, scheduler, status FROM job_tracking",
+          "WHERE contract_id IN (", placeholders, ")"
+        ), params = as.list(attempts))
+        pending <- rows[is.na(rows$status) | rows$status %in% c("STARTED", "QUEUED", "UNKNOWN"), , drop = FALSE]
+        if (nrow(pending)) {
+          reconcile_tracked_jobs(db, dry_run = FALSE, jobs = pending)
+        }
       }
-    }
-    for (i in seq_along(plan$units)) {
-      unit <- plan$units[[i]]
-      if (is.null(unit$attempt)) next
-      row <- DBI::dbGetQuery(con, "SELECT status, job_manifest_path FROM job_tracking WHERE contract_id=?",
-        params = list(unit$attempt))
-      if (!nrow(row) || !identical(row$status[[1L]], "COMPLETED")) next
-      instance <- if (DBI::dbExistsTable(con, "worker_events")) DBI::dbGetQuery(con, paste(
-        "SELECT instance FROM worker_events WHERE contract=? AND kind!='ACK'",
-        "ORDER BY restart DESC, instance DESC LIMIT 1"), params = list(unit$attempt))$instance
-      if (!length(instance)) {
-        executions <- list.dirs(file.path(plan$stage, unit$attempt), recursive = FALSE, full.names = FALSE)
-        if (length(executions) != 1L) next
-        instance <- executions
+      for (i in seq_along(plan$units)) {
+        unit <- plan$units[[i]]
+        if (is.null(unit$attempt)) next
+        row <- DBI::dbGetQuery(con, "SELECT status, job_manifest_path FROM job_tracking WHERE contract_id=?",
+          params = list(unit$attempt))
+        if (!nrow(row) || !identical(row$status[[1L]], "COMPLETED")) next
+        instance <- if (DBI::dbExistsTable(con, "worker_events")) DBI::dbGetQuery(con, paste(
+          "SELECT instance FROM worker_events WHERE contract=? AND kind!='ACK'",
+          "ORDER BY restart DESC, instance DESC LIMIT 1"), params = list(unit$attempt))$instance
+        if (!length(instance)) {
+          executions <- list.dirs(file.path(plan$stage, unit$attempt), recursive = FALSE, full.names = FALSE)
+          if (length(executions) != 1L) next
+          instance <- executions
+        }
+        plan$units[[i]]$successful <- TRUE
+        plan$units[[i]]$stage <- file.path(plan$stage, unit$attempt, instance)
       }
-      plan$units[[i]]$successful <- TRUE
-      plan$units[[i]]$stage <- file.path(plan$stage, unit$attempt, instance)
+      input <- file.path(plan$run, "publish-input.json")
+      jsonlite::write_json(list(root = plan$root, generation = plan$generation,
+        overwrite = isTRUE(scfg$bids_conversion$overwrite), gated = plan$gated, units = plan$units), input, auto_unbox = TRUE)
+      tool <- system.file("bids_generation.py", package = "BrainGnomes")
+      status <- system2("python3", c(shQuote(tool), "publish", shQuote(input)))
+      if (status != 0L) stop("BIDS publication failed. See publisher log and journal.")
     }
-    input <- file.path(plan$run, "publish-input.json")
-    jsonlite::write_json(list(root = plan$root, generation = plan$generation,
-      overwrite = isTRUE(scfg$bids_conversion$overwrite), gated = plan$gated, units = plan$units), input, auto_unbox = TRUE)
-    tool <- system.file("bids_generation.py", package = "BrainGnomes")
-    status <- system2("python3", c(shQuote(tool), "publish", shQuote(input)))
-    if (status != 0L) stop("BIDS publication failed. See publisher log and journal.")
   }
   result <- jsonlite::read_json(file.path(plan$run, "publication.json"), simplifyVector = TRUE)
   if (!identical(result$generation, plan$generation)) stop("Unexpected BIDS generation")
+  if (!debug_mode && isTRUE(result$debug)) {
+    stop("Debug publication cannot authorize non-debug generation ", plan$generation)
+  }
   if (length(result$rejected)) warning("BIDS inputs quarantined for sub-",
     paste(names(result$rejected), collapse = ", sub-"), ". See publication.json.", call. = FALSE)
   if (!length(result$eligible)) stop("No selected participants were eligible for publication")
@@ -214,8 +273,12 @@ run_generation_controller <- function(plan, phase) {
     }
     submit_generation_controller(plan, "bids_release", as.character(validator))
   } else if (phase == "bids_release") {
-    if (!file.exists(validation) || !identical(readLines(validation), plan$generation)) {
-      stop("Validation did not authorize generation ", plan$generation)
+    if (!debug_mode) {
+      if (!file.exists(validation) || !identical(readLines(validation), plan$generation)) {
+        stop("Validation did not authorize generation ", plan$generation)
+      }
+    } else if (!isTRUE(result$debug)) {
+      stop("Debug release requires a debug publication record for generation ", plan$generation)
     }
     validator <- generation_allocation(db, plan$generation, "bids_validation")
     if (is.null(validator) || !identical(get_tracked_job_status(validator, sqlite_db = db)$status, "COMPLETED")) {

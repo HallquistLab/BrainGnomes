@@ -276,9 +276,22 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     'case "$bg_task_id" in *[!0-9a-zA-Z_-]*) bg_task_id=unknown;; esac',
     paste0("export BG_RECEIPT_DIR=", shQuote(receipts)),
     'export BG_TASK_ID="$bg_task_id"',
-    'export BG_EXECUTION="$(date -u +%s%N)-$$-${RANDOM}"',
     'export BG_RESTART=0',
     if (scheduler == "sbatch") 'BG_RESTART="${SLURM_RESTART_COUNT:-0}"',
+    if (scheduler == "qsub") c(
+      # PBS/TORQUE lacks a standard restart counter; claim a monotonic per-task
+      # sequence slot in the receipt spool so requeues survive cross-node clock skew.
+      'if [ -d "$BG_RECEIPT_DIR" ] && [ -w "$BG_RECEIPT_DIR" ]; then',
+      '  bg_seq=0',
+      '  while ! (set -C; : > "$BG_RECEIPT_DIR/.seq-${bg_task_id}-${bg_seq}") 2>/dev/null; do',
+      '    [ -e "$BG_RECEIPT_DIR/.seq-${bg_task_id}-${bg_seq}" ] || break',
+      '    bg_seq=$((bg_seq + 1))',
+      '    [ "$bg_seq" -lt 1000 ] || break',
+      '  done',
+      '  BG_RESTART="$bg_seq"',
+      'fi'
+    ),
+    'export BG_EXECUTION="$(date -u +%s%N)-${BG_RESTART}-$$-${RANDOM}"',
     # Embed the reporter so even a damaged runtime can report bootstrap failure.
     readLines(file.path(runtime$directory, "worker_events.sh"), warn = FALSE),
     'bg_phase=BOOTSTRAP', 'bg_child=', 'bg_signal_name=-',

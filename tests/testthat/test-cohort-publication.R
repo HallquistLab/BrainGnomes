@@ -239,3 +239,199 @@ test_that("generation controller records scheduler metadata and batches pending 
   expect_length(reconcile_calls, 1L)
   expect_equal(nrow(reconcile_calls[[1L]]), 2L)
 })
+
+test_that("debug mode works end-to-end under cohort_publication without mutating BIDS or authorizing real runs", {
+  skip_on_os("windows")
+  skip_if(Sys.which("bash") == "")
+  root <- withr::local_tempdir()
+  bids_dir <- file.path(root, "bids")
+  dicom_dir <- file.path(root, "dicoms", "sub-01")
+  stage_dir <- file.path(root, "stage")
+  run_dir <- file.path(root, "runs", "dbg1")
+  dir.create(bids_dir, recursive = TRUE)
+  dir.create(dicom_dir, recursive = TRUE)
+  dir.create(stage_dir, recursive = TRUE)
+  dir.create(run_dir, recursive = TRUE)
+  container <- file.path(root, "heudiconv.sif")
+  heuristic <- file.path(root, "heuristic.py")
+  validator <- file.path(root, "bids-validator")
+  writeLines("img", container)
+  writeLines("# heuristic", heuristic)
+  writeLines(c("#!/bin/sh", "exit 0"), validator)
+  Sys.chmod(validator, "0755")
+
+  pkg_dir <- system.file(package = "BrainGnomes")
+  if (dir.exists(file.path(pkg_dir, "inst"))) pkg_dir <- file.path(pkg_dir, "inst")
+  conv_script <- file.path(pkg_dir, "hpc_scripts", "bids_conversion_subject.sbatch")
+  val_script <- file.path(pkg_dir, "hpc_scripts", "bids_validation.sbatch")
+
+  # Debug cohort conversion skips prepare/ready, produces no ready.json, and exits 0.
+  conv_env <- c(
+    paste0("pkg_dir=", pkg_dir),
+    paste0("heudiconv_container=", container),
+    paste0("loc_sub_dicoms=", dicom_dir),
+    paste0("loc_bids_root=", bids_dir),
+    paste0("heudiconv_heuristic=", heuristic),
+    "sub_id=01",
+    paste0("complete_file=", file.path(root, "complete")),
+    paste0("stdout_log=", file.path(root, "conv-%j.out")),
+    paste0("stderr_log=", file.path(root, "conv-%j.err")),
+    paste0("conversion_stage=", stage_dir),
+    "BG_ATTEMPT_ID=att-dbg",
+    "BG_EXECUTION=exec-dbg",
+    "SLURM_JOB_ID=101",
+    "SLURM_MEM_PER_NODE=4096",
+    "SLURM_JOB_CPUS_PER_NODE=1",
+    "debug_pipeline=1",
+    "sqlite_db=",
+    paste0("BG_RECEIPT_DIR=", run_dir)
+  )
+  conv_res <- system2("bash", shQuote(conv_script), env = conv_env, stdout = TRUE, stderr = TRUE)
+  expect_true(is.null(attr(conv_res, "status")) || identical(attr(conv_res, "status"), 0L))
+  expect_false(file.exists(file.path(stage_dir, "att-dbg", "exec-dbg", "ready.json")))
+  expect_length(list.files(bids_dir, all.files = TRUE, no.. = TRUE), 0L)
+
+  # Debug gated bids_validation exits 0 without writing generation_evidence.
+  evidence <- file.path(run_dir, "bids-validated")
+  val_env <- c(
+    paste0("pkg_dir=", pkg_dir),
+    paste0("bids_validator=", validator),
+    paste0("bids_dir=", bids_dir),
+    paste0("stdout_log=", file.path(root, "val-%j.out")),
+    paste0("stderr_log=", file.path(root, "val-%j.err")),
+    paste0("generation_evidence=", evidence),
+    "generation_id=dbg1",
+    "SLURM_JOB_ID=102",
+    "debug_pipeline=1",
+    "sqlite_db=",
+    paste0("BG_RECEIPT_DIR=", run_dir)
+  )
+  val_res <- system2("bash", shQuote(val_script), env = val_env, stdout = TRUE, stderr = TRUE)
+  expect_true(is.null(attr(val_res, "status")) || identical(attr(val_res, "status"), 0L))
+  expect_false(file.exists(evidence))
+
+  # Debug controller writes debug publication.json, releases debug consumers,
+  # and cannot authorize a non-debug release.
+  scfg <- structure(list(
+    debug = TRUE,
+    metadata = list(bids_directory = bids_dir, log_directory = root, sqlite_db = file.path(root, "db.sqlite")),
+    compute_environment = list(scheduler = "slurm", bids_validator = validator)
+  ), class = "bg_project_cfg")
+  subjects <- data.frame(
+    sub_id = "01", ses_id = NA_character_,
+    dicom_sub_dir = dicom_dir, dicom_ses_dir = NA_character_,
+    bids_sub_dir = file.path(bids_dir, "sub-01"), bids_ses_dir = NA_character_,
+    stringsAsFactors = FALSE
+  )
+  plan <- list(
+    scfg = scfg, subjects = subjects, steps = c(bids_conversion = TRUE, fmriprep = TRUE),
+    generation = "dbg1", run = run_dir, root = bids_dir, gated = TRUE,
+    parent_ids = NULL, postprocess_streams = NULL, extract_streams = NULL
+  )
+  val_submitted <- FALSE
+  rel_submitted <- FALSE
+  local_mocked_bindings(
+    generation_allocation = function(...) NULL,
+    run_bids_validation = function(...) { val_submitted <<- TRUE; "201" },
+    submit_generation_controller = function(plan, phase, parents) { rel_submitted <<- identical(phase, "bids_release"); "202" }
+  )
+  expect_message(run_generation_controller(plan, "bids_publication"), "debug mode")
+  expect_true(val_submitted)
+  expect_true(rel_submitted)
+  pub <- jsonlite::read_json(file.path(run_dir, "publication.json"), simplifyVector = TRUE)
+  expect_true(isTRUE(pub$debug))
+
+  released_debug <- NULL
+  local_mocked_bindings(
+    generation_allocation = function(...) "201",
+    get_tracked_job_status = function(...) data.frame(status = "COMPLETED", stringsAsFactors = FALSE),
+    submit_subjects = function(scfg, ...) { released_debug <<- isTRUE(scfg$debug); invisible(NULL) }
+  )
+  run_generation_controller(plan, "bids_release")
+  expect_true(released_debug)
+
+  real_plan <- plan
+  real_plan$scfg$debug <- FALSE
+  expect_error(run_generation_controller(real_plan, "bids_release"), "Debug publication cannot authorize non-debug")
+})
+
+test_that("cohort stages integrate with resources, preview, inspect_project, and Python preflight", {
+  root <- withr::local_tempdir()
+  bids_dir <- file.path(root, "bids")
+  log_dir <- file.path(root, "logs")
+  dicom_dir <- file.path(root, "dicoms")
+  dir.create(bids_dir)
+  dir.create(log_dir)
+  dir.create(dicom_dir)
+  scfg <- structure(list(
+    metadata = list(
+      bids_directory = bids_dir, log_directory = log_dir, dicom_directory = dicom_dir,
+      fmriprep_directory = file.path(root, "fmriprep"),
+      templateflow_home = file.path(root, "tf")
+    ),
+    compute_environment = list(scheduler = "slurm"),
+    bids_conversion = list(enable = TRUE, cohort_publication = TRUE, ncores = 1, memgb = 8, nhours = 1),
+    bids_validation = list(memgb = 6),
+    fmriprep = list(enable = TRUE, ncores = 4, memgb = 16, nhours = 6)
+  ), class = "bg_project_cfg")
+
+  expect_equal(stage_resource(scfg, "bids_publication"), c(ncores = 1, memgb = 4, nhours = 2))
+  expect_equal(stage_resource(scfg, "bids_validation"), c(ncores = 1, memgb = 6, nhours = 2))
+  expect_equal(stage_resource(scfg, "bids_release"), c(ncores = 1, memgb = 4, nhours = 2))
+
+  execution <- structure(list(
+    steps = c("bids_conversion", "fmriprep"),
+    step_flags = c(bids_conversion = TRUE, fmriprep = TRUE),
+    postprocess_streams = character(),
+    extract_streams = character(),
+    subjects = data.frame(
+      sub_id = "01", ses_id = NA_character_,
+      dicom_sub_dir = file.path(dicom_dir, "sub-01"), dicom_ses_dir = NA_character_,
+      bids_sub_dir = file.path(bids_dir, "sub-01"), bids_ses_dir = NA_character_,
+      stringsAsFactors = FALSE
+    ),
+    work_units = NULL,
+    scope_deferred = FALSE,
+    force = FALSE
+  ), class = "bg_project_execution")
+  jobs <- build_project_jobs(scfg, execution)
+  preview <- build_project_preview(scfg, execution, jobs)
+  pub_row <- preview$work[preview$work$stage == "bids_publication", , drop = FALSE]
+  val_row <- preview$work[preview$work$stage == "bids_validation", , drop = FALSE]
+  rel_row <- preview$work[preview$work$stage == "bids_release", , drop = FALSE]
+  expect_identical(pub_row$input_directory, bids_dir)
+  expect_identical(pub_row$output_root, bids_dir)
+  expect_equal(pub_row$memgb, 4)
+  expect_identical(val_row$input_directory, bids_dir)
+  expect_identical(val_row$output_root, log_dir)
+  expect_equal(val_row$memgb, 6)
+  expect_identical(rel_row$input_directory, bids_dir)
+  expect_identical(rel_row$output_root, log_dir)
+  expect_equal(rel_row$nhours, 2)
+
+  expect_identical(unname(.job_stage(c("bids_publication_gen1", "bids_release_gen1"))),
+                   c("bids_publication", "bids_release"))
+  expect_identical(.job_role(c("bids_publication_gen1", "bids_release_gen1"), c(NA_character_, NA_character_)),
+                   c("controller", "controller"))
+
+  # Preflight Python >= 3.9 checks (both direct helper and validate_project_config)
+  local_mocked_bindings(Sys.which = function(x) setNames("", x), .package = "base")
+  expect_error(check_cohort_python_runtime("3.9"), "requires python3")
+  val_missing <- validate_project_config(scfg, quiet = TRUE, steps = "bids_conversion")
+  expect_false(val_missing$valid)
+  expect_true(any(grepl("requires python3", val_missing$issues$message, fixed = TRUE)))
+
+  local_mocked_bindings(
+    Sys.which = function(x) setNames("/usr/bin/python3", x),
+    system2 = function(...) "3.8.18",
+    .package = "base"
+  )
+  expect_error(check_cohort_python_runtime("3.9"), "found 3.8.18")
+
+  local_mocked_bindings(
+    Sys.which = function(x) setNames("/usr/bin/python3", x),
+    system2 = function(...) "3.11.4",
+    .package = "base"
+  )
+  expect_identical(check_cohort_python_runtime("3.9"), "3.11.4")
+})

@@ -650,3 +650,96 @@ test_that("sentinel recovery checks every final image in the stream", {
   writeLines("two", outputs[2])
   expect_type(verified_postprocess_outputs(dir, env), "character")
 })
+
+test_that("insert_tracked_job retries transient SQLite busy locks", {
+  fixture <- make_submission_fixture()
+  real_submit <- submit_tracking_query
+  calls <- 0L
+  local_mocked_bindings(
+    submit_tracking_query = function(...) {
+      calls <<- calls + 1L
+      if (calls == 1L) stop("database is locked")
+      real_submit(...)
+    }
+  )
+  suppressMessages(insert_tracked_job(fixture$db, "971", list(job_name = "retry_insert_test")))
+  expect_identical(calls, 2L)
+  expect_identical(get_tracked_job_status("971", sqlite_db = fixture$db)$job_name, "retry_insert_test")
+})
+
+test_that("manifest md5 sidecar is sealed read-only and missing sidecar fails closed with a drift receipt", {
+  skip_on_os("windows")
+  fixture <- make_submission_fixture()
+  contract <- allocate_job_contract(fixture$db, fixture$tracking)
+  manifest <- write_job_manifest(contract, "true", "sbatch", "/fake/sbatch", "",
+    character(), FALSE, NULL, "afterok", "sbatch", fixture$tracking)
+  md5_path <- paste0(manifest$path, ".md5")
+  expect_true(file.exists(md5_path))
+  expect_identical(bitwAnd(as.integer(file.info(md5_path)$mode), as.integer(as.octmode("0222"))), 0L)
+
+  unlink(md5_path)
+  withr::local_envvar(BG_EXECUTION = "missing-md5-exec")
+  expect_error(record_job_runtime_receipt("", "972", manifest$path), "Job contract verification failed")
+  receipt_path <- file.path(dirname(manifest$path), "runtime-missing-md5-exec.json")
+  expect_true(file.exists(receipt_path))
+  receipt <- jsonlite::read_json(receipt_path, simplifyVector = TRUE)
+  expect_identical(receipt$verification_status, "drift")
+  expect_identical(receipt$enforcement, "failed")
+  expect_identical(receipt$manifest$status, "missing_checksum")
+})
+
+test_that("PBS requeues increment BG_RESTART monotonically even under cross-node clock skew", {
+  skip_on_os("windows")
+  skip_if(Sys.which("bash") == "" || Sys.which("md5sum") == "")
+  fixture <- make_submission_fixture()
+  counter <- file.path(fixture$root, "pbs-attempt.count")
+  payload <- file.path(fixture$root, "pbs-worker.sh")
+  writeLines(c(
+    "#!/bin/bash",
+    paste0("if [ ! -f ", shQuote(counter), " ]; then"),
+    paste0("  echo 1 > ", shQuote(counter)),
+    "  exit 7",
+    "fi",
+    "exit 0"
+  ), payload)
+  Sys.chmod(payload, "0755")
+
+  tracking <- fixture$tracking
+  tracking$scheduler <- "torque"
+  contract <- allocate_job_contract(fixture$db, tracking)
+  execution <- prepare_job_execution(contract, payload, "qsub", c(sqlite_db = fixture$db))
+  manifest <- write_job_manifest(contract, execution$script, "qsub", "/fake/qsub", "",
+    execution$environment, FALSE, NULL, "afterok", "qsub", tracking)
+  tracking$job_manifest_path <- manifest$path
+  tracking$job_manifest_checksum <- manifest$checksum
+  register_job_submission(fixture$db, contract, tracking)
+  set_job_submission_state(fixture$db, contract$contract_id, "SUBMITTING")
+
+  withr::local_envvar(c(
+    PBS_JOBID = "980.pbs", PBS_ARRAYID = NA, PBS_ARRAY_INDEX = NA,
+    SLURM_JOB_ID = NA, SLURM_ARRAY_JOB_ID = NA, SLURM_ARRAY_TASK_ID = NA
+  ))
+  first <- suppressWarnings(system2("bash", shQuote(execution$script), stdout = TRUE, stderr = TRUE))
+  expect_identical(attr(first, "status"), 7L)
+  second <- suppressWarnings(system2("bash", shQuote(execution$script), stdout = TRUE, stderr = TRUE))
+  expect_true(is.null(attr(second, "status")) || identical(attr(second, "status"), 0L))
+
+  # Simulate negative clock skew on the second node by rewriting its instance and
+  # timestamp to sort earlier than the first execution; restart=1 must still win.
+  receipt_files <- list.files(execution$bootstrap_receipts, pattern = "[.]tsv$", full.names = TRUE)
+  restarts <- integer()
+  for (rf in receipt_files) {
+    fields <- strsplit(readLines(rf, warn = FALSE), "\t", fixed = TRUE)[[1L]]
+    restarts <- c(restarts, as.integer(fields[6L]))
+    if (fields[6L] == "1") {
+      fields[5L] <- "0000000000-1-1-1"
+      fields[9L] <- "2000-01-01T00:00:00.000000Z"
+      writeLines(paste(fields, collapse = "\t"), rf)
+    }
+  }
+  expect_setequal(unique(restarts), c(0L, 1L))
+  reconcile_worker_receipts(fixture$db)
+  row <- get_tracked_job_status("980.pbs", sqlite_db = fixture$db)
+  expect_identical(row$status, "COMPLETED")
+  expect_identical(row$exit_code, 0L)
+})

@@ -100,6 +100,12 @@ validate_project_config <- function(input = getwd(), quiet = FALSE, steps = NULL
           scfg, steps, postprocess_streams, extract_streams
         )
         checkmate::assert_flag(scfg$bids_conversion$cohort_publication, null.ok = TRUE)
+        cohort_conversion <- isTRUE(scfg$bids_conversion$cohort_publication) &&
+          ((!is.null(selection) && "bids_conversion" %in% selection$steps) ||
+           (is.null(selection) && isTRUE(scfg$bids_conversion$enable)))
+        if (cohort_conversion) {
+          check_cohort_python_runtime("3.9")
+        }
         if (!is.null(selection) && isTRUE(scfg$bids_conversion$cohort_publication) &&
             needs_bids_gate(setNames(rep(TRUE, length(selection$steps)), selection$steps))) {
           validator <- scfg$compute_environment$bids_validator
@@ -631,6 +637,13 @@ stage_resource <- function(scfg, stage, stream = NA_character_) {
     list(ncores = 1, memgb = 8, nhours = 0.15)
   } else if (stage == "prefetch_templates") {
     list(ncores = 1, memgb = 16, nhours = 0.5)
+  } else if (stage %in% c("bids_publication", "bids_validation", "bids_release")) {
+    user_cfg <- if (is.list(scfg[[stage]])) scfg[[stage]] else list()
+    list(
+      ncores = value_or_default(user_cfg$ncores, 1),
+      memgb = value_or_default(user_cfg$memgb, 4),
+      nhours = value_or_default(user_cfg$nhours, 2)
+    )
   } else if (stage == "postprocess" && !is.na(stream)) {
     scfg$postprocess[[stream]]
   } else if (stage == "extract_rois" && !is.na(stream)) {

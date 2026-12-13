@@ -67,7 +67,9 @@
     else if (grepl("^fsaverage_setup", name)) "fsaverage_setup"
     else if (grepl("^prefetch_templates", name)) "prefetch_templates"
     else if (grepl("^submit_subjects", name)) "subject_submission"
+    else if (grepl("^bids_publication", name)) "bids_publication"
     else if (grepl("^bids_validation", name)) "bids_validation"
+    else if (grepl("^bids_release", name)) "bids_release"
     else if (grepl("^bids_conversion", name)) "bids_conversion"
     else if (grepl("^mriqc", name)) "mriqc"
     else if (grepl("^fmriprep", name)) "fmriprep"
@@ -96,7 +98,7 @@
     name <- job_name[[i]]
     if (!is.na(name) && grepl("_sentinel$", name)) "sentinel"
     else if (!is.na(name) && grepl("_array$", name)) "array"
-    else if (!is.na(name) && grepl("^submit_subjects", name)) "controller"
+    else if (!is.na(name) && grepl("^(submit_subjects|bids_publication|bids_release)", name)) "controller"
     else if (!is.na(sub_id[[i]])) "subject"
     else "project"
   }, character(1))

@@ -282,12 +282,23 @@ write_job_manifest <- function(contract, script, scheduler, scheduler_executable
     }
   )
   path <- write_job_contract_once(manifest, contract$manifest_path, "Job manifest")
-  writeLines(unname(tools::md5sum(path)), paste0(path, ".md5"))
+  checksum <- unname(tools::md5sum(path))
+  md5_path <- paste0(path, ".md5")
+  if (file.exists(md5_path)) {
+    stop("Job manifest checksum already exists and will not be replaced: ", md5_path, call. = FALSE)
+  }
+  md5_temp <- tempfile("job-manifest-md5-", tmpdir = dirname(path), fileext = ".md5")
+  on.exit(if (file.exists(md5_temp)) unlink(md5_temp), add = TRUE)
+  writeLines(checksum, md5_temp)
+  seal_job_runtime_files(md5_temp)
+  if (!file.rename(md5_temp, md5_path)) {
+    stop("Failed to atomically write job manifest checksum: ", md5_path, call. = FALSE)
+  }
   list(
     contract_id = contract$contract_id,
     path = path,
     checksum_algorithm = "md5",
-    checksum = unname(tools::md5sum(path))
+    checksum = checksum
   )
 }
 
@@ -575,7 +586,7 @@ record_job_runtime_receipt <- function(sqlite_db, job_id, manifest_path = NULL) 
   }
   manifest_status <- if (is.na(expected_manifest_checksum) ||
       !nzchar(expected_manifest_checksum)) {
-    "unavailable"
+    if (!nzchar(sqlite_db)) "missing_checksum" else "unavailable"
   } else if (identical(expected_manifest_checksum, observed_manifest_checksum)) {
     "matched"
   } else {
@@ -584,9 +595,10 @@ record_job_runtime_receipt <- function(sqlite_db, job_id, manifest_path = NULL) 
   artifact_verification <- verify_job_contract_artifacts(
     manifest$artifacts, manifest_path
   )
-  drift <- manifest_status == "changed" ||
+  manifest_drift <- manifest_status %in% c("changed", "missing_checksum")
+  drift <- manifest_drift ||
     any(artifact_verification$status != "matched")
-  must_stop <- manifest_status == "changed" ||
+  must_stop <- manifest_drift ||
     (drift && identical(manifest$drift_policy, "fail"))
   receipt <- list(
     schema_version = "brain-gnomes-job-runtime-receipt-v1",
