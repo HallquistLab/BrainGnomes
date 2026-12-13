@@ -205,10 +205,12 @@ test_that("bootstrap failure receipts are published even when R cannot execute",
   } else {
     expect_identical(attr(result, "status"), 127L)
   }
-  receipt <- file.path(execution$bootstrap_receipts, "failure-allocation.tsv")
-  expect_true(file.exists(receipt))
-  fields <- strsplit(readLines(receipt), "\t", fixed = TRUE)[[1L]]
-  expect_identical(fields, c("brain-gnomes-bootstrap-v1", contract$contract_id, "840", "allocation", "127"))
+  files <- list.files(execution$bootstrap_receipts, pattern = "[.]tsv$", full.names = TRUE)
+  events <- lapply(files, function(path) strsplit(readLines(path), "\t", fixed = TRUE)[[1L]])
+  failed <- Filter(function(event) event[[7L]] == "BOOTSTRAP", events)
+  expect_length(failed, 1L)
+  expect_identical(failed[[1]][2:4], c(contract$contract_id, "840", "allocation"))
+  expect_identical(failed[[1]][8L], "127")
 })
 
 test_that("scheduler acknowledgement parsing requires one unambiguous ID", {
@@ -305,6 +307,8 @@ test_that("sealed shell payloads and helpers survive original file replacement",
   contract <- allocate_job_contract(fixture$db, fixture$tracking)
   withr::local_envvar(pkg_dir = helpers)
   execution <- prepare_job_execution(contract, script, "sbatch", c(pkg_dir = NA_character_))
+  write_job_manifest(contract, execution$script, "sbatch", "/fake/sbatch", "",
+    execution$environment, FALSE, NULL, "afterok", "sbatch", fixture$tracking)
   sealed_mode <- as.integer(file.info(file.path(execution$runtime$helpers, "shell_functions"))$mode)
   expect_identical(bitwAnd(sealed_mode, as.integer(as.octmode("0077"))), 0L)
   expect_false(identical(execution$script, execution$payload))
@@ -350,6 +354,7 @@ test_that("bootstrap failure persists without loading the BrainGnomes namespace"
   expect_identical(row$status, "FAILED")
   expect_identical(row$failure_category, "BOOTSTRAP")
   expect_identical(row$exit_code, 1L)
+  reconcile_worker_receipts(fixture$db)
   receipt <- read_job_submission_attempts(fixture$db)$bootstrap_failure_path
   expect_true(file.exists(receipt))
   expect_match(readLines(receipt), contract$contract_id, fixed = TRUE)
@@ -483,4 +488,101 @@ test_that("the child submission CLI retains options, ancestry, and the inherited
   expect_identical(row$child_level, 2L)
   expect_identical(row$parent_id, get_tracked_job_status("850", sqlite_db = fixture$db)$id)
   expect_identical(read_job_submission_attempts(fixture$db)$runtime_directory, runtime$directory)
+})
+
+test_that("receipt replay preserves requeues, array ownership and conflicting evidence", {
+  fixture <- make_submission_fixture()
+  attempt <- register_submission_fixture(fixture)
+  directory <- file.path(attempt$contract$directory, "receipts-v1")
+  dir.create(directory)
+  # Emit an event for a particular scheduler execution and import it.
+  emit <- function(kind, id, code = "-", restart = 0L, task = "allocation") {
+    fields <- c("1", attempt$contract$contract_id, "123", task, paste0("instance-", restart),
+      restart, kind, code, "2026-12-12T09:00:00Z", "123", "-", "0", "-", id)
+    writeLines(paste(fields, collapse = "\t"), file.path(directory, paste0(id, ".tsv")))
+    reconcile_worker_receipts(fixture$db)
+  }
+  emit("BOOTSTRAP", "element-failure", "1", task = "0")
+  expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$status, "QUEUED")
+  emit("EXIT", "initial", "7")
+  emit("STARTED", "late")
+  expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$status, "FAILED")
+  emit("STARTED", "requeue", restart = 1L)
+  expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$status, "STARTED")
+  emit("EXIT", "new-exit", "0", restart = 1L)
+  file.copy(file.path(directory, "new-exit.tsv"), file.path(directory, "copied.tsv"))
+  reconcile_worker_receipts(fixture$db)
+  con <- tracking_db_connect(fixture$db)
+  on.exit(DBI::dbDisconnect(con))
+  expect_identical(DBI::dbGetQuery(con, "SELECT count(*) AS n FROM worker_events")$n, 5L)
+  expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$status, "COMPLETED")
+  emit("FAILED", "contradictory", restart = 1L)
+  expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$failure_category, "RECEIPT_CONFLICT")
+  writeLines("bad receipt", file.path(directory, "malformed.tsv"))
+  expect_error(reconcile_worker_receipts(fixture$db), "Malformed worker receipt")
+  expect_true(file.exists(file.path(directory, "malformed.tsv")))
+})
+
+test_that("a worker preserves its payload exit when its spool disappears", {
+  skip_on_os("windows")
+  fixture <- make_submission_fixture()
+  contract <- allocate_job_contract(fixture$db, fixture$tracking)
+  execution <- prepare_job_execution(contract, "exit 23", "sbatch", c(sqlite_db = fixture$db))
+  write_job_manifest(contract, execution$script, "sbatch", "/fake/sbatch", "",
+    execution$environment, FALSE, NULL, "afterok", "sbatch", fixture$tracking)
+  unlink(execution$bootstrap_receipts, recursive = TRUE)
+  log <- suppressWarnings(system2("bash", shQuote(execution$script), stdout = TRUE, stderr = TRUE))
+  expect_identical(attr(log, "status"), 23L)
+  expect_match(paste(log, collapse = "\n"), "receipt spool unavailable")
+})
+
+test_that("reconciliation recovers a killed worker from its exact marker and derivatives", {
+  fixture <- make_submission_fixture()
+  tracking <- fixture$tracking
+  tracking$stage <- "fmriprep"
+  tracking$scheduler <- "slurm"
+  contract <- allocate_job_contract(fixture$db, tracking)
+  marker <- file.path(fixture$root, ".fmriprep_sub-01_complete")
+  output <- file.path(fixture$root, "output")
+  dir.create(output)
+  manifest <- write_job_manifest(contract, "true", "sbatch", "/fake/sbatch", "",
+    c(complete_file = marker), FALSE, NULL, "afterok", "fixture", tracking)
+  tracking$job_manifest_path <- manifest$path
+  tracking$job_manifest_checksum <- manifest$checksum
+  register_job_submission(fixture$db, contract, tracking)
+  bind_job_submission(fixture$db, contract$contract_id, "860")
+  directory <- file.path(contract$directory, "receipts-v1")
+  dir.create(directory)
+  writeLines(paste(c("1", contract$contract_id, "860", "allocation", "instance1", 0,
+    "STARTED", "-", "2026-12-12T10:00:00Z", "860", "-", 0, "-", "start"), collapse = "\t"),
+    file.path(directory, "start.tsv"))
+  local_mocked_bindings(scheduler_job_status = function(job_ids, scheduler) {
+    data.frame(job_id = job_ids, scheduler_status = "CANCELLED")
+  })
+  writeLines(c("timestamp", paste(contract$contract_id, "instance1", output, sep = "\t")), marker)
+  expect_identical(reconcile_tracked_jobs(fixture$db)$action, "UPDATE_TERMINAL_FAILURE")
+  writeLines("image", file.path(output, "sub-01_desc-preproc_T1w.nii"))
+  expect_identical(reconcile_tracked_jobs(fixture$db)$action, "RECOVER_VERIFIED_OUTPUTS")
+  writeLines(c("timestamp", paste("wrong-attempt", "instance1", output, sep = "\t")), marker)
+  expect_identical(reconcile_tracked_jobs(fixture$db)$action, "UPDATE_TERMINAL_FAILURE")
+  writeLines(c("timestamp", paste(contract$contract_id, "instance1", output, sep = "\t")), marker)
+  expect_true(reconcile_tracked_jobs(fixture$db, dry_run = FALSE)$applied)
+  row <- get_tracked_job_status("860", sqlite_db = fixture$db)
+  expect_identical(row$status, "COMPLETED")
+  expect_identical(row$scheduler_terminal_state, "CANCELLED")
+  expect_true(verify_output_manifest(output, row$output_manifest)$verified)
+})
+
+test_that("sentinel recovery checks every final image in the stream", {
+  dir <- withr::local_tempdir()
+  env <- list(out_dir = dir, stream_name = "clean", sub_id = "01", postprocess_bids_desc = "clean")
+  inputs <- paste0("sub-01_task-rest_run-", 1:2, "_desc-preproc_bold.nii.gz")
+  rows <- lapply(inputs, function(input) list(status = "COMPLETED", input_file = file.path(dir, input)))
+  report <- list(sub_id = "01", stream_name = "clean", failed_count = 0L, n_tasks = 2L, tasks = rows)
+  jsonlite::write_json(report, file.path(dir, ".postprocess_clean_array_summary.json"), auto_unbox = TRUE)
+  outputs <- file.path(dir, sub("preproc", "clean", inputs))
+  writeLines("one", outputs[1])
+  expect_null(verified_postprocess_outputs(dir, env))
+  writeLines("two", outputs[2])
+  expect_type(verified_postprocess_outputs(dir, env), "character")
 })

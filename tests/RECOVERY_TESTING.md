@@ -24,7 +24,7 @@ independent processes, and executable scheduler stand-ins:
 | Cancellation | Command success means a request, not terminal evidence. Immediate retries remain blocked while the allocation is active. |
 | Inspection | Mixed timestamp formats, accepted attempts missing bindings, active older attempts, unknown states, corrupt metadata, unreadable reports, and missing databases cannot silently imply readiness. |
 | Scheduler adapters | Array tasks and steps, held/running/failed/cancelled states, missing/expired accounting, command errors, shared Slurm owners, and TORQUE exit codes are represented explicitly. |
-| Cost boundaries | Pending scalar metadata only; no image/container/manifest reads or job-object deserialization in preflight. SQLite query-plan checks prove pending scans use a covering index rather than completed BLOB history. Accounting batches and timeouts are tested. |
+| Cost boundaries | Preflight checks pending submissions and imports worker receipts. Terminated workers with missing exit receipts also require attempt-specific marker and derivative checks. SQLite query-plan checks prove pending scans use a covering index rather than completed BLOB history. Accounting batches and timeouts are tested. |
 
 Scheduler stand-ins validate subprocess boundaries and arguments, not a site's
 Slurm/TORQUE installation, retention policy, permissions, or filesystem behavior.
@@ -59,3 +59,22 @@ commands. A skipped integration test is not evidence that site-specific behavior
 has been verified. Follow the separate container integration instructions for
 fMRIPrep/MRIQC/AROMA/FSL runtime problems; this test checks scheduling and
 tracking, not scientific outputs.
+
+## Concurrent worker and BIDS generation fixtures
+
+The ordinary suite runs a small locked-database fixture, a publisher crash
+during a participant swap, and a failed-validator gate. To run 101 sealed
+bootstrap processes behind the same writer lock, use an interactive Slurm
+allocation with the checkout and package dependencies visible on the node.
+
+```bash
+BG_TEST_SCALE_RECEIPTS=1 Rscript -e 'devtools::test(filter = "worker-spool")'
+```
+
+The ten-participant fixture runs locally with a simulated Slurm queue and
+stub conversion, validation and fMRIPrep payloads. It exercises the real
+submission and worker scripts and checks which participants reach fMRIPrep.
+
+```bash
+BG_TEST_COHORT_WORKERS=1 Rscript -e 'devtools::test(filter = "cohort-worker-integration")'
+```

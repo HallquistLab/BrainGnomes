@@ -280,6 +280,7 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
     tracking_args$contract_id <- manifest$contract_id
     tracking_args$job_manifest_path <- manifest$path
     tracking_args$job_manifest_checksum <- manifest$checksum
+    tracking_args$dependency_condition <- wait_signal
     register_job_submission(tracking_sqlite_db, contract, tracking_args)
   }
 
@@ -351,6 +352,7 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
       bind_job_submission(tracking_sqlite_db, contract$contract_id, jobid)
       if (!is.null(tracking_args$job_obj)) insert_tracked_job(tracking_sqlite_db, jobid, tracking_args)
     } else {
+      if (outcome == "UNKNOWN") reconcile_worker_receipts(tracking_sqlite_db, unit_key = tracking_args$unit_key)
       set_job_submission_state(tracking_sqlite_db, contract$contract_id, outcome, jobres,
         paste0(if (outcome == "REJECTED") "Scheduler explicitly rejected this request. " else {
           "No unique successful scheduler acknowledgement; confirm before resubmission. "
@@ -389,6 +391,7 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
                            child_level = tracking_args$child_level)
   }
   
+  if (!is.null(contract) && !is.null(jobid)) attr(jobid, "contract_id") <- contract$contract_id
   if (!is.null(jobid)) attr(jobid, "cmd") <- cmd # add the command executed as an attribute
 
   return(jobid)

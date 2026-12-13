@@ -10,6 +10,7 @@ cd "$PBS_O_WORKDIR"
 # source bash functions used in pipeline shell scripts
 [ -z "$pkg_dir" ] && echo "pkg_dir not set. Cannot locate required helper scripts" && exit 1
 source "${pkg_dir}/shell_functions"
+bg_bids_reader "$loc_bids_root"
 
 # Set trap for common termination signals and errors
 trap 'trap_job_failure fmriprep SIGTERM' SIGTERM
@@ -90,7 +91,7 @@ start_time=$(date +%s)
 
 log_message INFO Starting fmriprep for subject $sub_id $ses_str in $out_dir with mem: $mem and cpus: $ncores
 
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTED"
 
 # export necessary environment variables for fmriprep in singularity
 rel $rel_flag $log_flag export APPTAINERENV_TEMPLATEFLOW_HOME="$templateflow_home" # set the environment variable for templateflow in the singularity container
@@ -101,7 +102,7 @@ rel $rel_flag $log_flag export APPTAINERENV_FS_LICENSE="$fs_license_file" # set 
 (
   set +eE
   trap - ERR
-  rel $rel_flag $log_flag singularity run --cleanenv --containall --net --network none -B "$loc_bids_root" -B "$loc_scratch" \
+  rel $rel_flag $log_flag singularity run --cleanenv --containall --net --network none -B "$bg_bids_bind" -B "$loc_scratch" \
     -B "$loc_mrproc_root" -B "$templateflow_home" -B "$fs_dir" "$fmriprep_container" \
     "$loc_bids_root" "$loc_mrproc_root/" participant \
     $cli_options # all options setup by submit_fmriprep()
@@ -116,14 +117,14 @@ log_message DEBUG "Exit status of fmriprep is $cmd_status, success is $success"
 
 if [[ $success -eq 0 ]]; then
   cleanup_fail_marker "$complete_file"
-  [[ $debug_pipeline -eq 0 ]] && date +"%Y-%m-%d %H:%M:%S" > "$complete_file"
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED"
+  [[ $debug_pipeline -eq 0 ]] && bg_complete_marker "$complete_file" "$out_dir"
+  bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED"
   log_message INFO "Finished fmriprep for subject $sub_id $ses_str (time elapsed: $(time_elapsed))"
 else
   fail_file="${complete_file%_complete}_fail"
   archive_file "$fail_file"
   [[ $debug_pipeline -eq 0 ]] && date +"%Y-%m-%d %H:%M:%S" > "$fail_file"
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
+  bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
   log_message ERROR "fmriprep failed for subject $sub_id $ses_str (exit status $cmd_status; success flag $success)"
 fi
 exit $success

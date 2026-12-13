@@ -28,6 +28,7 @@ flywheel_sync:
   enable: false
 bids_conversion:
   enable: false
+  cohort_publication: false
 bids_validation:
   enable: false
 mriqc:

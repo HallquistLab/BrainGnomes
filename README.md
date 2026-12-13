@@ -9,7 +9,7 @@
 
 BrainGnomes is an R package for configuring, submitting, and monitoring reproducible fMRI workflows on high-performance computing (HPC) systems. It coordinates containerized neuroimaging tools and scheduler jobs from one project configuration, while retaining logs and job-tracking information for each run.
 
-The package supports the parts of a workflow that you need: optional Flywheel synchronization, DICOM-to-BIDS conversion with HeuDiConv, MRIQC, fMRIPrep, ICA-AROMA, postprocessing, and ROI time-series/connectivity extraction. BIDS validation is configured with the project but submitted separately through `run_bids_validation()`. You can begin with raw DICOMs or use it only for later steps when BIDS or fMRIPrep outputs already exist.
+The package supports the parts of a workflow that you need: optional Flywheel synchronization, DICOM-to-BIDS conversion with HeuDiConv, MRIQC, fMRIPrep, ICA-AROMA, postprocessing, and ROI time-series/connectivity extraction. Use `run_bids_validation()` for standalone validation, or enable cohort publication to validate a mixed run’s snapshot before downstream processing. You can begin with raw DICOMs or use it only for later steps when BIDS or fMRIPrep outputs already exist.
 
 ## Is BrainGnomes a good fit?
 
@@ -25,7 +25,7 @@ stage-specific:
 | Any scheduled pipeline stage | SLURM or TORQUE/PBS, Bash, shared readable/writable project storage, and site-specific scheduler settings |
 | Flywheel synchronization | Flywheel CLI (`flyw` or legacy `fw`) and account access |
 | DICOM-to-BIDS conversion | Singularity-compatible HeuDiConv image, source DICOMs, and a study-specific Python heuristic |
-| BIDS validation | BIDS validator executable; configured with the project but submitted separately through `run_bids_validation()` |
+| BIDS validation | BIDS validator executable for standalone validation and cohort publication |
 | MRIQC | Singularity-compatible MRIQC image |
 | fMRIPrep | Singularity-compatible fMRIPrep image, BIDS inputs, TemplateFlow cache, and a FreeSurfer license |
 | ICA-AROMA | Singularity-compatible fMRIPost-AROMA image |
@@ -306,6 +306,49 @@ and verifies those checksums. A missing or changed manifest or execution-driving
 file stops the job with a pointer to its receipt. These paths also appear in
 `inspect_project(scfg)$jobs` and the run provenance.
 
+New workers record allocation, start and exit events under each contract's
+`receipts-v1/` directory. Keep these directories with the tracking database.
+`inspect_project()` previews pending receipts. Operational preflight and
+`reconcile_project_jobs(scfg, dry_run = FALSE)` import them, including events
+written after the submitting process exited. Conflicting terminal receipts
+appear as `RECEIPT_CONFLICT` in the job's failure category. Older jobs can
+finish using their original tracking helpers. Before rolling back the
+submitting package, drain new-format workers and import their receipts with
+the matching reconciler.
+
+### Concurrent BIDS conversion and validation
+
+Set `bids_conversion.cohort_publication` in the project YAML to opt into
+cohort publication during rollout. With this setting, conversions can run in
+parallel in private directories. The legacy route takes an exclusive lock
+while a conversion writes to the shared BIDS root.
+
+```yaml
+bids_conversion:
+  enable: true
+  cohort_publication: true
+```
+
+Use the usual `run_project()` entry point. A run combining conversion with
+downstream work requires an executable `compute_environment.bids_validator`.
+The publisher waits for all selected conversions to settle and excludes a
+participant if any selected session failed. The run directory contains
+`bids-generation.rds` with the exact attempts, `publication.json` with
+eligible and excluded participants, and the validation report. fMRIPrep uses
+the validated snapshot and skips its internal whole-dataset scan. Standalone
+`run_bids_validation()` continues to validate the configured dataset.
+
+The hidden sibling directory `.<bids-directory-name>.braingnomes/` must be
+shared and on the same filesystem as the canonical BIDS directory. Budget
+space for private conversions, replacement trees, and an independent copy
+of the dataset per validated generation. Retain them through consumption
+and recovery. A restarted publisher replays an interrupted swap before
+opening a new generation. Conflicting metadata and symbolic links require
+review. External dataset writers must take an exclusive `flock` on the
+sibling directory's `lock` file and respect an outstanding `publication.json`
+journal, or write to a separate BIDS root. For multi-user datasets, provision
+the coordination directory and lock with group access before submission.
+
 For a Flywheel run, the initial plan and run record mark subject scope as
 deferred. After synchronization succeeds, BrainGnomes saves
 `scope-realization.json` with the subjects and sessions it found, then creates
@@ -334,8 +377,9 @@ before preparing directories, fingerprinting containers, or submitting jobs.
 It reads pending tracking metadata and batches accounting requests for relevant
 active jobs. Confirmed failures and cancellations are repaired and reported;
 active jobs and uncertain submissions block the request even with `force = TRUE`
-or existing completion markers. It does not read imaging files, scan output
-trees, or verify manifests. Dry runs report pending metadata without contacting
+or existing completion markers. For a terminated worker with a missing exit
+receipt, recovery checks its sealed contract, attempt-specific completion
+marker and stage outputs. Dry runs report pending metadata without contacting
 the scheduler or repairing records. `doctor_project()` remains an optional,
 read-only review of configuration and the submission environment.
 

@@ -73,7 +73,7 @@ start_time=$(date +%s)
 
 log_message INFO Starting ROI extraction for subject $sub_id in $out_dir with mem: $mem
 
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
 
 rel $rel_flag $log_flag "${R_HOME}/bin/Rscript" --vanilla "$extract_rscript" $extract_cli --output_manifest_file "$output_manifest_file" &
 cmd_pid=$!
@@ -87,14 +87,14 @@ fi
 if [[ $cmd_status -eq 0 ]]; then
   cleanup_fail_marker "$complete_file"
   if [[ $debug_pipeline -eq 0 ]]; then
-    "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_manifest_file "$output_manifest_file"
+    bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_manifest_file "$output_manifest_file"
   else
-    "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED"
+    bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED"
   fi
-  [[ $debug_pipeline -eq 0 ]] && date +"%Y-%m-%d %H:%M:%S" > "$complete_file"
+  [[ $debug_pipeline -eq 0 ]] && bg_complete_marker "$complete_file" "$out_dir"
   log_message INFO Finished ROI extraction for subject $sub_id "(time elapsed: $(time_elapsed))"
 else
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
   log_message ERROR "ROI extraction failed for subject $sub_id (exit code $cmd_status)"
 fi
 exit $cmd_status

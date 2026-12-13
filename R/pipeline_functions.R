@@ -343,6 +343,7 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
       con <- tracking_db_connect(sqlite_db)
       on.exit(try(DBI::dbDisconnect(con)), add = TRUE)
       
+      reconcile_worker_receipts(sqlite_db, con, tracking_unit_key(step_name, value_or_default(pp_stream, ex_stream), sub_id, ses_id))
       db_cols <- DBI::dbGetQuery(con, "PRAGMA table_info(job_tracking)")
       has_manifest <- "output_manifest" %in% db_cols$name
       fields <- if (has_manifest) {
@@ -350,6 +351,7 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
       } else {
         "job_id, status, time_ended"
       }
+      if ("job_manifest_path" %in% db_cols$name) fields <- paste(fields, "job_manifest_path", "contract_id", sep = ", ")
       query <- glue(
         "SELECT {fields} ",
         "FROM job_tracking ",
@@ -383,6 +385,17 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
     result$db_status <- db_record$status[1]
 
     if (result$db_status == "COMPLETED") {
+      if (step_name == "bids_conversion" && checkmate::test_file_exists(db_record$job_manifest_path)) {
+        job <- jsonlite::read_json(db_record$job_manifest_path, simplifyVector = TRUE)
+        if ("conversion_stage" %in% job$execution$environment$name) {
+          publication <- if (file.exists(complete_file)) tryCatch(jsonlite::read_json(complete_file),
+            error = function(e) NULL)
+          if (!identical(publication$attempt, db_record$contract_id)) {
+            result$verification_source <- "awaiting_publication"
+            return(result)
+          }
+        }
+      }
       # Tier 1a: DB shows COMPLETED - verify manifest if available
       manifest_json <- if ("output_manifest" %in% names(db_record)) {
         db_record$output_manifest[1]

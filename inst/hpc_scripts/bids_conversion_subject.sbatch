@@ -50,6 +50,18 @@ heuristic_dir=$(dirname "$heudiconv_heuristic")
 stdout_log="${stdout_log//%j/$SLURM_JOB_ID}"
 stderr_log="${stderr_log//%j/$SLURM_JOB_ID}"
 
+# Cohort workers never open the shared BIDS root for output.
+if [[ -n "${conversion_stage:-}" ]]; then
+  stage="$conversion_stage/${BG_ATTEMPT_ID:?}/${BG_EXECUTION:?}"
+  complete_file="$stage/conversion_complete"
+  mkdir -p -m 700 "$stage"
+  mkdir "$stage/dataset"
+  python3 "$pkg_dir/bids_generation.py" prepare "$stage" "$loc_bids_root" "$sub_id" "${ses_id:-}"
+  loc_bids_root="$stage/dataset"
+else
+  bg_bids_lock "$loc_bids_root" exclusive
+fi
+
 ###
 # handle multi-session setup
 cache_dir="${loc_bids_root%/}/.heudiconv/${sub_id}"
@@ -64,7 +76,7 @@ else
   ses_str=""
 fi
 mkdir -p "$out_dir"
-cd $out_dir || { echo "Failed to change directory to $out_dir"; exit 1; }
+cd "$out_dir" || { echo "Failed to change directory to $out_dir"; exit 1; }
 
 if [[ "$heudiconv_clear_cache" =~ ^(1|TRUE|true|yes|YES)$ ]]; then
   if [ -d "${cache_dir}" ]; then
@@ -85,25 +97,33 @@ start_time=$(date +%s)
 
 log_message INFO Starting heudiconv for subject $sub_id $ses_str in $out_dir with mem: $mem and cpus: $SLURM_JOB_CPUS_PER_NODE
 
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
 
 # to trap sigterm, we need to background the main compute and then wait (during which time signals are received)
 # we now use --files to specify the dicoms to convert rather than -d since we don't want to assume
 # the dicoms are in a specific directory structure (esp. in terms of level of nesting).
-rel $rel_flag $log_flag singularity run --cleanenv --containall -B "$loc_bids_root" -B "$loc_sub_dicoms" -B "$heuristic_dir" \
- "$heudiconv_container" --files $loc_sub_dicoms -s $sub_id $ses_flag \
-  -f $heudiconv_heuristic -c dcm2niix \
-  -o $loc_bids_root $cli_options &
-cmd_pid=$!
-run_bg_and_wait "$cmd_pid" cmd_status
+if [[ -n "${conversion_stage:-}" && -f "$stage/reused.json" ]]; then
+  log_message INFO "Reusing verified staged HeuDiConv output"
+  cmd_status=0
+else
+  rel $rel_flag $log_flag singularity run --cleanenv --containall -B "$loc_bids_root" -B "$loc_sub_dicoms" -B "$heuristic_dir" \
+   "$heudiconv_container" --files "$loc_sub_dicoms" -s "$sub_id" $ses_flag \
+    -f "$heudiconv_heuristic" -c dcm2niix \
+    -o "$loc_bids_root" $cli_options &
+  cmd_pid=$!
+  run_bg_and_wait "$cmd_pid" cmd_status
+fi
 
 if [[ $cmd_status -eq 0 ]]; then
+  if [[ -n "${conversion_stage:-}" ]]; then
+    python3 "$pkg_dir/bids_generation.py" ready "$stage" "$sub_id" "${ses_id:-}" "$BG_ATTEMPT_ID"
+  fi
   cleanup_fail_marker "$complete_file"
-  [[ $debug_pipeline -eq 0 ]] && date +"%Y-%m-%d %H:%M:%S" > "$complete_file"
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
+  [[ $debug_pipeline -eq 0 ]] && bg_complete_marker "$complete_file" "$out_dir"
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
   log_message INFO Finished heudiconv for subject $sub_id $ses_str "(time elapsed: $(time_elapsed))"
 else
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
   log_message ERROR "Heudiconv failed for subject $sub_id $ses_str (exit code $cmd_status)"
 fi
 exit $cmd_status

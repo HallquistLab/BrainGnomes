@@ -91,6 +91,11 @@ build_project_preview <- function(scfg, execution, jobs) {
         if (completed && !execution$force) "Completion marker exists and force is FALSE." else
         if (execution$force) "Force is TRUE; existing completion markers will not skip this unit." else
           "No completion marker; subject to input and preflight checks at submission."
+      if (stage == "bids_conversion" && !deferred && isTRUE(scfg$bids_conversion$cohort_publication) &&
+          is.na(input)) {
+        action <- "would_skip"
+        reason <- "Existing BIDS input participates in publication without a raw conversion."
+      }
       work[nrow(work) + 1L, ] <- list(
         stage, stream, sub_id, ses_id, action, reason, input,
         directory(output_root), log_directory, marker, job$depends_on,

@@ -16,11 +16,12 @@ A data frame with database and scheduler states, proposed actions,
 and an \code{applied} flag for each active tracked job. \code{UPDATE_TERMINAL_FAILURE}
 proposes a confirmed failure/cancellation repair; \code{CONFIRM_OUTCOME} and
 \code{VERIFY_OUTPUTS} require further investigation and leave records unchanged.
+\code{RECOVER_VERIFIED_OUTPUTS} identifies an exact worker marker with verified outputs.
 Other records have action \code{UNCHANGED}.
 }
 \description{
 Preview scheduler observations with the default \code{dry_run = TRUE}. With
-\code{dry_run = FALSE}, only confirmed scheduler failures and cancellations update
+\code{dry_run = FALSE}, durable worker receipts and confirmed scheduler outcomes update
 active database rows. Missing accounting records and unavailable schedulers
 never authorize retries. Scheduler completion alone does not establish that
 required outputs or completion manifests are valid; these rows are returned
@@ -34,7 +35,8 @@ Unbound uncertain submissions require \code{\link[=resolve_project_submission]{r
 Unlike a \code{\link[=run_project]{run_project()}} preflight, this explicit operation reviews all active
 tracked jobs in the project, not just the scope of a new request. Its preview
 contacts the scheduler even though it does not update SQLite. Neither mode
-reads imaging files or verifies completed outputs.
+verifies legacy timestamp-only markers. New attempt-scoped completion markers can
+recover a terminal scheduler allocation when the stage outputs also verify.
 Unknown legacy tracking states and dependency-blocked allocations without
 confirmed scheduler termination are included. For a dependency-blocked row,
 confirmed failure/cancellation records \code{scheduler_terminal_state} but retains

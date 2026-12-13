@@ -21,7 +21,7 @@ test_that("installed R-script inventory contains only supported entry points and
       "add_parent.R", "insert_tracked_job.R", "prepare_job_manifest.R",
       "submit_job.R", "upd_job_status.R"
     ),
-    internal_workers = c("extract_cli.R", "postprocess_cli.R"),
+    internal_workers = c("bids_generation_controller.R", "extract_cli.R", "postprocess_cli.R"),
     runtime_support = c("worker_bootstrap.R", "worker_runtime_load.R")
   )
   inst_dir <- system.file(package = "BrainGnomes")

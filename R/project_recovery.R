@@ -1,7 +1,7 @@
 #' Recover stale active job records using scheduler accounting
 #'
 #' Preview scheduler observations with the default `dry_run = TRUE`. With
-#' `dry_run = FALSE`, only confirmed scheduler failures and cancellations update
+#' `dry_run = FALSE`, durable worker receipts and confirmed scheduler outcomes update
 #' active database rows. Missing accounting records and unavailable schedulers
 #' never authorize retries. Scheduler completion alone does not establish that
 #' required outputs or completion manifests are valid; these rows are returned
@@ -14,7 +14,8 @@
 #' Unlike a [run_project()] preflight, this explicit operation reviews all active
 #' tracked jobs in the project, not just the scope of a new request. Its preview
 #' contacts the scheduler even though it does not update SQLite. Neither mode
-#' reads imaging files or verifies completed outputs.
+#' verifies legacy timestamp-only markers. New attempt-scoped completion markers can
+#' recover a terminal scheduler allocation when the stage outputs also verify.
 #' Unknown legacy tracking states and dependency-blocked allocations without
 #' confirmed scheduler termination are included. For a dependency-blocked row,
 #' confirmed failure/cancellation records `scheduler_terminal_state` but retains
@@ -39,6 +40,7 @@
 #'   and an `applied` flag for each active tracked job. `UPDATE_TERMINAL_FAILURE`
 #'   proposes a confirmed failure/cancellation repair; `CONFIRM_OUTCOME` and
 #'   `VERIFY_OUTPUTS` require further investigation and leave records unchanged.
+#'   `RECOVER_VERIFIED_OUTPUTS` identifies an exact worker marker with verified outputs.
 #'   Other records have action `UNCHANGED`.
 #' @examples
 #' \dontrun{

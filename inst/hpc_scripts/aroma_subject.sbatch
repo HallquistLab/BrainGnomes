@@ -10,6 +10,7 @@ set -eE  # 'E' ensures ERR trap inherits in functions/subshells
 # source bash functions used in pipeline shell scripts
 [ -z "$pkg_dir" ] && echo "pkg_dir not set. Cannot locate required helper scripts" && exit 1
 source "${pkg_dir}/shell_functions"
+bg_bids_reader "$loc_bids_root"
 
 # Set trap for common termination signals
 trap 'trap_job_failure aroma SIGTERM' SIGTERM
@@ -77,9 +78,9 @@ log_message INFO Starting aroma for subject $sub_id with mem: $mem and cpus: $SL
 # protect existing sub-<id>.html file
 [ -f "${loc_mrproc_root}/sub-${sub_id}.html" ] && mv "${loc_mrproc_root}/sub-${sub_id}.html" "${loc_mrproc_root}/sub-${sub_id}_fmriprep.html"
 
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
 # at present, fmripost-aroma does not support an offline mode, so we have to tolerate the risk of a race condition.
-# rel $rel_flag $log_flag singularity run --cleanenv --containall --net --network none -B "$loc_bids_root" -B "$loc_scratch" \
+# rel $rel_flag $log_flag singularity run --cleanenv --containall --net --network none -B "$bg_bids_bind" -B "$loc_scratch" \
 
 # to trap sigterm, we need to background the main compute and then wait (during which time signals are received)
 # disable ERR trap in the subshell so fmripost-aroma's non-zero exit (even on success) does not write a fail file
@@ -87,7 +88,7 @@ log_message INFO Starting aroma for subject $sub_id with mem: $mem and cpus: $SL
 (
   set +eE
   trap - ERR
-  rel $rel_flag $log_flag singularity run --cleanenv --containall -B "$loc_bids_root" -B "$loc_scratch" \
+  rel $rel_flag $log_flag singularity run --cleanenv --containall -B "$bg_bids_bind" -B "$loc_scratch" \
     -B "$loc_mrproc_root" "$aroma_container" \
     "$loc_bids_root" "$loc_mrproc_root/" participant \
     $cli_options # all options setup by submit_aroma()
@@ -105,7 +106,7 @@ log_message DEBUG "Exit status of fmripost-aroma is $cmd_status, success is $suc
 
 [ -f "${loc_mrproc_root}/sub-${sub_id}.html" ] && mv "${loc_mrproc_root}/sub-${sub_id}.html" "${loc_mrproc_root}/sub-${sub_id}_aroma.html"
 [ -f "${loc_mrproc_root}/sub-${sub_id}_fmriprep.html" ] && mv "${loc_mrproc_root}/sub-${sub_id}_fmriprep.html" "${loc_mrproc_root}/sub-${sub_id}.html"
-# [[ $cmd_status -eq 0 && $debug_pipeline -eq 0 ]] && date +"%Y-%m-%d %H:%M:%S" > "$complete_file"
+# [[ $cmd_status -eq 0 && $debug_pipeline -eq 0 ]] && bg_complete_marker "$complete_file" "$out_dir"
 
 if [[ $success -eq 0 ]]; then
   if [[ "$aroma_cleanup" == "TRUE" || "$aroma_cleanup" -eq 1 ]]; then
@@ -113,14 +114,14 @@ if [[ $success -eq 0 ]]; then
     rel $rel_flag $log_flag find "$out_dir" -type f -name "*space-MNI152NLin6Asym_res-2*" -delete
   fi
   cleanup_fail_marker "$complete_file"
-  [[ $debug_pipeline -eq 0 ]] && date +"%Y-%m-%d %H:%M:%S" > "$complete_file"
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
+  [[ $debug_pipeline -eq 0 ]] && bg_complete_marker "$complete_file" "$out_dir"
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
   log_message INFO "Finished aroma for subject $sub_id (time elapsed: $(time_elapsed))"
 else
   fail_file="${complete_file%_complete}_fail"
   archive_file "$fail_file"
   [[ $debug_pipeline -eq 0 ]] && date +"%Y-%m-%d %H:%M:%S" > "$fail_file"
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
   log_message ERROR "aroma failed for subject $sub_id (exit status $cmd_status; success flag $success)"
 fi
 

@@ -26,6 +26,8 @@ allocate_job_contract <- function(tracking_sqlite_db, tracking_args) {
   contract_dir <- file.path(directory, contract_id)
   list(
     contract_id = contract_id,
+    stage = tracking_args$stage,
+    unit_key = tracking_args$unit_key,
     directory = contract_dir,
     manifest_path = file.path(contract_dir, "job-manifest.json"),
     receipt_path = file.path(contract_dir, "runtime-receipt.json")
@@ -113,7 +115,7 @@ redact_job_contract_command <- function(command, env_variables) {
 default_job_contract_environment_artifacts <- function() {
   c(
     # Run inputs whose contents determine what the scheduled job executes.
-    "snapshot_rds", "filelist_path", "heudiconv_heuristic",
+    "snapshot_rds", "generation_plan", "filelist_path", "heudiconv_heuristic",
     "fs_license_file", "bids_validator", "flywheel_cmd",
     # Container images and executable scripts used by current pipeline stages.
     "heudiconv_container", "fmriprep_container", "mriqc_container",
@@ -280,6 +282,7 @@ write_job_manifest <- function(contract, script, scheduler, scheduler_executable
     }
   )
   path <- write_job_contract_once(manifest, contract$manifest_path, "Job manifest")
+  writeLines(unname(tools::md5sum(path)), paste0(path, ".md5"))
   list(
     contract_id = contract$contract_id,
     path = path,
@@ -417,11 +420,13 @@ job_runtime_details <- function() {
 
 persist_job_runtime_receipt <- function(receipt, receipt_path, sqlite_db,
                                         job_id, contract_status) {
-  receipt_path <- write_job_contract_once(
-    receipt, receipt_path, "Runtime receipt"
-  )
-  receipt_checksum <- unname(tools::md5sum(receipt_path))
-  try(submit_tracking_query(
+  receipt_path <- tryCatch(write_job_contract_once(receipt, receipt_path, "Runtime receipt"),
+    error = function(error) {
+      if (nzchar(sqlite_db)) stop(error)
+      message("Cannot publish runtime verification receipt: ", conditionMessage(error))
+      receipt_path
+    })
+  if (nzchar(sqlite_db)) try(submit_tracking_query(
     paste(
       "UPDATE job_tracking SET runtime_receipt_path = ?,",
       "runtime_receipt_checksum = ?, runtime_host = ?, contract_status = ?",
@@ -429,7 +434,7 @@ persist_job_runtime_receipt <- function(receipt, receipt_path, sqlite_db,
     ),
     sqlite_db = sqlite_db,
     param = list(
-      receipt_path, receipt_checksum, unname(Sys.info()[["nodename"]]),
+      receipt_path, unname(tools::md5sum(receipt_path)), unname(Sys.info()[["nodename"]]),
       contract_status, job_id
     )
   ), silent = TRUE)
@@ -480,7 +485,7 @@ verify_job_contract_artifacts <- function(artifacts, manifest_path) {
 record_job_runtime_receipt <- function(sqlite_db, job_id, manifest_path = NULL) {
   checkmate::assert_string(sqlite_db)
   checkmate::assert_string(job_id)
-  row <- job_contract_row(sqlite_db, job_id)
+  row <- if (nzchar(sqlite_db)) job_contract_row(sqlite_db, job_id) else NULL
   has_manifest_path <- checkmate::test_string(manifest_path) && nzchar(manifest_path)
   if (!has_manifest_path) {
     manifest_path <- Sys.getenv("BG_JOB_MANIFEST", unset = "")
@@ -495,6 +500,9 @@ record_job_runtime_receipt <- function(sqlite_db, job_id, manifest_path = NULL) 
   }
   manifest_path <- normalizePath(manifest_path, winslash = "/", mustWork = FALSE)
   receipt_path <- file.path(dirname(manifest_path), "runtime-receipt.json")
+  if (!nzchar(sqlite_db)) {
+    receipt_path <- file.path(dirname(manifest_path), paste0("runtime-", Sys.getenv("BG_EXECUTION"), ".json"))
+  }
   if (file.exists(receipt_path)) {
     receipt <- tryCatch(
       jsonlite::read_json(receipt_path, simplifyVector = TRUE),
@@ -512,6 +520,9 @@ record_job_runtime_receipt <- function(sqlite_db, job_id, manifest_path = NULL) 
   expected_manifest_checksum <- job_contract_row_value(
     row, "job_manifest_checksum"
   )
+  if (!nzchar(sqlite_db)) {
+    expected_manifest_checksum <- readLines(paste0(manifest_path, ".md5"), n = 1L)
+  }
   manifest_exists <- file.exists(manifest_path) && !dir.exists(manifest_path)
   observed_manifest_checksum <- if (manifest_exists) {
     unname(tools::md5sum(manifest_path))

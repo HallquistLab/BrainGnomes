@@ -1,8 +1,8 @@
 #' Run BIDS validation on the project BIDS directory
 #'
-#' BIDS validation is configured with the project but submitted separately
-#' through this function. It is not a \code{run_project()} stage and can be
-#' invoked whenever validation of the project BIDS directory is desired.
+#' Submit validation independently for the configured BIDS dataset. A mixed run
+#' with cohort publication enabled also uses this function to validate its
+#' published dataset snapshot before releasing downstream work.
 #'
 #' @param scfg A `bg_project_cfg` object, YAML configuration file, or project
 #'   directory containing `project_config.yaml`. Defaults to the current working
@@ -46,6 +46,8 @@ run_bids_validation <- function(scfg = getwd(), outfile = NULL, wait_jobs = NULL
   set_logger_threshold(lg, log_level_value)
 
   env_variables <- c(
+    generation_evidence = attr(scfg, "validation_evidence", exact = TRUE),
+    generation_id = attr(scfg, "bids_generation", exact = TRUE),
     debug_pipeline = scfg$debug,
     pkg_dir = find.package(package = "BrainGnomes"),
     R_HOME = R.home(),
@@ -76,6 +78,9 @@ run_bids_validation <- function(scfg = getwd(), outfile = NULL, wait_jobs = NULL
     stderr_log = unname(env_variables["stderr_log"])
   )
   
+  if (!is.null(attr(scfg, "bids_generation", exact = TRUE))) {
+    tracking_args$unit_key <- paste(tracking_args$unit_key, sequence_id, sep = "::")
+  }
   job_id <- submit_bids_validation(
     scfg,
     sub_dir = scfg$metadata$bids_directory,

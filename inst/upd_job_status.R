@@ -64,7 +64,7 @@ if (is.null(args$sqlite_db) || identical(args$sqlite_db, "")) {
 # Very short jobs, especially array tasks, can start before the submission
 # process has finished inserting their tracking row. Resolve/retry here so the
 # STARTED receipt is not lost to that scheduler race.
-if (isTRUE(toupper(args$status) == "STARTED")) {
+if (!nzchar(Sys.getenv("BG_RECEIPT_DIR")) && isTRUE(toupper(args$status) == "STARTED")) {
   for (attempt in seq_len(40L)) {
     resolved_job_id <- BrainGnomes:::resolve_tracked_job_id(
       args$sqlite_db, args$job_id

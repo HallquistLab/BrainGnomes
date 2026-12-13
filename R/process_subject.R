@@ -244,17 +244,29 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
     if (!isTRUE(steps[[name]])) {
       to_log(lg, "debug", "Skipping {name} for {sub_id} because step is not requested.")
       return(job_id)
-    } else if (file_exists && !isTRUE(scfg$force)) {
+    }
+    # A requeued release controller must reuse its earlier downstream dispatch.
+    generation <- attr(scfg, "bids_generation", exact = TRUE)
+    if (!is.null(generation)) {
+      key <- tracking_unit_key(name, stream, sub_id, if (session_level) ses_id)
+      prior <- generation_allocation(scfg$metadata$sqlite_db, generation, name, key,
+        if (name == "postprocess") "sentinel" else "subject")
+      if (!is.null(prior)) return(prior)
+    }
+    # The cohort controller already checked completion for this conversion.
+    # Its publisher owns the canonical markers until the replacement is complete.
+    staged <- name == "bids_conversion" && !is.null(attr(scfg, "conversion_stage", exact = TRUE))
+    if (!staged && file_exists && !isTRUE(scfg$force)) {
       to_log(lg, "info", "Skipping {name_tag} for {sub_id} because {complete_file} already exists and force = FALSE.")
       return(job_id)
     }
     
     # clear existing complete file if we are starting over on this step
-    if (file_exists) {
+    if (!staged && file_exists) {
       to_log(lg, "info", "Removing existing .complete file: {complete_file}")
       unlink(complete_file)
     }
-    if (isTRUE(scfg$force) && fail_exists) {
+    if (!staged && isTRUE(scfg$force) && fail_exists) {
       to_log(lg, "info", "Removing existing .fail file: {fail_file}")
       unlink(fail_file)
     }
@@ -381,6 +393,9 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
   n_inputs <- nrow(sub_cfg)
   
   # need unlist because NULL will be returned for jobs not submitted -- yielding a weird list of NULLs
+  if (!is.null(attr(scfg, "conversion_stage", exact = TRUE))) {
+    return(submit_step("bids_conversion", parent_ids = parent_ids))
+  }
   bids_conversion_ids <- unlist(lapply(seq_len(n_inputs), function(idx) submit_step("bids_conversion", row_idx = idx, parent_ids = parent_ids)))
   if (isTRUE(preflight_state$failed)) return(TRUE)
   
@@ -537,9 +552,13 @@ submit_bids_conversion <- function(scfg, sub_dir = NULL, sub_id = NULL, ses_id =
 
   env_variables <- c(
     env_variables,
+    conversion_stage = attr(scfg, "conversion_stage", exact = TRUE),
+    reuse_conversion = if (isTRUE(scfg$force) && is.null(attr(scfg, "retry_work_units"))) "0" else "1",
     heudiconv_container = scfg$compute_environment$heudiconv_container,
     loc_sub_dicoms = sub_dir,
     loc_bids_root = scfg$metadata$bids_directory,
+    generation_evidence = attr(scfg, "validation_evidence", exact = TRUE),
+    generation_id = attr(scfg, "bids_generation", exact = TRUE),
     heudiconv_heuristic = scfg$bids_conversion$heuristic_file,
     sub_id = sub_id,
     ses_id = ses_id
@@ -635,6 +654,7 @@ submit_fmriprep <- function(scfg, sub_dir = NULL, sub_id = NULL, ses_id = NULL, 
   # for the mem request, have fmriprep request a bit less than the job gets itself
   # https://neurostars.org/t/fmriprep-failing-on-hpc-via-singularity/26342/27
   cli_options <- set_cli_options(scfg$fmriprep$cli_options, c(
+    if (!is.null(attr(scfg, "validation_evidence", exact = TRUE))) "--skip-bids-validation",
     glue("--nthreads {scfg$fmriprep$ncores}"),
     glue("--omp-nthreads {scfg$fmriprep$ncores}"),
     glue("--participant_label {sub_id}"),
@@ -655,6 +675,8 @@ submit_fmriprep <- function(scfg, sub_dir = NULL, sub_id = NULL, ses_id = NULL, 
     sub_id = sub_id,
     ses_id = ses_id,
     loc_bids_root = scfg$metadata$bids_directory,
+    generation_evidence = attr(scfg, "validation_evidence", exact = TRUE),
+    generation_id = attr(scfg, "bids_generation", exact = TRUE),
     loc_mrproc_root = scfg$metadata$fmriprep_directory,
     loc_scratch = scfg$metadata$scratch_directory,
     templateflow_home = normalizePath(scfg$metadata$templateflow_home),
@@ -700,6 +722,8 @@ submit_mriqc <- function(scfg, sub_dir = NULL, sub_id = NULL, ses_id = NULL, env
     sub_id = sub_id,
     ses_id = ses_id,
     loc_bids_root = scfg$metadata$bids_directory,
+    generation_evidence = attr(scfg, "validation_evidence", exact = TRUE),
+    generation_id = attr(scfg, "bids_generation", exact = TRUE),
     loc_mriqc_root = scfg$metadata$mriqc_directory,
     loc_scratch = scfg$metadata$scratch_directory,
     templateflow_home = normalizePath(scfg$metadata$templateflow_home),
@@ -756,6 +780,8 @@ submit_aroma <- function(scfg, sub_dir = NULL, sub_id = NULL, ses_id = NULL, env
     sub_id = sub_id,
     ses_id = ses_id,
     loc_bids_root = scfg$metadata$bids_directory,
+    generation_evidence = attr(scfg, "validation_evidence", exact = TRUE),
+    generation_id = attr(scfg, "bids_generation", exact = TRUE),
     loc_mrproc_root = scfg$metadata$fmriprep_directory,
     loc_scratch = scfg$metadata$scratch_directory,
     cli_options = cli_options,
@@ -823,7 +849,10 @@ sched_script = NULL, sched_args = NULL, parent_ids = NULL, lg = NULL, pp_stream 
     out_dir = out_dir
   )
 
-  parent_jid <- cluster_job_submit(sched_script,
+  generation <- attr(scfg, "bids_generation", exact = TRUE)
+  parent_jid <- if (!is.null(generation)) generation_allocation(tracking_sqlite_db, generation,
+    "postprocess", tracking_args$unit_key, "controller")
+  if (is.null(parent_jid)) parent_jid <- cluster_job_submit(sched_script,
     scheduler = scfg$compute_environment$scheduler,
     sched_args = sched_args, env_variables = env_variables,
     wait_jobs = parent_ids, echo = FALSE,
@@ -852,6 +881,7 @@ sched_script = NULL, sched_args = NULL, parent_ids = NULL, lg = NULL, pp_stream 
 
     sentinel_env <- c(
       env_variables,
+      postprocess_bids_desc = pp_cfg$bids_desc,
       parent_job_id = parent_jid
     )
 

@@ -34,6 +34,7 @@
   con <- DBI::dbConnect(RSQLite::SQLite(), db, synchronous = NULL)
   on.exit(DBI::dbDisconnect(con), add = TRUE)
   RSQLite::sqliteSetBusyHandler(con, 10000L)
+  reconcile_worker_receipts(db, con)
   query <- "SELECT * FROM job_tracking WHERE sequence_id IS NOT NULL"
   params <- NULL
   if (!is.null(run_id)) {

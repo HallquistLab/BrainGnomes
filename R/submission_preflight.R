@@ -9,6 +9,7 @@ read_submission_preflight_records <- function(sqlite_db) {
                         synchronous = NULL)
   on.exit(DBI::dbDisconnect(con), add = TRUE)
   RSQLite::sqliteSetBusyHandler(con, 10000L)
+  reconcile_worker_receipts(sqlite_db, con)
   has_jobs <- DBI::dbExistsTable(con, "job_tracking")
   if (has_jobs) {
     fields <- DBI::dbListFields(con, "job_tracking")
@@ -205,7 +206,8 @@ assess_project_submission <- function(scfg, execution, refresh = FALSE,
 #' @return The preflight report; live blockers raise bg_submission_preflight_error.
 #' @noRd
 prepare_project_submission <- function(scfg, execution, dry_run = FALSE, current_run_id = NULL) {
-  cli::cli_alert_info("Checking submission records for this request (metadata only)...")
+  cli::cli_alert_info("Checking submission records for this request...")
+  if (!dry_run) reconcile_worker_receipts(scfg$metadata$sqlite_db)
   report <- assess_project_submission(scfg, execution, refresh = !dry_run,
                                       current_run_id = current_run_id)
   if (!dry_run && !is.null(report$observations) && nrow(report$observations) > 0L) {

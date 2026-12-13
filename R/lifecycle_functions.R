@@ -99,6 +99,14 @@ validate_project_config <- function(input = getwd(), quiet = FALSE, steps = NULL
         selection <- if (is.null(steps)) NULL else resolve_project_selection(
           scfg, steps, postprocess_streams, extract_streams
         )
+        checkmate::assert_flag(scfg$bids_conversion$cohort_publication, null.ok = TRUE)
+        if (!is.null(selection) && isTRUE(scfg$bids_conversion$cohort_publication) &&
+            needs_bids_gate(setNames(rep(TRUE, length(selection$steps)), selection$steps))) {
+          validator <- scfg$compute_environment$bids_validator
+          if (!validate_exists(validator) || file.access(validator, 1) != 0) {
+            stop("A gated cohort run requires an executable compute_environment/bids_validator.")
+          }
+        }
         validate_project(scfg, quiet = TRUE, correct_problems = FALSE, selection = selection)
       },
       error = function(e) {
@@ -711,16 +719,28 @@ build_project_jobs <- function(scfg, execution) {
         collapse = ","
       )
     }
+    cohort <- "bids_conversion" %in% resolved_steps && isTRUE(scfg$bids_conversion$cohort_publication)
+    if (cohort && stage != "bids_conversion") {
+      dependency <- paste(unique(c("bids_release", setdiff(strsplit(dependency, ",")[[1L]], "bids_conversion"))), collapse = ",")
+    }
     add_job(
       stage,
       scope = if (stage == "bids_conversion") "session" else "subject",
       n_jobs = scope_count(stage),
       depends_on = dependency
     )
+    if (cohort && stage == "bids_conversion") {
+      add_job("bids_publication", scope = "project", n_jobs = 1L, depends_on = "afterany:bids_conversion")
+      if (needs_bids_gate(execution$step_flags)) {
+        add_job("bids_validation", scope = "project", n_jobs = 1L, depends_on = "bids_publication")
+        add_job("bids_release", scope = "project", n_jobs = 1L, depends_on = "afterany:bids_validation")
+      }
+    }
   }
   if ("postprocess" %in% resolved_steps) {
     for (stream in postprocess_streams) {
       deps <- intersect(c("fmriprep", "aroma"), resolved_steps)
+      if ("bids_release" %in% jobs$stage) deps <- c("bids_release", deps)
       add_job(
         "postprocess", stream, "session", scope_count("postprocess", stream),
         paste(deps, collapse = ",")
@@ -730,6 +750,7 @@ build_project_jobs <- function(scfg, execution) {
   if ("extract_rois" %in% resolved_steps) {
     for (stream in extract_streams) {
       deps <- intersect("postprocess", resolved_steps)
+      if ("bids_release" %in% jobs$stage) deps <- c("bids_release", deps)
       add_job(
         "extract_rois", stream, "session", scope_count("extract_rois", stream),
         paste(deps, collapse = ",")

@@ -432,25 +432,36 @@ add_tracked_job_parent = function(sqlite_db = NULL, job_id = NULL, parent_job_id
 #' @param sqlite_db Existing tracking database.
 #' @param job_id Failed root allocation.
 #' @param exclude Allocation IDs whose entire descendant branches are excluded.
+#' @param connection Optional open importer transaction.
 #' @return Number of pending descendants marked blocked, invisibly.
 #' @noRd
-cascade_tracked_job_failure <- function(sqlite_db, job_id, exclude = NULL) {
+cascade_tracked_job_failure <- function(sqlite_db, job_id, exclude = NULL, connection = NULL) {
   excluded <- unique(c(job_id, as.character(exclude)))
+  # An after-any publisher or sentinel still has work to do when its parent fails.
+  # Stop traversal at that edge, including the subtree it will decide to release.
+  has_registry <- if (is.null(connection)) sqlite_table_exists(sqlite_db, "job_submission_attempts") else {
+    DBI::dbExistsTable(connection, "job_submission_attempts")
+  }
+  success_edge <- if (has_registry) paste(
+    " AND NOT EXISTS (SELECT 1 FROM job_submission_attempts a WHERE a.contract_id=child.contract_id",
+    " AND json_valid(a.tracking_metadata) AND json_extract(a.tracking_metadata,'$.dependency_condition')='afterany') "
+  ) else " "
   placeholders <- paste(rep("?", length(excluded)), collapse = ",")
   # UNION (not UNION ALL) bounds traversal even if a legacy database contains
   # a cycle. Status predicates are checked by SQLite at write time, not from
   # an earlier, potentially stale snapshot of the dependency tree.
   query <- paste0(
     "WITH RECURSIVE descendants(id) AS (",
-    "SELECT id FROM job_tracking WHERE parent_id = (SELECT id FROM job_tracking WHERE job_id = ?) ",
-    "AND job_id NOT IN (", placeholders, ") UNION ",
+    "SELECT child.id FROM job_tracking child WHERE child.parent_id = (SELECT id FROM job_tracking WHERE job_id = ?) ",
+    "AND child.job_id NOT IN (", placeholders, ")", success_edge, " UNION ",
     "SELECT child.id FROM job_tracking child JOIN descendants parent ON child.parent_id = parent.id ",
-    "WHERE child.job_id NOT IN (", placeholders, ")) ",
+    "WHERE child.job_id NOT IN (", placeholders, ")", success_edge, ") ",
     "UPDATE job_tracking SET status = 'FAILED_BY_EXT', time_ended = ? ",
     "WHERE id IN (SELECT id FROM descendants) AND (status IS NULL OR UPPER(TRIM(status)) IN ('QUEUED','UNKNOWN'))"
   )
-  submit_tracking_query(query, sqlite_db,
-    param = c(list(job_id), as.list(excluded), as.list(excluded), list(job_contract_timestamp())))
+  params <- c(list(job_id), as.list(excluded), as.list(excluded), list(job_contract_timestamp()))
+  if (!is.null(connection)) return(DBI::dbExecute(connection, query, params = params))
+  submit_tracking_query(query, sqlite_db, param = params)
 }
 
 #' Update Job Status in Tracking SQLite Database
@@ -512,6 +523,9 @@ cascade_tracked_job_failure <- function(sqlite_db, job_id, exclude = NULL) {
 update_tracked_job_status <- function(sqlite_db = NULL, job_id = NULL, status, 
                                       output_manifest = NULL, cascade = FALSE, exclude = NULL,
                                       strict = FALSE) {
+  if (nzchar(Sys.getenv("BG_RECEIPT_DIR")) && identical(sqlite_db, Sys.getenv("sqlite_db"))) {
+    return(write_worker_status(job_id, status, output_manifest, cascade))
+  }
   checkmate::assert_flag(strict)
   if (strict) {
     checkmate::assert_string(sqlite_db)
@@ -705,6 +719,7 @@ get_tracked_job_status <- function(job_id = NULL, return_children = FALSE, retur
   })
   df <- tryCatch({
     RSQLite::sqliteSetBusyHandler(con, 10000L)
+    reconcile_worker_receipts(sqlite_db, con)
     dbGetQuery(con, str, params = param)
   }, error = function(e) {
     stop(format_tracking_db_error(sqlite_db, operation = "get_tracked_job_status query", err = e), call. = FALSE)

@@ -10,6 +10,7 @@ cd "$PBS_O_WORKDIR"
 # source bash functions used in pipeline shell scripts
 [ -z "$pkg_dir" ] && echo "pkg_dir not set. Cannot locate required helper scripts" && exit 1
 source "${pkg_dir}/shell_functions"
+bg_bids_reader "$loc_bids_root"
 
 # Set trap for common termination signals and errors
 trap 'trap_job_failure mriqc SIGTERM' SIGTERM
@@ -60,14 +61,14 @@ templateflow_home=$(abspath "$templateflow_home")
 
 log_message INFO Starting mriqc for subject $sub_id in $out_dir
 
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTED"
 
 # expose TemplateFlow cache inside the container
 rel $rel_flag $log_flag export TEMPLATEFLOW_HOME="$templateflow_home"
 rel $rel_flag $log_flag export APPTAINERENV_TEMPLATEFLOW_HOME="$templateflow_home"
 
 # to trap sigterm, we need to background the main compute and then wait (during which time signals are received)
-rel $rel_flag $log_flag singularity run --cleanenv --net --network none -B "$loc_bids_root" -B "$loc_scratch" \
+rel $rel_flag $log_flag singularity run --cleanenv --net --network none -B "$bg_bids_bind" -B "$loc_scratch" \
   -B "$loc_mriqc_root" -B "$templateflow_home" "$mriqc_container" \
   "$loc_bids_root" "$loc_mriqc_root/" participant \
   $cli_options & # all options setup by submit_mriqc()
@@ -76,11 +77,11 @@ run_bg_and_wait "$cmd_pid" cmd_status
 
 if [[ $cmd_status -eq 0 ]]; then
   cleanup_fail_marker "$complete_file"
-  [[ $debug_pipeline -eq 0 ]] && date +"%Y-%m-%d %H:%M:%S" > "$complete_file"
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED"
+  [[ $debug_pipeline -eq 0 ]] && bg_complete_marker "$complete_file" "$out_dir"
+  bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED"
   log_message INFO Finished mriqc for subject $sub_id
 else
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
+  bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
   log_message ERROR "mriqc failed for subject $sub_id (exit code $cmd_status)"
 fi
 exit $cmd_status

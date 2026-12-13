@@ -135,7 +135,7 @@ PY
 log_message INFO "Prefetching TemplateFlow resources into $templateflow_home for spaces: $prefetch_spaces"
 start_time=$(date +%s)
 
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTED"
 
 # export necessary environment variables for the container
 rel $rel_flag $log_flag export TEMPLATEFLOW_HOME="$templateflow_home"
@@ -160,14 +160,14 @@ run_bg_and_wait "$cmd_pid" cmd_status
 
 if [[ $cmd_status -eq 0 ]]; then
   if [[ -s "$prefetch_manifest_file" ]]; then
-    "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_manifest_file "$prefetch_manifest_file"
+    bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_manifest_file "$prefetch_manifest_file"
   else
-    "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$templateflow_home"
+    bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$templateflow_home"
   fi
   log_message INFO "Finished TemplateFlow prefetch (time elapsed: $(time_elapsed))"
 else
   write_prefetch_failed_state_fallback
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
+  bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
   log_message ERROR "TemplateFlow prefetch failed (exit code $cmd_status)"
 fi
 

@@ -538,3 +538,64 @@ rm_cli_fields() {
     }
   '
 }
+
+# Report status with legacy strict semantics for older, unspooled workers.
+bg_report_status() {
+  if [[ -n "${BG_RECEIPT_DIR:-}" ]]; then
+    # The enclosing bootstrap has already persisted the start of this execution.
+    [[ "$*" == *"--status STARTED" && "$2" == "$BG_WORKER_JOB_ID" ]] && return 0
+    "${R_HOME}/bin/Rscript" "$upd_job_status_path" "$@" ||
+      printf 'BrainGnomes status helper failed for receipt spool %s\n' "$BG_RECEIPT_DIR" >&2
+    return 0
+  fi
+  "${R_HOME}/bin/Rscript" "$upd_job_status_path" "$@"
+}
+
+# Cooperating readers and writers lock the same canonical filesystem object.
+# Refuse to expose an incomplete transaction until the publisher replays it.
+bg_bids_lock() {
+  local root state
+  root=$(realpath -e -- "$1") || return 1
+  state="$(dirname -- "$root")/.$(basename -- "$root").braingnomes"
+  # The lock file must live outside the dataset; readers of read-only external
+  # datasets can lock the root itself when the parent is immutable.
+  if [[ ! -d "$state" && ! -w "$(dirname -- "$root")" ]]; then
+    [[ "$2" == shared ]] || return 1
+    exec {bg_bids_fd}<"$root"
+  else
+    mkdir -p -- "$state" || return 1
+    if [[ ! -e "$state/lock" ]]; then touch "$state/lock" || return 1; fi
+    if [[ "$2" == exclusive ]]; then
+      exec {bg_bids_fd}>>"$state/lock"
+    else
+      exec {bg_bids_fd}<"$state/lock"
+    fi
+  fi
+  flock "--$2" "$bg_bids_fd" || return 1
+  if [[ -e "$state/publication.json" ]]; then
+    printf 'BIDS publication journal requires recovery at %s\n' "$state" >&2
+    return 1
+  fi
+}
+
+# Write the legacy timestamp plus exact attempt, execution and output location.
+bg_complete_marker() {
+  local marker=$1 directory=$2 temp
+  temp=$(mktemp "${marker}.XXXXXXXX") || return 1
+  {
+    date +"%Y-%m-%d %H:%M:%S"
+    if [[ -n "${BG_RECEIPT_DIR:-}" ]]; then
+      printf '%s\t%s\t%s\n' "$BG_ATTEMPT_ID" "$BG_EXECUTION" "$directory"
+    fi
+  } > "$temp" && mv -- "$temp" "$marker"
+}
+
+# Check the run-scoped authorization before handing an immutable view to a container.
+bg_bids_reader() {
+  bg_bids_lock "$1" shared || return 1
+  bg_bids_bind=$1
+  if [[ -n "${generation_id:-}" ]]; then
+    [[ -r "$generation_evidence" && "$(< "$generation_evidence")" == "$generation_id" ]] || return 1
+    bg_bids_bind="$1:$1:ro"
+  fi
+}
