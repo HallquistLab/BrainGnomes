@@ -32,6 +32,7 @@ trap 'traperror mriqc $? $LINENO ${BASH_LINENO[0]} "$BASH_COMMAND" $(printf "::%
 [ -z "$loc_bids_root" ] && echo "loc_bids_root not set. Exiting." && exit 1
 [ ! -d "$loc_bids_root" ] && echo "loc_bids_root $loc_bids_root not found. Exiting" && exit 1
 [ ! -r "$loc_bids_root" ] && echo "loc_bids_root $loc_bids_root not readable. Exiting" && exit 1
+loc_bids_root=$(CDPATH= cd -P -- "$loc_bids_root" && pwd -P)
 [ -z "$templateflow_home" ] && echo "templateflow_home not set. Exiting." && exit 1
 [ ! -d "$templateflow_home" ] && log_message INFO "Creating missing templateflow_home directory: $templateflow_home" && mkdir -p "$templateflow_home"
 [ -z "$sub_id" ] && echo "sub_id not set. Exiting." && exit 1
@@ -53,7 +54,7 @@ stderr_log="${stderr_log//%j/$SLURM_JOB_ID}"
 ###
 out_dir="${loc_mriqc_root}/sub-${sub_id}"
 mkdir -p "$out_dir"
-cd $out_dir || { echo "Failed to change directory to $out_dir"; exit 1; }
+cd "$out_dir" || { echo "Failed to change directory to $out_dir"; exit 1; }
 
 ####
 log_flag=""

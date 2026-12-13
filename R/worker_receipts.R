@@ -42,6 +42,7 @@ pending_worker_events <- function(con, unit_key = NULL) {
   attempts <- if (is.null(unit_key)) DBI::dbGetQuery(con, query) else {
     DBI::dbGetQuery(con, paste(query, "AND unit_key = ?"), params = list(unit_key))
   }
+  if (!nrow(attempts)) return(list())
   imported <- if (DBI::dbExistsTable(con, "worker_events")) {
     DBI::dbGetQuery(con, "SELECT path FROM worker_events")$path
   } else character()
@@ -52,16 +53,22 @@ pending_worker_events <- function(con, unit_key = NULL) {
   errors <- character()
   for (i in seq_len(nrow(attempts))) {
     directory <- file.path(dirname(attempts$manifest_path[i]), "receipts-v1")
-    if (!dir.exists(directory)) next
     if (attempts$submission_state[i] %in% c("SUBMITTING", "UNKNOWN")) {
       path <- file.path(dirname(directory), "submission-ack.json")
       if (file.exists(path) && !(path %in% imported)) {
         ack_event <- tryCatch({
           ack <- jsonlite::read_json(path)
-          if (!identical(ack$contract_id, attempts$contract_id[i])) {
+          if (!identical(ack$contract_id, attempts$contract_id[i]) ||
+              !identical(ack$schema_version, "brain-gnomes-submission-ack-v1") ||
+              !checkmate::test_choice(ack$state, c("ACCEPTED", "UNKNOWN", "REJECTED")) ||
+              !checkmate::test_string(ack$recorded_at, min.chars = 1L)) {
             stop("Invalid submission acknowledgement: ", path, call. = FALSE)
           }
           if (identical(ack$state, "ACCEPTED")) {
+            if (!checkmate::test_string(ack$job_id) ||
+                !identical(parse_job_submission_id(ack$job_id, "qsub"), ack$job_id)) {
+              stop("Invalid submission acknowledgement job ID: ", path, call. = FALSE)
+            }
             job <- sub("\\[[0-9]+\\]", "[]", ack$job_id)
             list(path = path, contract = ack$contract_id,
               job = job, task = "allocation", instance = "0", restart = -1L, kind = "ACK",
@@ -69,12 +76,13 @@ pending_worker_events <- function(con, unit_key = NULL) {
               cascade = 0L, signal = "-", event_id = paste0(ack$contract_id, "/ack"))
           }
         }, error = function(e) {
-          errors <<- c(errors, conditionMessage(e))
+          errors <<- c(errors, paste("Cannot parse submission acknowledgement", path, conditionMessage(e)))
           NULL
         })
         if (!is.null(ack_event)) events[[length(events) + 1L]] <- ack_event
       }
     }
+    if (!dir.exists(directory)) next
     if (file.access(directory, 5) != 0L) {
       errors <- c(errors, paste("Cannot read worker receipt directory:", directory))
       next
@@ -125,6 +133,10 @@ read_worker_event <- function(path, attempt) {
   # Canonical PBS array allocation. A Slurm task may report its element ID.
   job <- sub("\\[[0-9]+\\]", "[]", f[3])
   target <- if (f[4] != "allocation" || f[10] == f[3]) job else sub("\\[[0-9]+\\]", "[]", f[10])
+  if (!identical(parse_job_submission_id(job, "qsub"), job) ||
+      !identical(parse_job_submission_id(target, "qsub"), target)) {
+    stop("Malformed worker receipt allocation: ", path, call. = FALSE)
+  }
   manifest <- NA_character_
   if (f[11] != "-") {
     manifest_path <- file.path(dirname(path), f[11])
@@ -158,50 +170,43 @@ apply_worker_outcome <- function(con, event) {
   if (!nrow(history)) stop("Receipt does not belong to target run: ", event$path)
   if (any(history$kind != "ACK")) history <- history[history$kind != "ACK", , drop = FALSE]
   own <- history[history$job == history$target, , drop = FALSE]
-  # The sentinel owns the final aggregate for its controller and array, but
-  # start time, exit code, and runtime receipt still belong to the target's own execution.
-  aggregate <- history$job != history$target
-  has_aggregate <- any(aggregate)
-  if (has_aggregate) history <- history[aggregate, , drop = FALSE]
-  if (all(history$task != "allocation")) {
-    history <- history[history$kind == "STARTED", , drop = FALSE]
-    if (!nrow(history)) return(invisible(NULL))
+  aggregate <- history[history$job != history$target, , drop = FALSE]
+  if (any(own$task == "allocation")) {
+    own <- own[own$task == "allocation", , drop = FALSE]
+    own <- own[own$instance == own$instance[1L], , drop = FALSE]
   } else {
-    history <- history[history$task == "allocation", , drop = FALSE]
-    history <- history[history$instance == history$instance[1L], , drop = FALSE]
+    # Individual task exits never decide an array's aggregate outcome.
+    own <- own[own$kind == "STARTED", , drop = FALSE]
   }
+  # The sentinel controls only the aggregate outcome. Execution metadata
+  # belongs to the target, even when its events arrive after the sentinel.
+  history <- if (nrow(aggregate)) {
+    aggregate[aggregate$instance == aggregate$instance[1L], , drop = FALSE]
+  } else own
+  if (!nrow(history)) return(invisible(NULL))
   terminal <- history$kind
   exit <- terminal %in% c("EXIT","BOOTSTRAP")
   terminal[exit] <- ifelse(history$code[exit] == 0, "COMPLETED", "FAILED")
   outcomes <- unique(terminal[terminal %in% c("COMPLETED","FAILED","CANCELLED","FAILED_BY_EXT")])
-  if (has_aggregate) {
-    own_is_alloc <- any(own$task == "allocation")
-    own_alloc <- if (own_is_alloc) {
-      a <- own[own$task == "allocation", , drop = FALSE]
-      a[a$instance == a$instance[1L], , drop = FALSE]
-    } else own
-    started <- own_alloc$stamp[own_alloc$kind == "STARTED"]
-    own_exit <- if (own_is_alloc) own_alloc$kind %in% c("EXIT", "BOOTSTRAP") else logical(0)
-    exit_code_val <- if (any(own_exit)) own_alloc$code[own_exit][1L] else row$exit_code[[1L]]
-    runtime_instance <- if (nrow(own_alloc)) own_alloc$instance[1L] else NA_character_
-  } else {
-    started <- history$stamp[history$kind == "STARTED"]
-    exit_code_val <- if (any(exit)) history$code[exit][1L] else row$exit_code[[1L]]
-    runtime_instance <- history$instance[1L]
-  }
+  started <- own$stamp[own$kind == "STARTED"]
+  own_exit <- own$kind %in% c("EXIT", "BOOTSTRAP")
+  runtime_instance <- own$instance[1L]
   ended <- history$stamp[terminal %in% outcomes]
   manifest <- history$manifest[!is.na(history$manifest)]
   status <- if (length(outcomes) > 1L) "UNKNOWN" else if (length(outcomes)) outcomes else if (length(started)) "STARTED" else "QUEUED"
   category <- if (length(outcomes) > 1L) "RECEIPT_CONFLICT" else if ("BOOTSTRAP" %in% history$kind) "BOOTSTRAP" else NA_character_
-  # Scheduler terminal evidence survives delayed progress reports.
   if (!length(outcomes) && row$scheduler_terminal_state %in% c("FAILED","COMPLETED","CANCELLED")) return(invisible(NULL))
-  # Verified output recovery survives late failure/cancellation or manifest-less receipts.
-  if (identical(row$status[[1L]], "COMPLETED") && identical(row$failure_category[[1L]], "RECOVERED")) {
-    if (!length(outcomes) || all(outcomes %in% c("FAILED", "CANCELLED"))) return(invisible(NULL))
-    if (identical(status, "COMPLETED")) category <- "RECOVERED"
+  # Keep the exact verified inventory and scheduler evidence. Delayed events
+  # are retained in worker_events for audit, including mixed terminal reports.
+  if (row$status %in% "COMPLETED" && row$failure_category %in% "RECOVERED") return(invisible(NULL))
+  time_started_val <- if (length(started)) min(started) else NA_character_
+  exit_code_val <- own$code[own_exit][1L]
+  manifest_val <- manifest[1L]
+  if (nrow(aggregate)) {
+    if (is.na(time_started_val)) time_started_val <- row$time_started[[1L]]
+    if (is.na(exit_code_val)) exit_code_val <- row$exit_code[[1L]]
+    if (is.na(manifest_val)) manifest_val <- row$output_manifest[[1L]]
   }
-  time_started_val <- if (length(started)) min(started) else row$time_started[[1L]]
-  manifest_val <- if (length(manifest)) manifest[1L] else row$output_manifest[[1L]]
   DBI::dbExecute(con, paste("UPDATE job_tracking SET status=?, time_started=?, time_ended=?,",
     "exit_code=?, failure_category=?, output_manifest=? WHERE contract_id=?"),
     params = list(status, time_started_val,
@@ -218,6 +223,9 @@ apply_worker_outcome <- function(con, event) {
         "runtime_host=?, contract_status=? WHERE contract_id=?"), params = list(runtime,
           unname(tools::md5sum(runtime)), value_or_default(verified$runtime$system$nodename, NA_character_),
           toupper(verified$verification_status), row$contract_id))
+    } else if (!nrow(aggregate)) {
+      DBI::dbExecute(con, paste("UPDATE job_tracking SET runtime_receipt_path=NULL, runtime_receipt_checksum=NULL,",
+        "runtime_host=NULL, contract_status=NULL WHERE contract_id=?"), params = list(row$contract_id))
     }
   }
   if (status %in% c("FAILED","FAILED_BY_EXT") && any(history$cascade == 1L)) {
@@ -226,14 +234,12 @@ apply_worker_outcome <- function(con, event) {
   invisible(NULL)
 }
 
-#' Apply pending receipts atomically, optionally to temporary preview tables
+#' Prepare receipt tables, using temporary copies for read-only inspection
 #' @param con Database connection.
-#' @param events Parsed events.
-#' @param preview Use connection-local copies and leave the durable database untouched.
-#' @return Number of receipts examined.
+#' @param preview Use connection-local tables.
+#' @return NULL invisibly.
 #' @noRd
-import_worker_events <- function(con, events, preview = FALSE) {
-  if (!length(events)) return(invisible(0L))
+prepare_worker_event_tables <- function(con, preview) {
   if (preview) {
     for (table in c("job_tracking", "job_submission_attempts", "worker_events", "worker_event_paths")) {
       ddl <- DBI::dbGetQuery(con, "SELECT sql FROM main.sqlite_master WHERE type='table' AND name=?", params = list(table))$sql
@@ -249,15 +255,25 @@ import_worker_events <- function(con, events, preview = FALSE) {
     "path TEXT PRIMARY KEY, event_id TEXT NOT NULL)"))
   DBI::dbExecute(con, paste0("CREATE INDEX IF NOT EXISTS ", if (preview) "temp." else "",
     "worker_events_target ON worker_events(target)"))
-  # Bind all issuing allocations first. Sentinel reports can precede a child's acknowledgement.
-  bindings <- unique(data.frame(contract = vapply(events, "[[", "", "contract"),
-    job = vapply(events, "[[", "", "job")))
-  for (i in seq_len(nrow(bindings))) bind_submission_row(con, bindings$contract[i], bindings$job[i])
+  invisible(NULL)
+}
+
+#' Apply events for one issuing contract in the caller's transaction
+#' @param con Database connection.
+#' @param events Parsed events from one contract.
+#' @return Number of events examined.
+#' @noRd
+import_worker_events <- function(con, events) {
+  jobs <- unique(vapply(events, "[[", "", "job"))
+  if (length(jobs) != 1L) stop("Conflicting scheduler allocations for one contract")
+  bind_submission_row(con, events[[1L]]$contract, jobs[[1L]])
   changed <- character()
   for (e in events) {
     if (e$target != e$job) {
       related <- DBI::dbGetQuery(con, paste("SELECT 1 FROM job_submission_attempts a JOIN job_tracking j",
-        "ON j.sequence_id=a.run_id WHERE a.contract_id=? AND j.job_id=? AND a.job_role='sentinel'"),
+        "ON j.sequence_id=a.run_id AND j.unit_key=a.unit_key",
+        "WHERE a.contract_id=? AND j.job_id=? AND a.job_role='sentinel'",
+        "AND j.job_role IN ('controller','array') AND j.stage='postprocess'"),
         params = list(e$contract, e$target))
       if (!nrow(related)) stop("Invalid sentinel target: ", e$path)
     }
@@ -292,31 +308,35 @@ reconcile_worker_receipts <- function(sqlite_db, con = NULL, unit_key = NULL) {
   if (is.null(con)) on.exit(DBI::dbDisconnect(reader))
   events <- pending_worker_events(reader, unit_key)
   errors <- attr(events, "errors")
-  if (!is.null(con)) {
-    imported_n <- if (length(events)) {
-      tryCatch(import_worker_events(con, events, preview = TRUE), error = function(e) {
-        errors <<- c(errors, conditionMessage(e))
-        0L
-      })
-    } else 0L
-    if (length(errors)) warning(paste(errors, collapse = "\n"), call. = FALSE)
-    return(invisible(imported_n))
-  }
-  if (!length(events)) {
-    if (length(errors)) stop(paste(errors, collapse = "\n"), call. = FALSE)
-    return(invisible(0L))
-  }
+  preview <- !is.null(con)
+  if (preview && length(events)) prepare_worker_event_tables(con, TRUE)
+  imported <- 0L
   # Bound lock holding time by issuing allocation. Process sentinels last
   # so their cross-allocation reports can resolve acknowledged child attempts.
   groups <- split(events, vapply(events, "[[", "", "contract"))
   cross <- vapply(groups, function(group) any(vapply(group,
     function(event) event$job != event$target, logical(1))), logical(1))
   for (group in groups[order(cross)]) {
-    tryCatch(
-      job_submission_transaction(sqlite_db, function(writer) import_worker_events(writer, group)),
-      error = function(e) errors <<- c(errors, conditionMessage(e))
-    )
+    count <- tryCatch({
+      if (preview) {
+        # A failed binding or conflicting event must roll back the entire
+        # contract without discarding successful previews for other jobs.
+        DBI::dbWithTransaction(con, import_worker_events(con, group))
+      } else {
+        job_submission_transaction(sqlite_db, function(writer) {
+          prepare_worker_event_tables(writer, FALSE)
+          import_worker_events(writer, group)
+        })
+      }
+    }, error = function(e) {
+      errors <<- c(errors, paste(group[[1L]]$contract, conditionMessage(e)))
+      0L
+    })
+    imported <- imported + count
   }
-  if (length(errors)) stop(paste(errors, collapse = "\n"), call. = FALSE)
-  invisible(length(events))
+  if (length(errors)) {
+    message <- paste(errors, collapse = "\n")
+    if (preview) warning(message, call. = FALSE) else stop(message, call. = FALSE)
+  }
+  invisible(imported)
 }

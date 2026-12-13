@@ -321,7 +321,9 @@ the matching reconciler.
 Set `bids_conversion.cohort_publication` in the project YAML to opt into
 cohort publication during rollout. With this setting, conversions can run in
 parallel in private directories. The legacy route takes an exclusive lock
-while a conversion writes to the shared BIDS root.
+while a conversion writes to the shared BIDS root. Cohort publication requires
+Python 3.9 or later with the POSIX `fcntl` module on worker and publisher
+nodes. Shell readers use `flock` when available and Python otherwise.
 
 ```yaml
 bids_conversion:

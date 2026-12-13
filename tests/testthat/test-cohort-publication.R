@@ -1,4 +1,5 @@
 test_that("publication preserves sessions, freezes readers and quarantines failed conversions", {
+  skip_on_os("windows")  # The publisher requires POSIX fcntl locks.
   skip_if(Sys.which("python3") == "")
   base <- withr::local_tempdir()
   root <- file.path(base, "bids")
@@ -113,6 +114,7 @@ test_that("a competing publisher recovers a killed swap and retains both reader 
 })
 
 test_that("publication merges sessions.tsv, replaces ses- caches, quarantines per-subject defects and reuses unpublished stages", {
+  skip_on_os("windows")  # The publisher requires POSIX fcntl locks.
   skip_if(Sys.which("python3") == "")
   base <- withr::local_tempdir()
   root <- file.path(base, "bids")
@@ -178,6 +180,7 @@ test_that("publication merges sessions.tsv, replaces ses- caches, quarantines pe
     heudiconv_container = container, reuse_conversion = "1", heudiconv_clear_cache = "0")
   first <- file.path(base, "unpublished-first")
   dir.create(file.path(first, "dataset"), recursive = TRUE)
+  expect_silent(check_cohort_python_runtime())
   expect_equal(system2("python3", c(tool, "prepare", first, root, "A", "one")), 0)
   expect_true(file.exists(file.path(first, "dataset", ".heudiconv", "A", "ses-one", "info", "dicominfo.tsv")))
   dir.create(file.path(first, "dataset", "sub-A", "ses-one"), recursive = TRUE)
@@ -434,4 +437,82 @@ test_that("cohort stages integrate with resources, preview, inspect_project, and
     .package = "base"
   )
   expect_identical(check_cohort_python_runtime("3.9"), "3.11.4")
+})
+
+test_that("a broken stage or unselected metadata cannot affect another participant", {
+  skip_on_os("windows")  # The publisher requires POSIX fcntl locks.
+  skip_if(Sys.which("python3") == "")
+  base <- withr::local_tempdir()
+  root <- file.path(base, "bids")
+  dir.create(root)
+  tool <- system.file("bids_generation.py", package = "BrainGnomes")
+  # Keep an older cache alias for the selected session and an unrelated session.
+  for (name in c("one", "ses-old")) {
+    dir.create(file.path(root, ".heudiconv", "A", name), recursive = TRUE)
+  }
+  units <- lapply(c("A", "B", "C", "D"), function(subject) {
+    stage <- file.path(base, subject)
+    tree <- file.path(stage, "dataset")
+    participant <- file.path(tree, paste0("sub-", subject))
+    dir.create(file.path(participant, "ses-one"), recursive = TRUE)
+    writeLines("image", file.path(participant, "ses-one", "image.nii"))
+    if (subject == "A") dir.create(file.path(tree, ".heudiconv", "A", "ses-one"), recursive = TRUE)
+    if (subject == "B") dir.create(file.path(tree, ".heudiconv", "A", "ses-old"), recursive = TRUE)
+    if (subject == "C") writeLines(c("participant_id", "sub-A"), file.path(tree, "participants.tsv"))
+    expect_equal(system2("python3", shQuote(c(tool, "ready", stage, subject, "one", subject))), 0L)
+    if (subject == "D") writeLines("{}", file.path(stage, "ready.json"))
+    list(sub_id = subject, ses_id = "one", stage = stage, attempt = subject,
+      marker = file.path(base, paste0(subject, "_complete")), successful = TRUE, route = "conversion")
+  })
+  input <- file.path(base, "publish.json")
+  jsonlite::write_json(list(root = root, generation = "scoped", units = units, overwrite = TRUE),
+    input, auto_unbox = TRUE)
+  expect_equal(system2("python3", shQuote(c(tool, "publish", input))), 0L)
+  report <- jsonlite::read_json(file.path(base, "publication.json"), simplifyVector = TRUE)
+  expect_identical(report$eligible, "A")
+  expect_setequal(names(report$rejected), c("B", "C", "D"))
+  expect_false(file.exists(file.path(root, "participants.tsv")))
+  expect_setequal(list.files(file.path(root, ".heudiconv", "A")), c("ses-old", "ses-one"))
+})
+
+test_that("BIDS readers hold the canonical lock without flock and honor debug mode", {
+  skip_on_os("windows")
+  commands <- Sys.which(c("python3", "mkdir", "touch", "dirname", "basename"))
+  skip_if(any(commands == "") || Sys.which("bash") == "")
+  base <- withr::local_tempdir()
+  root <- file.path(base, "actual dataset")
+  alias <- file.path(base, "alias")
+  bin <- file.path(base, "bin")
+  dir.create(root)
+  dir.create(bin)
+  expect_true(file.symlink(root, alias))
+  expect_true(all(file.symlink(commands, file.path(bin, names(commands)))))
+  script <- file.path(base, "reader.sh")
+  writeLines(c(
+    'set -eu',
+    'source "$1"',
+    'PATH=$3',
+    'generation_id=missing',
+    'debug_pipeline=1 bg_bids_reader "$2/missing"',
+    'unset generation_id',
+    'bg_bids_reader "$2"',
+    # A new open file description must contend with the shell-held lock.
+    'python3 - "$4" <<\'PY\'',
+    'import fcntl, sys',
+    'with open(sys.argv[1], "a+") as lock:',
+    '    try:',
+    '        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)',
+    '    except BlockingIOError:',
+    '        pass',
+    '    else:',
+    '        raise AssertionError("reader released the lock too early")',
+    'PY',
+    'BG_RECEIPT_DIR=spool BG_WORKER_JOB_ID=123 upd_job_status_path=helper RSCRIPT_BIN=echo',
+    'bg_report_status --status=started --job_id=123',
+    'bg_report_status --job_id 456 --status STARTED'
+  ), script)
+  helper <- system.file("shell_functions", package = "BrainGnomes")
+  lock <- file.path(base, ".actual dataset.braingnomes", "lock")
+  result <- system2("bash", shQuote(c(script, helper, alias, bin, lock)), stdout = TRUE, stderr = TRUE)
+  expect_identical(result, "helper --job_id 456 --status STARTED")
 })

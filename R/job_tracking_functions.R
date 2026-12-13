@@ -402,28 +402,16 @@ add_tracked_job_parent = function(sqlite_db = NULL, job_id = NULL, parent_job_id
   if (is.numeric(job_id)) job_id <- as.character(job_id)
   if (is.numeric(parent_job_id)) parent_job_id <- as.character(parent_job_id)
   
-  # retrieve sequence id from parent
-  sequence_id_sql <- "SELECT sequence_id FROM job_tracking WHERE job_id = ?"
-  sequence_id <- tryCatch({
-    # open sqlite connection and execute query
-    id <- retry_sqlite_busy(function() submit_sqlite_query(str = sequence_id_sql, sqlite_db = sqlite_db,
-                              param = list(parent_job_id), return_result = TRUE))
-    if(nrow(id) > 0L && !is.na(id[1,1])) { id[1,1] } else { NA }
-  }, error = function(e) {
-    warning(format_tracking_db_error(sqlite_db, operation = "add_tracked_job_parent sequence lookup", err = e), call. = FALSE)
-    NA
-  })
-  
-  
+  # Resolve and link the parent in one statement. A missing parent must not
+  # erase an already recorded run identity when the scheduler binds out of order.
   add_parent_sql <- "UPDATE job_tracking
-    SET parent_id = (SELECT id FROM job_tracking WHERE job_id = ?), 
-      sequence_id = ?,
-      child_level = ?
-    WHERE job_id = ?"
+    SET parent_id = (SELECT id FROM job_tracking WHERE job_id = ?1),
+        sequence_id = COALESCE((SELECT sequence_id FROM job_tracking WHERE job_id = ?1), sequence_id),
+        child_level = ?2
+    WHERE job_id = ?3 AND EXISTS (SELECT 1 FROM job_tracking WHERE job_id = ?1)"
   tryCatch({
-    # open sqlite connection and execute query
     retry_sqlite_busy(function() submit_sqlite_query(str = add_parent_sql, sqlite_db = sqlite_db,
-                        param = list(parent_job_id, sequence_id, child_level, job_id)))
+      param = list(parent_job_id, child_level, job_id)))
   }, error = function(e) {
     warning(format_tracking_db_error(sqlite_db, operation = "add_tracked_job_parent parent update", err = e), call. = FALSE)
     return(NULL)

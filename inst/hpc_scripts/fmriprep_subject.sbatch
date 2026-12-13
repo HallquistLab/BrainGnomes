@@ -30,6 +30,7 @@ ncores=$SLURM_NTASKS
 [ -z "$loc_bids_root" ] && echo "loc_bids_root not set. Exiting." && exit 1
 [ ! -d "$loc_bids_root" ] && echo "loc_bids_root $loc_bids_root not found. Exiting" && exit 1
 [ ! -r "$loc_bids_root" ] && echo "loc_bids_root $loc_bids_root not readable. Exiting" && exit 1
+loc_bids_root=$(CDPATH= cd -P -- "$loc_bids_root" && pwd -P)
 [ -z "$templateflow_home" ] && echo "templateflow_home not set. Exiting." && exit 1
 if [ ! -d "$templateflow_home" ]; then
   log_message WARN templateflow_home directory $templateflow_home does not exist. Creating it inside fmriprep_subject.sbatch script.
@@ -70,14 +71,14 @@ else
   ses_str=""
 fi
 mkdir -p "$out_dir"
-cd $out_dir || { echo "Failed to change directory to $out_dir"; exit 1; }
+cd "$out_dir" || { echo "Failed to change directory to $out_dir"; exit 1; }
 
 ####
 log_flag=""
 [[ -n "$log_file" ]] && log_flag="-l $log_file" # if log_file is set, pass it to rel
 
 # ensure that all paths to singularity are absolute paths
-vars=(loc_bids_root loc_scratch loc_mrproc_root templateflow_home fs_dir)
+vars=(loc_scratch loc_mrproc_root templateflow_home fs_dir)
 
 # Convert each to absolute path using abspath
 for var in "${vars[@]}"; do

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -30,13 +31,19 @@ def digest(path):
     return h.hexdigest()
 
 
-def inventory(tree):
+def inventory(tree, same_device=False):
     """Record all staged files and reject links or special files."""
+    if tree.is_symlink():
+        raise ValueError(f"Unsupported staged entry {tree}")
     files = {}
+    device = tree.stat().st_dev if same_device else None
     for path in sorted(tree.rglob("*")):
-        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+        info = path.lstat()
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
             raise ValueError(f"Unsupported staged entry {path}")
-        if path.is_file():
+        if same_device and info.st_dev != device:
+            raise ValueError(f"Entry crosses a filesystem boundary: {path}")
+        if stat.S_ISREG(info.st_mode):
             files[str(path.relative_to(tree))] = digest(path)
     return files
 
@@ -92,7 +99,7 @@ def prepare_from_root(stage, root, state, unit, subject, session):
     cache_path = next((p for p in cache_candidates if (root / p).is_dir()), cache_candidates[0])
     cache = root / cache_path
     private_cache = stage / "dataset" / cache_path
-    if os.environ.get("heudiconv_clear_cache") != "1" and cache.is_dir():
+    if os.environ.get("heudiconv_clear_cache", "").lower() not in ("1", "true", "yes") and cache.is_dir():
         inventory(cache)  # Reject links before following any cache paths.
         shutil.copytree(cache, private_cache)
     raw = Path(os.environ["loc_sub_dicoms"])
@@ -103,21 +110,65 @@ def prepare_from_root(stage, root, state, unit, subject, session):
     inputs = [str(unit), str(raw.resolve()), inventory(raw),
               digest(Path(os.environ["heudiconv_heuristic"])), os.environ.get("cli_options"),
               str(image), image_stat.st_size, image_stat.st_ctime_ns,
-              inventory(private_cache), os.environ.get("heudiconv_clear_cache")]
+              str(cache_path), inventory(private_cache), os.environ.get("heudiconv_clear_cache")]
     key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     put_json(stage / "inputs.json", dict(key=key, baseline=baseline, state=str(state)))
     cached = state / "ready" / key
     if os.environ.get("reuse_conversion") != "1" or not cached.is_file():
         return
-    prior = Path(json.loads(cached.read_text())["stage"])
-    if not (prior / "ready.json").is_file():
+    # A stale, incomplete or damaged cache entry is a miss. Check the input
+    # identity as well as the output hashes before skipping HeuDiConv.
+    try:
+        entry = json.loads(cached.read_text())
+        prior = Path(entry["stage"])
+        previous = json.loads((prior / "ready.json").read_text())
+        if (not isinstance(previous, dict)
+                or json.loads((prior / "inputs.json").read_text())["key"] != key
+                or previous.get("inputs_digest") != digest(prior / "inputs.json")
+                or previous["attempt"] != entry["attempt"]
+                or previous["files"] != inventory(prior / "dataset")):
+            return
+        validate_scope(prior / "dataset", unit, subject, session)
+    except (OSError, KeyError, TypeError, ValueError, csv.Error):
         return
-    previous = json.loads((prior / "ready.json").read_text())
-    if previous["files"] != inventory(prior / "dataset"):
-        return
-    # The new execution is private, even if a later requeue modifies its cache.
+    # Replace the seed completely: the finished conversion may have removed
+    # files or migrated from a legacy cache layout to a modern one.
+    if private_cache.exists():
+        shutil.rmtree(private_cache)
     shutil.copytree(prior / "dataset", stage / "dataset", dirs_exist_ok=True)
     put_json(stage / "reused.json", dict(attempt=previous["attempt"]))
+
+
+def validate_scope(tree, unit, subject, session):
+    """Check that staged images, metadata rows and caches belong to this unit."""
+    if not any(p.is_file() and p.stat().st_size for p in (tree / unit).rglob("*.nii*")
+               if p.name.endswith((".nii", ".nii.gz"))):
+        raise ValueError(f"No converted NIfTI found in {unit}")
+    if any(p.name != unit.parts[0] for p in tree.glob("sub-*")):
+        raise ValueError("HeuDiConv emitted an unselected participant")
+    participant = tree / unit.parts[0]
+    if any(not session or p.name != "ses-" + session for p in participant.glob("ses-*")):
+        raise ValueError("HeuDiConv emitted an unselected session")
+    cache = tree / ".heudiconv"
+    if cache.exists():
+        if not cache.is_dir() or any(p.name != subject for p in cache.iterdir()):
+            raise ValueError("HeuDiConv emitted an unselected participant cache")
+        if session and (cache / subject).exists():
+            allowed = {tree / p for p in heudiconv_cache_paths(subject, session)}
+            if any(p not in allowed or not p.is_dir() for p in (cache / subject).iterdir()):
+                raise ValueError("HeuDiConv emitted an unselected session cache")
+    for path, column, expected in (
+        (tree / "participants.tsv", "participant_id", participant.name),
+        (participant / (participant.name + "_sessions.tsv"), "session_id", "ses-" + (session or "")),
+    ):
+        if path.exists():
+            with path.open(newline="") as file:
+                reader = csv.DictReader(file, delimiter="\t")
+                if not reader.fieldnames or column not in reader.fieldnames:
+                    raise ValueError(f"Missing {column} in {path.name}")
+                for index, row in enumerate(reader):
+                    if index or row[column] != expected or None in row or None in row.values():
+                        raise ValueError(f"Invalid or unselected {column} in {path.name}")
 
 
 def ready(stage, subject, session, attempt):
@@ -126,16 +177,20 @@ def ready(stage, subject, session, attempt):
     # This dataset belongs exclusively to the finished conversion process.
     (tree / "heudiconv.lock").unlink(missing_ok=True)
     unit = tree / unit_dir(dict(sub_id=subject, ses_id=session))
-    if not any(p.stat().st_size for p in unit.rglob("*.nii*") if p.name.endswith((".nii", ".nii.gz"))):
+    if not any(p.is_file() and p.stat().st_size for p in unit.rglob("*.nii*")
+               if p.name.endswith((".nii", ".nii.gz"))):
         raise ValueError(f"No converted NIfTI found in {unit}")
-    put_json(stage / "ready.json", dict(attempt=attempt, files=inventory(tree)))
     inputs_file = stage / "inputs.json"
+    sealed = dict(attempt=attempt, files=inventory(tree))
+    if inputs_file.is_file():
+        sealed["inputs_digest"] = digest(inputs_file)
+    put_json(stage / "ready.json", sealed)
     if inputs_file.is_file():
         inputs = json.loads(inputs_file.read_text())
         if inputs.get("state") and inputs.get("key"):
             index = Path(inputs["state"]) / "ready"
             index.mkdir(parents=True, exist_ok=True)
-            put_json(index / inputs["key"], dict(stage=str(stage)))
+            put_json(index / inputs["key"], dict(stage=str(stage), attempt=attempt))
 
 
 def clone(src, dst, independent=False):
@@ -170,10 +225,12 @@ def merge_keyed_tsv(src, dst, key_column, overwrite_keys=None):
             if not reader.fieldnames or key_column not in reader.fieldnames:
                 raise ValueError(f"Missing {key_column} in {path}")
             columns.extend(c for c in reader.fieldnames if c not in columns)
+            seen = set()
             for row in reader:
                 key = row[key_column]
-                if not key or None in row:
+                if not key or key in seen or None in row or None in row.values():
                     raise ValueError(f"Malformed {dst.name} row in {path}")
+                seen.add(key)
                 old = rows.setdefault(key, {})
                 for column, value in row.items():
                     if value in (None, "", "n/a"):
@@ -197,9 +254,9 @@ def merge_participants(src, dst, overwrite_keys=None):
 
 def merge_entry(src, dst, overwrite_participants=None, overwrite_sessions=None):
     """Merge staged content without silently replacing differing shared files."""
-    if src.name == "participants.tsv" and src.is_file() and dst.exists():
+    if src.name == "participants.tsv" and src.is_file():
         merge_participants(src, dst, overwrite_keys=overwrite_participants)
-    elif re.fullmatch(r"sub-[A-Za-z0-9]+_sessions\.tsv", src.name) and src.is_file() and dst.exists():
+    elif re.fullmatch(r"sub-[A-Za-z0-9]+_sessions\.tsv", src.name) and src.is_file():
         merge_keyed_tsv(src, dst, "session_id", overwrite_keys=overwrite_sessions)
     elif not dst.exists():
         clone(src, dst)
@@ -218,20 +275,83 @@ def merge_entry(src, dst, overwrite_participants=None, overwrite_sessions=None):
         raise ValueError(f"Conflicting BIDS entry {dst.name}")
 
 
-def clear_unit_heudiconv_cache(dest, item, subject, ses_id):
-    """Replace only the converted unit's HeuDiConv cache entries, preserving other sessions."""
-    if ses_id:
-        for rel in (Path(subject) / ("ses-" + ses_id), Path(subject) / ses_id):
-            old_cache = dest / rel
-            if old_cache.is_dir() and (item / rel).is_dir():
-                shutil.rmtree(old_cache)
-    elif (dest / subject).is_dir() and (item / subject).is_dir():
-        for child in (item / subject).iterdir():
-            old_entry = dest / subject / child.name
-            if old_entry.is_dir() and not old_entry.is_symlink():
-                shutil.rmtree(old_entry)
-            elif old_entry.exists() or old_entry.is_symlink():
-                old_entry.unlink()
+def merge_unit_cache(tree, trial, root, subject, session):
+    """Assemble just this participant's cache, retaining untouched sessions."""
+    relative = Path(".heudiconv") / subject
+    source = tree / relative
+    if not source.exists():
+        return
+    if not source.is_dir():
+        raise ValueError("Invalid HeuDiConv cache")
+    target = trial / relative
+    if not target.exists():
+        target.parent.mkdir(exist_ok=True)
+        if (root / relative).exists():
+            clone(root / relative, target)
+        else:
+            target.mkdir()
+    # Clear both aliases when a conversion changes the layout for one session.
+    old_entries = ([trial / path for path in heudiconv_cache_paths(subject, session)]
+                   if session else [target / p.name for p in source.iterdir()])
+    for old in old_entries:
+        if old.is_dir():
+            shutil.rmtree(old)
+        elif old.exists():
+            old.unlink()
+    merge_entry(source, target)
+
+
+def verified_stage(row, root, overwrite):
+    """Verify one exact conversion attempt before accepting any of its files."""
+    unit = unit_dir(row)
+    if not row.get("stage") or not row.get("successful"):
+        raise ValueError("Selected conversion lacks successful attempt evidence")
+    stage = Path(row["stage"])
+    tree = stage / "dataset"
+    if stage.stat().st_dev != root.stat().st_dev or tree.stat().st_dev != root.stat().st_dev:
+        raise ValueError("Staged conversion is on a different filesystem from BIDS root")
+    sealed = json.loads((stage / "ready.json").read_text())
+    if sealed["attempt"] != row["attempt"] or sealed["files"] != inventory(tree, same_device=True):
+        raise ValueError("Staged manifest does not match selected attempt")
+    validate_scope(tree, unit, row["sub_id"], row.get("ses_id"))
+    inputs_file = stage / "inputs.json"
+    if "inputs_digest" in sealed and sealed["inputs_digest"] != digest(inputs_file):
+        raise ValueError("The staged overwrite baseline changed after conversion")
+    if inputs_file.exists():
+        inputs = json.loads(inputs_file.read_text())
+        if overwrite:
+            current = inventory(root / unit) if (root / unit).exists() else None
+            if current != inputs["baseline"] and current != inventory(tree / unit):
+                raise ValueError(f"Selected input changed before overwrite: {unit}")
+    return tree
+
+
+def assemble_participant(rows, root, trial, overwrite):
+    """Build all selected sessions together before merging shared metadata."""
+    shared = []
+    markers = []
+    for row in rows:
+        unit = unit_dir(row)
+        if row["route"] == "existing":
+            if not (root / unit).is_dir():
+                raise ValueError("Selected BIDS input is missing")
+            continue
+        tree = verified_stage(row, root, overwrite)
+        participant = unit.parts[0]
+        dest = trial / participant
+        if not dest.exists() and (root / participant).exists():
+            clone(root / participant, dest)
+        if overwrite and (trial / unit).exists():
+            if len(unit.parts) == 1 and any(dest.glob("ses-*")):
+                raise ValueError("Sessionless replacement would discard existing sessions")
+            shutil.rmtree(trial / unit)
+        session = row.get("ses_id")
+        keys = {"ses-" + session} if session and overwrite else None
+        merge_entry(tree / participant, dest, overwrite_sessions=keys)
+        merge_unit_cache(tree, trial, root, row["sub_id"], session)
+        shared.extend(p for p in tree.iterdir() if p.name not in (participant, ".heudiconv"))
+        markers.append(dict(path=row["marker"], attempt=row["attempt"]))
+    return shared, markers
 
 
 def finish(root, journal):
@@ -295,106 +415,41 @@ def publish(plan, run):
             groups.setdefault(row["sub_id"], []).append(row)
         eligible, rejected, markers = [], {}, []
         for subject, rows in groups.items():
-            stages = []
-            for row in rows:
-                unit = unit_dir(row)
-                if row["route"] == "existing":
-                    if not (root / unit).is_dir():
-                        rejected[subject] = "Selected BIDS input is missing"
-                    continue
-                stage = Path(row["stage"]) if row.get("stage") else None
-                if stage is None or not row.get("successful") or not (stage / "ready.json").is_file():
-                    rejected[subject] = "Selected conversion lacks successful attempt evidence"
-                    break
-                if stage.stat().st_dev != root.stat().st_dev:
-                    rejected[subject] = "Staged conversion is on a different filesystem from BIDS root"
-                    break
-                try:
-                    sealed = json.loads((stage / "ready.json").read_text())
-                    staged_files = inventory(stage / "dataset")
-                except (OSError, ValueError) as exc:
-                    rejected[subject] = f"Staged conversion could not be verified: {exc}"
-                    break
-                if sealed["attempt"] != row["attempt"] or sealed["files"] != staged_files:
-                    rejected[subject] = "Staged manifest does not match selected attempt"
-                    break
-                inputs_file = stage / "inputs.json"
-                if inputs_file.exists():
-                    inputs = json.loads(inputs_file.read_text())
-                    index = state / "ready"
-                    index.mkdir(exist_ok=True)
-                    put_json(index / inputs["key"], dict(stage=str(stage)))
-                    if plan["overwrite"]:
-                        current_files = inventory(root / unit) if (root / unit).exists() else None
-                        if current_files != inputs["baseline"] and current_files != inventory(stage / "dataset" / unit):
-                            rejected[subject] = f"Selected input changed before overwrite: {unit}"
-                            break
-                stages.append((row, stage))
-            if subject in rejected:
-                continue
-            if not stages:
-                eligible.append(subject)
-                continue
-            # Stage each participant in isolation so per-subject defects quarantine
-            # only that participant while shared metadata conflicts still fail closed.
-            trial = work / ("trial-" + subject)
-            trial.mkdir()
-            subject_dir_name = "sub-" + subject
-            overwrite_participants = {subject_dir_name} if plan["overwrite"] else None
-            overwrite_sessions = {
-                "ses-" + row["ses_id"] for row, _ in stages if row.get("ses_id")
-            } if plan["overwrite"] else None
-            shared_items = []
+            trial = Path(tempfile.mkdtemp(prefix="trial-", dir=work))
             try:
-                for row, stage in stages:
-                    unit = unit_dir(row)
-                    for item in (stage / "dataset").iterdir():
-                        if item.name.startswith("sub-") and item.name != unit.parts[0]:
-                            raise ValueError("HeuDiConv emitted an unselected participant")
-                        if item.name == unit.parts[0] and len(unit.parts) == 2:
-                            unexpected = [p for p in item.glob("ses-*") if p.name != unit.parts[1]]
-                            if unexpected:
-                                raise ValueError("HeuDiConv emitted an unselected session")
-                        if item.name not in (subject_dir_name, ".heudiconv"):
-                            shared_items.append(item)
-                            continue
-                        dest = trial / item.name
-                        if not dest.exists():
-                            source_base = changes / item.name if (changes / item.name).exists() else root / item.name
-                            if source_base.exists():
-                                clone(source_base, dest)
-                        if plan["overwrite"] and item.name == unit.parts[0]:
-                            target = trial / unit
-                            if target.exists():
-                                if len(unit.parts) == 1 and any(target.glob("ses-*")):
-                                    raise ValueError("Sessionless replacement would discard existing sessions")
-                                shutil.rmtree(target)
-                        if item.name == ".heudiconv":
-                            clear_unit_heudiconv_cache(dest, item, subject, row.get("ses_id"))
-                        merge_entry(item, dest, overwrite_sessions=overwrite_sessions)
-            except ValueError as exc:
+                shared, completed = assemble_participant(rows, root, trial, plan["overwrite"])
+            except (ValueError, KeyError, TypeError, csv.Error, FileNotFoundError,
+                    NotADirectoryError, IsADirectoryError, PermissionError) as exc:
                 rejected[subject] = str(exc)
-                shutil.rmtree(trial, ignore_errors=True)
+                shutil.rmtree(trial)
                 continue
-            # Merge dataset-level metadata; conflicts here abort publication before root is touched.
-            for item in shared_items:
-                dest = trial / item.name
-                if not dest.exists():
-                    source_base = changes / item.name if (changes / item.name).exists() else root / item.name
-                    if source_base.exists():
-                        clone(source_base, dest)
-                merge_entry(item, dest, overwrite_participants=overwrite_participants)
-            for entry in trial.iterdir():
-                target = changes / entry.name
-                if target.is_dir() and not target.is_symlink():
-                    shutil.rmtree(target)
-                elif target.exists() or target.is_symlink():
-                    target.unlink()
-                entry.rename(target)
-            trial.rmdir()
+            if completed:
+                participant = "sub-" + subject
+                (trial / participant).rename(changes / participant)
+                if (trial / ".heudiconv").exists():
+                    # Clone the root cache once per generation, not once per subject.
+                    cache = changes / ".heudiconv"
+                    if not cache.exists():
+                        if (root / ".heudiconv").exists():
+                            clone(root / ".heudiconv", cache)
+                        else:
+                            cache.mkdir()
+                    if (cache / subject).exists():
+                        shutil.rmtree(cache / subject)
+                    (trial / ".heudiconv" / subject).rename(cache / subject)
+                    (trial / ".heudiconv").rmdir()
+                # Combine the incoming sessions first. Overwrite may replace
+                # an old value, never resolve disagreements between new rows.
+                for item in shared:
+                    merge_entry(item, trial / item.name)
+                for item in trial.iterdir():
+                    dest = changes / item.name
+                    if not dest.exists() and (root / item.name).exists():
+                        clone(root / item.name, dest)
+                    merge_entry(item, dest, overwrite_participants={participant} if plan["overwrite"] else None)
+            shutil.rmtree(trial)
             eligible.append(subject)
-            for row, _ in stages:
-                markers.append(dict(path=row["marker"], attempt=row["attempt"]))
+            markers.extend(completed)
         # A conversion-only run still needs publication but has no dataset reader.
         for item in root.iterdir() if plan.get("gated", True) else ():
             if item.name not in (".bids_validation_complete", ".bids_validation_fail") and not (changes / item.name).exists():

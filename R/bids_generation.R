@@ -24,7 +24,7 @@ check_cohort_python_runtime <- function(min_version = "3.9") {
   out <- suppressWarnings(tryCatch(
     system2(
       py,
-      c("-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')"),
+      c("-c", shQuote("import fcntl, platform; print(platform.python_version())")),
       stdout = TRUE, stderr = TRUE
     ),
     error = function(e) structure(conditionMessage(e), status = 1L)
@@ -33,7 +33,7 @@ check_cohort_python_runtime <- function(min_version = "3.9") {
   version <- if (length(out) >= 1L) trimws(out[[1L]]) else ""
   if ((!is.null(status) && status != 0L) || !grepl("^[0-9]+\\.[0-9]+", version)) {
     stop(
-      "Cohort BIDS publication could not determine python3 version (requires >= ",
+      "Cohort BIDS publication requires POSIX fcntl and python3 (>= ",
       min_version, "): ", paste(out, collapse = " "),
       call. = FALSE
     )
@@ -213,28 +213,29 @@ run_generation_controller <- function(plan, phase) {
       reconcile_worker_receipts(db)
       con <- tracking_db_connect(db)
       on.exit(DBI::dbDisconnect(con))
-      attempts <- unique(unlist(lapply(plan$units, function(u) u$attempt), use.names = FALSE))
-      if (length(attempts) && DBI::dbExistsTable(con, "job_tracking")) {
-        placeholders <- paste(rep("?", length(attempts)), collapse = ",")
-        rows <- DBI::dbGetQuery(con, paste(
-          "SELECT job_id, contract_id, unit_key, job_role, scheduler, status FROM job_tracking",
-          "WHERE contract_id IN (", placeholders, ")"
-        ), params = as.list(attempts))
-        pending <- rows[is.na(rows$status) | rows$status %in% c("STARTED", "QUEUED", "UNKNOWN"), , drop = FALSE]
-        if (nrow(pending)) {
-          reconcile_tracked_jobs(db, dry_run = FALSE, jobs = pending)
-        }
-      }
-      for (i in seq_along(plan$units)) {
+      attempts <- vapply(plan$units, function(unit) value_or_default(unit$attempt, NA_character_), "")
+      # Scope both queries by generation so a large selection cannot exceed
+      # SQLite's bound parameter limit. Only exact frozen attempts are eligible.
+      rows <- DBI::dbGetQuery(con, paste(
+        "SELECT job_id, contract_id, unit_key, job_role, scheduler, status, scheduler_terminal_state",
+        "FROM job_tracking WHERE sequence_id=? AND stage='bids_conversion'"
+      ), params = list(plan$generation))
+      pending <- rows[!is.na(rows$contract_id) & rows$contract_id %in% attempts & pending_tracked_job_rows(rows), , drop = FALSE]
+      if (nrow(pending)) reconcile_tracked_jobs(db, dry_run = FALSE, jobs = pending)
+      instance_sql <- if (DBI::dbExistsTable(con, "worker_events")) {
+        paste("(SELECT instance FROM worker_events e WHERE e.target=j.job_id",
+          "AND e.contract=j.contract_id AND e.task='allocation' AND e.kind!='ACK'",
+          "ORDER BY restart DESC, instance DESC LIMIT 1)")
+      } else "NULL"
+      completed <- DBI::dbGetQuery(con, paste(
+        "SELECT j.contract_id,", instance_sql, "AS instance FROM job_tracking j",
+        "WHERE j.sequence_id=? AND j.stage='bids_conversion' AND j.status='COMPLETED'"
+      ), params = list(plan$generation))
+      matched <- match(attempts, completed$contract_id)
+      for (i in which(!is.na(attempts) & !is.na(matched))) {
         unit <- plan$units[[i]]
-        if (is.null(unit$attempt)) next
-        row <- DBI::dbGetQuery(con, "SELECT status, job_manifest_path FROM job_tracking WHERE contract_id=?",
-          params = list(unit$attempt))
-        if (!nrow(row) || !identical(row$status[[1L]], "COMPLETED")) next
-        instance <- if (DBI::dbExistsTable(con, "worker_events")) DBI::dbGetQuery(con, paste(
-          "SELECT instance FROM worker_events WHERE contract=? AND kind!='ACK'",
-          "ORDER BY restart DESC, instance DESC LIMIT 1"), params = list(unit$attempt))$instance
-        if (!length(instance)) {
+        instance <- completed$instance[matched[i]]
+        if (is.na(instance)) {
           executions <- list.dirs(file.path(plan$stage, unit$attempt), recursive = FALSE, full.names = FALSE)
           if (length(executions) != 1L) next
           instance <- executions

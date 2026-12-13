@@ -586,6 +586,13 @@ test_that("reconciliation recovers a killed worker from its exact marker and der
   expect_identical(row_after$status, "COMPLETED")
   expect_identical(row_after$failure_category, "RECOVERED")
   expect_true(verify_output_manifest(output, row_after$output_manifest)$verified)
+  writeLines(paste(c("1", contract$contract_id, "860", "allocation", "instance1", 0,
+    "COMPLETED", "-", "2026-12-12T10:04:00Z", "860", "-", 0, "-", "late-success"), collapse = "\t"),
+    file.path(directory, "late-success.tsv"))
+  reconcile_worker_receipts(fixture$db)
+  mixed <- get_tracked_job_status("860", sqlite_db = fixture$db)
+  expect_identical(mixed$failure_category, "RECOVERED")
+  expect_identical(mixed$output_manifest, row$output_manifest)
 })
 
 test_that("sentinel receipt updates preserve target start time, exit code and runtime receipt", {
@@ -742,4 +749,54 @@ test_that("PBS requeues increment BG_RESTART monotonically even under cross-node
   row <- get_tracked_job_status("980.pbs", sqlite_db = fixture$db)
   expect_identical(row$status, "COMPLETED")
   expect_identical(row$exit_code, 0L)
+})
+
+test_that("damaged contracts roll back individually during preview and applied import", {
+  fixture <- make_submission_fixture()
+  bad <- register_submission_fixture(fixture)$contract
+  other <- fixture$tracking
+  other$unit_key <- "subject::02::::postprocess::default"
+  good <- register_submission_fixture(fixture, other)$contract
+  for (contract in list(bad, good)) {
+    set_job_submission_state(fixture$db, contract$contract_id, "SUBMITTING")
+    directory <- file.path(contract$directory, "receipts-v1")
+    dir.create(directory)
+    job <- if (identical(contract, bad)) "910" else "911"
+    fields <- c("1", contract$contract_id, job, "allocation", "first", "0", "EXIT", "0",
+      "2026-12-12T10:00:00Z", job, "-", "0", "-", "event")
+    writeLines(paste(fields, collapse = "\t"), file.path(directory, "a.tsv"))
+    if (identical(contract, bad)) {
+      fields[8] <- "7"
+      writeLines(paste(fields, collapse = "\t"), file.path(directory, "b.tsv"))
+    }
+  }
+  con <- tracking_db_connect(fixture$db)
+  on.exit(DBI::dbDisconnect(con))
+  expect_warning(reconcile_worker_receipts(fixture$db, con), "Conflicting worker event identity")
+  expect_identical(DBI::dbGetQuery(con, "SELECT job_id FROM job_tracking")$job_id, "911")
+  expect_identical(DBI::dbGetQuery(con, "SELECT count(*) AS n FROM main.job_tracking")$n, 0L)
+  expect_error(reconcile_worker_receipts(fixture$db), "Conflicting worker event identity")
+  rows <- DBI::dbGetQuery(con, "SELECT job_id, status FROM main.job_tracking")
+  expect_identical(rows$job_id, "911")
+  expect_identical(rows$status, "COMPLETED")
+})
+
+test_that("requeues cannot inherit older execution evidence", {
+  fixture <- make_submission_fixture()
+  contract <- register_submission_fixture(fixture)$contract
+  directory <- file.path(contract$directory, "receipts-v1")
+  dir.create(directory)
+  writeLines("{}", file.path(directory, "previous.json"))
+  writeLines('{"verification_status":"verified"}', file.path(contract$directory, "runtime-first.json"))
+  writeLines(paste(c("1", contract$contract_id, "912", "allocation", "first", "0", "EXIT", "7",
+    "2026-12-12T10:00:00Z", "912", "previous.json", "0", "-", "first"), collapse = "\t"),
+    file.path(directory, "first.tsv"))
+  reconcile_worker_receipts(fixture$db)
+  writeLines(paste(c("1", contract$contract_id, "912", "allocation", "next", "1", "BIND", "-",
+    "2026-12-12T10:01:00Z", "912", "-", "0", "-", "next"), collapse = "\t"),
+    file.path(directory, "next.tsv"))
+  reconcile_worker_receipts(fixture$db)
+  row <- get_tracked_job_status("912", sqlite_db = fixture$db)
+  expect_identical(row$status, "QUEUED")
+  expect_true(all(is.na(row[c("output_manifest", "exit_code", "runtime_receipt_path", "time_ended")])))
 })

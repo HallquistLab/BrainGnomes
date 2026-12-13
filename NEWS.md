@@ -5,7 +5,10 @@
   controller restart or SQLite contention.
 * Set `bids_conversion.cohort_publication: true` for private HeuDiConv staging,
   journaled publication and a single validation gate for mixed cohort runs.
-  Failed selected conversions are recorded in the run's publication report.
+  The publisher merges participant and session tables by ID, preserves
+  unrelated HeuDiConv caches, and records excluded participants in the
+  run's publication report. Cohort publication requires POSIX locking and
+  Python 3.9 or later.
 
 * Download DICOMs with the new Flywheel CLI (`flyw export run`) on Slurm and
   PBS. Projects configured with legacy `fw`, including 23.0.0, continue to

@@ -71,22 +71,24 @@ if [ -n "$ses_id" ]; then
   out_dir=${loc_bids_root}/sub-${sub_id}/ses-${ses_id}
   ses_flag="--ses $ses_id"
   ses_str="session $ses_id"
-  cache_dir="${cache_dir}/${ses_id}" # subfolder
+  cache_dirs=("$cache_dir/ses-$ses_id" "$cache_dir/$ses_id")
 else
   out_dir=${loc_bids_root}/sub-${sub_id}
   ses_flag=""
   ses_str=""
+  cache_dirs=("$cache_dir")
 fi
 mkdir -p "$out_dir"
 cd "$out_dir" || { echo "Failed to change directory to $out_dir"; exit 1; }
 
-if [[ "$heudiconv_clear_cache" =~ ^(1|TRUE|true|yes|YES)$ ]]; then
-  if [ -d "${cache_dir}" ]; then
-    log_message INFO "Clearing heudiconv cache at $cache_dir"
-    rm -rf "$cache_dir"
-  else
-    log_message WARN "Could not find heudiconv cache to clear at $cache_dir"
-  fi
+# Staging handles cache seeding before any verified retry is restored.
+if [[ -z "${conversion_stage:-}" && "$heudiconv_clear_cache" =~ ^(1|TRUE|true|yes|YES)$ ]]; then
+  for cache in "${cache_dirs[@]}"; do
+    if [[ -d "$cache" ]]; then
+      log_message INFO "Clearing heudiconv cache at $cache"
+      rm -rf -- "$cache"
+    fi
+  done
 fi
 
 ####

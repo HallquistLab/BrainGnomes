@@ -550,6 +550,10 @@ bg_report_status() {
         --job_id) req_job_id="$arg" ;;
         --status) req_status="$arg" ;;
       esac
+      case "$arg" in
+        --job_id=*) req_job_id="${arg#*=}" ;;
+        --status=*) req_status="${arg#*=}" ;;
+      esac
       prev="$arg"
     done
     # The enclosing bootstrap has already persisted the start of this execution.
@@ -571,30 +575,29 @@ bg_report_status() {
 # Refuse to expose an incomplete transaction until the publisher replays it.
 bg_bids_lock() {
   local root state
-  if [[ -d "$1" ]]; then
-    root=$(cd -P -- "$1" && pwd -P) || return 1
-  elif [[ -e "$1" ]]; then
-    root=$(realpath -e -- "$1" 2>/dev/null || realpath -- "$1" 2>/dev/null) || return 1
-  else
-    return 1
-  fi
+  [[ -d "$1" ]] || return 1
+  root=$(CDPATH= cd -P -- "$1" && pwd -P) || return 1
   state="$(dirname -- "$root")/.$(basename -- "$root").braingnomes"
   # The lock file must live outside the dataset; readers of read-only external
   # datasets can lock the root itself when the parent is immutable.
   if [[ ! -d "$state" && ! -w "$(dirname -- "$root")" ]]; then
     [[ "$2" == shared ]] || return 1
-    exec 9<"$root"
+    exec 9<"$root" || return 1
   else
     mkdir -p -- "$state" || return 1
     if [[ ! -e "$state/lock" ]]; then touch "$state/lock" || return 1; fi
     if [[ "$2" == exclusive ]]; then
-      exec 9>>"$state/lock"
+      exec 9>>"$state/lock" || return 1
     else
-      exec 9<"$state/lock"
+      exec 9<"$state/lock" || return 1
     fi
   fi
   if command -v flock >/dev/null 2>&1; then
-    flock "--$2" 9 || return 1
+    if [[ "$2" == exclusive ]]; then
+      flock -x 9 || return 1
+    else
+      flock -s 9 || return 1
+    fi
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c 'import fcntl, sys; fcntl.flock(9, fcntl.LOCK_EX if sys.argv[1] == "exclusive" else fcntl.LOCK_SH)' "$2" || return 1
   else
@@ -621,7 +624,7 @@ bg_complete_marker() {
 
 # Check the run-scoped authorization before handing an immutable view to a container.
 bg_bids_reader() {
-  if [[ "${debug_pipeline:-0}" -eq 1 ]]; then
+  if [[ "${debug_pipeline:-0}" == 1 ]]; then
     bg_bids_bind=$1
     return 0
   fi
