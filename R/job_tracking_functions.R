@@ -402,8 +402,8 @@ add_tracked_job_parent = function(sqlite_db = NULL, job_id = NULL, parent_job_id
   sequence_id_sql <- "SELECT sequence_id FROM job_tracking WHERE job_id = ?"
   sequence_id <- tryCatch({
     # open sqlite connection and execute query
-    id <- submit_sqlite_query(str = sequence_id_sql, sqlite_db = sqlite_db, 
-                              param = list(parent_job_id), return_result = TRUE)
+    id <- retry_sqlite_busy(function() submit_sqlite_query(str = sequence_id_sql, sqlite_db = sqlite_db,
+                              param = list(parent_job_id), return_result = TRUE))
     if(nrow(id) > 0L && !is.na(id[1,1])) { id[1,1] } else { NA }
   }, error = function(e) {
     warning(format_tracking_db_error(sqlite_db, operation = "add_tracked_job_parent sequence lookup", err = e), call. = FALSE)
@@ -418,8 +418,8 @@ add_tracked_job_parent = function(sqlite_db = NULL, job_id = NULL, parent_job_id
     WHERE job_id = ?"
   tryCatch({
     # open sqlite connection and execute query
-    submit_sqlite_query(str = add_parent_sql, sqlite_db = sqlite_db, 
-                        param = list(parent_job_id, sequence_id, child_level, job_id))
+    retry_sqlite_busy(function() submit_sqlite_query(str = add_parent_sql, sqlite_db = sqlite_db,
+                        param = list(parent_job_id, sequence_id, child_level, job_id)))
   }, error = function(e) {
     warning(format_tracking_db_error(sqlite_db, operation = "add_tracked_job_parent parent update", err = e), call. = FALSE)
     return(NULL)

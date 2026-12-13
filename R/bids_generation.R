@@ -49,9 +49,16 @@ submit_generation_controller <- function(plan, phase, parents) {
   stdout <- file.path(plan$run, paste0(phase, "-%j.out"))
   stderr <- file.path(plan$run, paste0(phase, "-%j.err"))
   args <- get_job_sched_args(scfg, phase, stdout_log = stdout, stderr_log = stderr)
-  tracking <- enrich_job_tracking_args(scfg, list(sequence_id = plan$generation,
-    job_name = paste(phase, plan$generation, sep = "_")), phase, job_role = "controller",
-    stdout_log = stdout, stderr_log = stderr)
+  tracking <- enrich_job_tracking_args(scfg, list(
+    sequence_id = plan$generation,
+    job_name = paste(phase, plan$generation, sep = "_"),
+    n_nodes = 1L,
+    n_cpus = scfg[[phase]]$ncores,
+    wall_time = hours_to_dhms(scfg[[phase]]$nhours),
+    mem_total = scfg[[phase]]$memgb,
+    scheduler = scfg$compute_environment$scheduler,
+    scheduler_options = args
+  ), phase, job_role = "controller", stdout_log = stdout, stderr_log = stderr)
   cluster_job_submit(system.file("bids_generation_controller.R", package = "BrainGnomes"),
     scheduler = scfg$compute_environment$scheduler, sched_args = args, wait_jobs = parents,
     wait_signal = "afterany", echo = FALSE, fail_on_error = TRUE,
@@ -151,19 +158,24 @@ run_generation_controller <- function(plan, phase) {
     reconcile_worker_receipts(db)
     con <- tracking_db_connect(db)
     on.exit(DBI::dbDisconnect(con))
+    attempts <- unique(unlist(lapply(plan$units, function(u) u$attempt), use.names = FALSE))
+    if (length(attempts) && DBI::dbExistsTable(con, "job_tracking")) {
+      placeholders <- paste(rep("?", length(attempts)), collapse = ",")
+      rows <- DBI::dbGetQuery(con, paste(
+        "SELECT job_id, contract_id, unit_key, job_role, scheduler, status FROM job_tracking",
+        "WHERE contract_id IN (", placeholders, ")"
+      ), params = as.list(attempts))
+      pending <- rows[is.na(rows$status) | rows$status %in% c("STARTED", "QUEUED", "UNKNOWN"), , drop = FALSE]
+      if (nrow(pending)) {
+        reconcile_tracked_jobs(db, dry_run = FALSE, jobs = pending)
+      }
+    }
     for (i in seq_along(plan$units)) {
       unit <- plan$units[[i]]
       if (is.null(unit$attempt)) next
       row <- DBI::dbGetQuery(con, "SELECT status, job_manifest_path FROM job_tracking WHERE contract_id=?",
         params = list(unit$attempt))
-      if (!nrow(row)) next
-      if (row$status %in% c("STARTED", "QUEUED", "UNKNOWN")) {
-        reconcile_tracked_jobs(db, tracking_unit_key("bids_conversion", sub_id = unit$sub_id,
-          ses_id = unit$ses_id), "subject", dry_run = FALSE)
-        row$status <- DBI::dbGetQuery(con, "SELECT status FROM job_tracking WHERE contract_id=?",
-          params = list(unit$attempt))$status
-      }
-      if (row$status != "COMPLETED") next
+      if (!nrow(row) || !identical(row$status[[1L]], "COMPLETED")) next
       instance <- if (DBI::dbExistsTable(con, "worker_events")) DBI::dbGetQuery(con, paste(
         "SELECT instance FROM worker_events WHERE contract=? AND kind!='ACK'",
         "ORDER BY restart DESC, instance DESC LIMIT 1"), params = list(unit$attempt))$instance
@@ -211,7 +223,7 @@ run_generation_controller <- function(plan, phase) {
     }
     subjects <- plan$subjects[plan$subjects$sub_id %in% result$eligible, , drop = FALSE]
     subjects$bids_sub_dir <- file.path(result$dataset, paste0("sub-", subjects$sub_id))
-    has_session <- !is.na(subjects$ses_id)
+    has_session <- !is.na(subjects$ses_id) & nzchar(subjects$ses_id)
     subjects$bids_ses_dir[has_session] <- file.path(subjects$bids_sub_dir[has_session],
       paste0("ses-", subjects$ses_id[has_session]))
     plan$steps["bids_conversion"] <- FALSE

@@ -10,7 +10,6 @@ set -eE  # 'E' ensures ERR trap inherits in functions/subshells
 # source bash functions used in pipeline shell scripts
 [ -z "$pkg_dir" ] && echo "pkg_dir not set. Cannot locate required helper scripts" && exit 1
 source "${pkg_dir}/shell_functions"
-bg_bids_reader "$loc_bids_root"
 
 # Set trap for common termination signals
 trap 'trap_job_failure fmriprep SIGTERM' SIGTERM
@@ -85,6 +84,8 @@ for var in "${vars[@]}"; do
   abs=$(abspath "${!var}")
   eval "$var=\"\$abs\""
 done
+
+bg_bids_reader "$loc_bids_root"
 
 mem=$((SLURM_MEM_PER_NODE / 1024))GB
 start_time=$(date +%s)

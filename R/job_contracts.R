@@ -521,7 +521,12 @@ record_job_runtime_receipt <- function(sqlite_db, job_id, manifest_path = NULL) 
     row, "job_manifest_checksum"
   )
   if (!nzchar(sqlite_db)) {
-    expected_manifest_checksum <- readLines(paste0(manifest_path, ".md5"), n = 1L)
+    md5_path <- paste0(manifest_path, ".md5")
+    expected_manifest_checksum <- tryCatch(
+      if (file.exists(md5_path) && !dir.exists(md5_path)) readLines(md5_path, n = 1L, warn = FALSE) else NA_character_,
+      error = function(e) NA_character_
+    )
+    if (!length(expected_manifest_checksum)) expected_manifest_checksum <- NA_character_
   }
   manifest_exists <- file.exists(manifest_path) && !dir.exists(manifest_path)
   observed_manifest_checksum <- if (manifest_exists) {

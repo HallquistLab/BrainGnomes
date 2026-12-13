@@ -10,7 +10,6 @@ cd "$PBS_O_WORKDIR"
 # source bash functions used in pipeline shell scripts
 [ -z "$pkg_dir" ] && echo "pkg_dir not set. Cannot locate required helper scripts" && exit 1
 source "${pkg_dir}/shell_functions"
-bg_bids_reader "$loc_bids_root"
 
 # Set trap for common termination signals
 trap 'trap_job_failure aroma SIGTERM' SIGTERM
@@ -71,6 +70,8 @@ if ! find "$out_dir" -type f -path '*/func/*_space-MNI152NLin6Asym_res-2_desc-pr
   log_message FATAL No MNI152NLin6Asym_res-2 NIfTI files found in $out_dir. AROMA cannot run. Ensure that fMRIPrep --output-spaces includes MNI152NLin6Asym:res-2.
   exit 1
 fi
+
+bg_bids_reader "$loc_bids_root"
 
 log_message INFO Starting aroma for subject $sub_id with mem: $mem and cpus: $ncores
 

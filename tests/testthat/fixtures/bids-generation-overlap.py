@@ -17,7 +17,7 @@ def interrupt_swap(module, plan, run, connection):
 
     def rename_and_pause(path, destination):
         result = rename(path, destination)
-        if path == Path(plan["root"]) / "sub-A":
+        if path == Path(plan["root"]).resolve() / "sub-A":
             connection.send("old tree moved")
             signal.pause()
         return result

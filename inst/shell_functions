@@ -541,37 +541,66 @@ rm_cli_fields() {
 
 # Report status with legacy strict semantics for older, unspooled workers.
 bg_report_status() {
+  local rscript_bin="${RSCRIPT_BIN:-${R_HOME:+${R_HOME}/bin/Rscript}}"
+  rscript_bin="${rscript_bin:-Rscript}"
   if [[ -n "${BG_RECEIPT_DIR:-}" ]]; then
+    local arg prev="" req_job_id="" req_status=""
+    for arg in "$@"; do
+      case "$prev" in
+        --job_id) req_job_id="$arg" ;;
+        --status) req_status="$arg" ;;
+      esac
+      prev="$arg"
+    done
     # The enclosing bootstrap has already persisted the start of this execution.
-    [[ "$*" == *"--status STARTED" && "$2" == "$BG_WORKER_JOB_ID" ]] && return 0
-    "${R_HOME}/bin/Rscript" "$upd_job_status_path" "$@" ||
+    case "$req_status" in
+      [Ss][Tt][Aa][Rr][Tt][Ee][Dd])
+        if [[ "$req_job_id" == "${BG_WORKER_JOB_ID:-}" ]]; then
+          return 0
+        fi
+        ;;
+    esac
+    "$rscript_bin" "$upd_job_status_path" "$@" ||
       printf 'BrainGnomes status helper failed for receipt spool %s\n' "$BG_RECEIPT_DIR" >&2
     return 0
   fi
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" "$@"
+  "$rscript_bin" "$upd_job_status_path" "$@"
 }
 
 # Cooperating readers and writers lock the same canonical filesystem object.
 # Refuse to expose an incomplete transaction until the publisher replays it.
 bg_bids_lock() {
   local root state
-  root=$(realpath -e -- "$1") || return 1
+  if [[ -d "$1" ]]; then
+    root=$(cd -P -- "$1" && pwd -P) || return 1
+  elif [[ -e "$1" ]]; then
+    root=$(realpath -e -- "$1" 2>/dev/null || realpath -- "$1" 2>/dev/null) || return 1
+  else
+    return 1
+  fi
   state="$(dirname -- "$root")/.$(basename -- "$root").braingnomes"
   # The lock file must live outside the dataset; readers of read-only external
   # datasets can lock the root itself when the parent is immutable.
   if [[ ! -d "$state" && ! -w "$(dirname -- "$root")" ]]; then
     [[ "$2" == shared ]] || return 1
-    exec {bg_bids_fd}<"$root"
+    exec 9<"$root"
   else
     mkdir -p -- "$state" || return 1
     if [[ ! -e "$state/lock" ]]; then touch "$state/lock" || return 1; fi
     if [[ "$2" == exclusive ]]; then
-      exec {bg_bids_fd}>>"$state/lock"
+      exec 9>>"$state/lock"
     else
-      exec {bg_bids_fd}<"$state/lock"
+      exec 9<"$state/lock"
     fi
   fi
-  flock "--$2" "$bg_bids_fd" || return 1
+  if command -v flock >/dev/null 2>&1; then
+    flock "--$2" 9 || return 1
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import fcntl, sys; fcntl.flock(9, fcntl.LOCK_EX if sys.argv[1] == "exclusive" else fcntl.LOCK_SH)' "$2" || return 1
+  else
+    printf 'Neither flock nor python3 is available for BIDS lock coordination at %s\n' "$state" >&2
+    return 1
+  fi
   if [[ -e "$state/publication.json" ]]; then
     printf 'BIDS publication journal requires recovery at %s\n' "$state" >&2
     return 1
@@ -592,6 +621,10 @@ bg_complete_marker() {
 
 # Check the run-scoped authorization before handing an immutable view to a container.
 bg_bids_reader() {
+  if [[ "${debug_pipeline:-0}" -eq 1 ]]; then
+    bg_bids_bind=$1
+    return 0
+  fi
   bg_bids_lock "$1" shared || return 1
   bg_bids_bind=$1
   if [[ -n "${generation_id:-}" ]]; then

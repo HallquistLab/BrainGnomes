@@ -512,6 +512,7 @@ test_that("receipt replay preserves requeues, array ownership and conflicting ev
   emit("EXIT", "new-exit", "0", restart = 1L)
   file.copy(file.path(directory, "new-exit.tsv"), file.path(directory, "copied.tsv"))
   reconcile_worker_receipts(fixture$db)
+  expect_identical(reconcile_worker_receipts(fixture$db), 0L)
   con <- tracking_db_connect(fixture$db)
   on.exit(DBI::dbDisconnect(con))
   expect_identical(DBI::dbGetQuery(con, "SELECT count(*) AS n FROM worker_events")$n, 5L)
@@ -521,6 +522,11 @@ test_that("receipt replay preserves requeues, array ownership and conflicting ev
   writeLines("bad receipt", file.path(directory, "malformed.tsv"))
   expect_error(reconcile_worker_receipts(fixture$db), "Malformed worker receipt")
   expect_true(file.exists(file.path(directory, "malformed.tsv")))
+  # Read-only preview warns instead of crashing inspection when a damaged receipt is present.
+  expect_warning(
+    expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$failure_category, "RECEIPT_CONFLICT"),
+    "Malformed worker receipt"
+  )
 })
 
 test_that("a worker preserves its payload exit when its spool disappears", {
@@ -571,6 +577,64 @@ test_that("reconciliation recovers a killed worker from its exact marker and der
   expect_identical(row$status, "COMPLETED")
   expect_identical(row$scheduler_terminal_state, "CANCELLED")
   expect_true(verify_output_manifest(output, row$output_manifest)$verified)
+  # A late cancellation/failure receipt must not clobber verified RECOVERED completion.
+  writeLines(paste(c("1", contract$contract_id, "860", "allocation", "instance1", 0,
+    "EXIT", "143", "2026-12-12T10:05:00Z", "860", "-", 0, "TERM", "late-kill"), collapse = "\t"),
+    file.path(directory, "late-kill.tsv"))
+  reconcile_worker_receipts(fixture$db)
+  row_after <- get_tracked_job_status("860", sqlite_db = fixture$db)
+  expect_identical(row_after$status, "COMPLETED")
+  expect_identical(row_after$failure_category, "RECOVERED")
+  expect_true(verify_output_manifest(output, row_after$output_manifest)$verified)
+})
+
+test_that("sentinel receipt updates preserve target start time, exit code and runtime receipt", {
+  fixture <- make_submission_fixture()
+  parent_tr <- fixture$tracking
+  parent_tr$stage <- "postprocess"
+  parent_tr$job_role <- "controller"
+  parent_tr$unit_key <- "subject::01::::postprocess::clean"
+  parent_c <- allocate_job_contract(fixture$db, parent_tr)
+  parent_m <- write_job_manifest(parent_c, "true", "sbatch", "/fake/sbatch", "",
+    character(), FALSE, NULL, "afterok", "cmd", parent_tr)
+  parent_tr$job_manifest_path <- parent_m$path
+  parent_tr$job_manifest_checksum <- parent_m$checksum
+  register_job_submission(fixture$db, parent_c, parent_tr)
+  bind_job_submission(fixture$db, parent_c$contract_id, "901")
+  parent_dir <- file.path(parent_c$directory, "receipts-v1")
+  dir.create(parent_dir)
+  writeLines(jsonlite::toJSON(list(verification_status = "verified",
+    runtime = list(system = list(nodename = "node-parent"))), auto_unbox = TRUE),
+    file.path(parent_c$directory, "runtime-pinst1.json"))
+  writeLines(paste(c("1", parent_c$contract_id, "901", "allocation", "pinst1", 0,
+    "STARTED", "-", "2026-12-12T10:00:00Z", "901", "-", 0, "-", "p-start"), collapse = "\t"),
+    file.path(parent_dir, "p-start.tsv"))
+  writeLines(paste(c("1", parent_c$contract_id, "901", "allocation", "pinst1", 0,
+    "EXIT", "0", "2026-12-12T10:01:00Z", "901", "-", 0, "-", "p-exit"), collapse = "\t"),
+    file.path(parent_dir, "p-exit.tsv"))
+
+  sent_tr <- parent_tr
+  sent_tr$job_role <- "sentinel"
+  sent_c <- allocate_job_contract(fixture$db, sent_tr)
+  sent_m <- write_job_manifest(sent_c, "true", "sbatch", "/fake/sbatch", "",
+    character(), FALSE, NULL, "afterany", "cmd", sent_tr)
+  sent_tr$job_manifest_path <- sent_m$path
+  sent_tr$job_manifest_checksum <- sent_m$checksum
+  register_job_submission(fixture$db, sent_c, sent_tr)
+  bind_job_submission(fixture$db, sent_c$contract_id, "902")
+  sent_dir <- file.path(sent_c$directory, "receipts-v1")
+  dir.create(sent_dir)
+  writeLines(paste(c("1", sent_c$contract_id, "902", "allocation", "sinst1", 0,
+    "FAILED", "-", "2026-12-12T10:05:00Z", "901", "-", 1, "-", "s-fail"), collapse = "\t"),
+    file.path(sent_dir, "s-fail.tsv"))
+
+  reconcile_worker_receipts(fixture$db)
+  row <- get_tracked_job_status("901", sqlite_db = fixture$db)
+  expect_identical(row$status, "FAILED")
+  expect_identical(row$time_started, "2026-12-12T10:00:00Z")
+  expect_identical(row$exit_code, 0L)
+  expect_identical(row$runtime_host, "node-parent")
+  expect_identical(row$contract_status, "VERIFIED")
 })
 
 test_that("sentinel recovery checks every final image in the stream", {

@@ -1,5 +1,6 @@
 test_that("ten participants traverse conversion, publication, validation and gated fMRIPrep", {
   skip_if(Sys.getenv("BG_TEST_COHORT_WORKERS") != "1", "Set BG_TEST_COHORT_WORKERS=1 for the local scheduler fixture")
+  skip_if(Sys.which("flock") == "" && Sys.which("python3") == "", "flock or python3 is required for cohort worker integration test")
   root <- withr::local_tempdir()
   dirs <- file.path(root, c("bids", "logs", "raw", "scratch", "prep", "templates", "bin", "queue"))
   invisible(lapply(dirs, dir.create))

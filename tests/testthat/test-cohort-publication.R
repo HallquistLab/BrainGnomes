@@ -111,3 +111,131 @@ test_that("a competing publisher recovers a killed swap and retains both reader 
   fixture <- test_path("fixtures", "bids-generation-overlap.py")
   expect_equal(system2("python3", shQuote(c(fixture, helper))), 0L)
 })
+
+test_that("publication merges sessions.tsv, replaces ses- caches, quarantines per-subject defects and reuses unpublished stages", {
+  skip_if(Sys.which("python3") == "")
+  base <- withr::local_tempdir()
+  root <- file.path(base, "bids")
+  dir.create(file.path(root, "sub-A", "ses-old"), recursive = TRUE)
+  writeLines("old", file.path(root, "sub-A", "ses-old", "old.nii"))
+  writeLines(c("session_id\tnotes", "ses-old\tbaseline"), file.path(root, "sub-A", "sub-A_sessions.tsv"))
+  dir.create(file.path(root, ".heudiconv", "A", "ses-one", "info"), recursive = TRUE)
+  writeLines("old-cache", file.path(root, ".heudiconv", "A", "ses-one", "info", "dicominfo.tsv"))
+  writeLines(c("participant_id\tage", "sub-A\t29"), file.path(root, "participants.tsv"))
+  tool <- system.file("bids_generation.py", package = "BrainGnomes")
+
+  # Multi-session participant with concurrent sub-A_sessions.tsv and ses- HeuDiConv caches,
+  # plus a second participant whose conversion emits an unselected session (must be quarantined alone).
+  units <- list()
+  for (session in c("one", "two")) {
+    stage <- file.path(base, paste0("stage-", session))
+    unit <- file.path(stage, "dataset", "sub-A", paste0("ses-", session))
+    dir.create(unit, recursive = TRUE)
+    writeLines("new", file.path(unit, "test.nii"))
+    writeLines(c("session_id\tnotes", paste0("ses-", session, "\tvisit-", session)),
+      file.path(stage, "dataset", "sub-A", "sub-A_sessions.tsv"))
+    cache <- file.path(stage, "dataset", ".heudiconv", "A", paste0("ses-", session), "info")
+    dir.create(cache, recursive = TRUE)
+    writeLines(paste0("new-cache-", session), file.path(cache, "dicominfo.tsv"))
+    writeLines(c("participant_id\tage", "sub-A\t30"), file.path(stage, "dataset", "participants.tsv"))
+    expect_equal(system2("python3", c(tool, "ready", stage, "A", session, session)), 0)
+    units[[length(units) + 1L]] <- list(sub_id = "A", ses_id = session,
+      stage = stage, route = "conversion", successful = TRUE, attempt = session,
+      marker = file.path(base, "logs", "sub-A", paste0(session, "_complete")))
+  }
+  bad_stage <- file.path(base, "stage-bad")
+  dir.create(file.path(bad_stage, "dataset", "sub-B", "ses-one"), recursive = TRUE)
+  dir.create(file.path(bad_stage, "dataset", "sub-B", "ses-unexpected"), recursive = TRUE)
+  writeLines("bad", file.path(bad_stage, "dataset", "sub-B", "ses-one", "test.nii"))
+  expect_equal(system2("python3", c(tool, "ready", bad_stage, "B", "one", "bad")), 0)
+  units[[length(units) + 1L]] <- list(sub_id = "B", ses_id = "one",
+    stage = bad_stage, route = "conversion", successful = TRUE, attempt = "bad",
+    marker = file.path(base, "logs", "sub-B", "bad_complete"))
+
+  input <- file.path(base, "plan.json")
+  plan <- list(generation = "multi-ses", root = root, overwrite = TRUE, units = units)
+  jsonlite::write_json(plan, input, auto_unbox = TRUE)
+  expect_equal(system2("python3", c(tool, "publish", input)), 0)
+  report <- jsonlite::read_json(file.path(base, "publication.json"), simplifyVector = TRUE)
+  expect_identical(report$eligible, "A")
+  expect_named(report$rejected, "B")
+  expect_match(report$rejected[["B"]], "unselected session")
+  expect_setequal(readLines(file.path(root, "sub-A", "sub-A_sessions.tsv")),
+    c("session_id\tnotes", "ses-old\tbaseline", "ses-one\tvisit-one", "ses-two\tvisit-two"))
+  expect_identical(readLines(file.path(root, ".heudiconv", "A", "ses-one", "info", "dicominfo.tsv")), "new-cache-one")
+  expect_setequal(readLines(file.path(root, "participants.tsv")), c("participant_id\tage", "sub-A\t30"))
+  expect_true(file.exists(file.path(base, "logs", "sub-A", "one_complete")))
+
+  # Staged conversion reuse must work immediately after ready(), before publish() ever runs.
+  raw <- file.path(base, "raw")
+  dir.create(raw)
+  writeLines("dicom", file.path(raw, "slice.dcm"))
+  heuristic <- file.path(base, "heuristic.py")
+  container <- file.path(base, "heudiconv.sif")
+  writeLines("h", heuristic)
+  writeLines("c", container)
+  withr::local_envvar(loc_sub_dicoms = raw, heudiconv_heuristic = heuristic,
+    heudiconv_container = container, reuse_conversion = "1", heudiconv_clear_cache = "0")
+  first <- file.path(base, "unpublished-first")
+  dir.create(file.path(first, "dataset"), recursive = TRUE)
+  expect_equal(system2("python3", c(tool, "prepare", first, root, "A", "one")), 0)
+  expect_true(file.exists(file.path(first, "dataset", ".heudiconv", "A", "ses-one", "info", "dicominfo.tsv")))
+  dir.create(file.path(first, "dataset", "sub-A", "ses-one"), recursive = TRUE)
+  writeLines("nii", file.path(first, "dataset", "sub-A", "ses-one", "img.nii"))
+  expect_equal(system2("python3", c(tool, "ready", first, "A", "one", "att-1")), 0)
+  second <- file.path(base, "unpublished-second")
+  dir.create(file.path(second, "dataset"), recursive = TRUE)
+  expect_equal(system2("python3", c(tool, "prepare", second, root, "A", "one")), 0)
+  expect_true(file.exists(file.path(second, "reused.json")))
+})
+
+test_that("generation controller records scheduler metadata and batches pending conversion reconciliation", {
+  root <- withr::local_tempdir()
+  db <- file.path(root, "tracking.sqlite")
+  create_tracking_db(db)
+  run_dir <- file.path(root, "runs", "gen1")
+  dir.create(run_dir, recursive = TRUE)
+  scfg <- structure(list(
+    metadata = list(bids_directory = root, log_directory = root, sqlite_db = db),
+    compute_environment = list(scheduler = "slurm")
+  ), class = "bg_project_cfg")
+  plan <- list(scfg = scfg, generation = "gen1", run = run_dir, path = file.path(run_dir, "plan.rds"))
+  captured <- NULL
+  local_mocked_bindings(cluster_job_submit = function(..., tracking_args = NULL) {
+    captured <<- tracking_args
+    "700"
+  })
+  expect_identical(submit_generation_controller(plan, "bids_publication", c("10", "11")), "700")
+  expect_identical(captured$scheduler, "slurm")
+  expect_identical(captured$n_nodes, 1L)
+  expect_identical(captured$n_cpus, 1)
+  expect_identical(captured$mem_total, 4)
+
+  # Verify run_generation_controller batches reconciliation of pending conversions into one call.
+  reconcile_calls <- list()
+  for (idx in 1:2) {
+    tr <- list(sequence_id = "gen1", stage = "bids_conversion", sub_id = paste0("0", idx),
+      unit_key = paste0("subject::0", idx, "::::bids_conversion::"), job_role = "subject",
+      scheduler = "slurm", attempt = 1L)
+    c_obj <- allocate_job_contract(db, tr)
+    m <- write_job_manifest(c_obj, "true", "sbatch", "/fake/sbatch", "", character(), FALSE, NULL, "afterok", "cmd", tr)
+    tr$job_manifest_path <- m$path
+    tr$job_manifest_checksum <- m$checksum
+    register_job_submission(db, c_obj, tr)
+    bind_job_submission(db, c_obj$contract_id, as.character(800L + idx))
+    plan$units[[idx]] <- list(sub_id = tr$sub_id, ses_id = NULL, attempt = c_obj$contract_id, route = "conversion")
+  }
+  plan$root <- root
+  plan$stage <- file.path(root, "stage")
+  plan$gated <- FALSE
+  local_mocked_bindings(
+    reconcile_tracked_jobs = function(sqlite_db, ..., jobs = NULL) {
+      reconcile_calls[[length(reconcile_calls) + 1L]] <<- jobs
+      data.frame()
+    }
+  )
+  local_mocked_bindings(system2 = function(...) 1L, .package = "base")
+  expect_error(run_generation_controller(plan, "bids_publication"), "BIDS publication failed")
+  expect_length(reconcile_calls, 1L)
+  expect_equal(nrow(reconcile_calls[[1L]]), 2L)
+})
