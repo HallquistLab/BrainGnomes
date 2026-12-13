@@ -64,17 +64,15 @@ cmd_pid=$!
 run_bg_and_wait "$cmd_pid" success
 
 if [[ $success -eq 0 ]]; then
-  if [[ -n "${generation_evidence:-}" ]]; then
-    if [[ $debug_pipeline -eq 0 ]]; then
-      temp=$(mktemp "${generation_evidence}.XXXXXXXX")
-      printf '%s\n' "$generation_id" > "$temp"
-      mv -- "$temp" "$generation_evidence"
-    else
-      log_message INFO "Debug mode: skipping generation validation evidence"
-    fi
+  if [[ $debug_pipeline -eq 1 ]]; then
+    log_message INFO "Debug mode: skipping validation evidence"
+  elif [[ -n "${generation_evidence:-}" ]]; then
+    temp=$(mktemp "${generation_evidence}.XXXXXXXX")
+    printf '%s\n' "$generation_id" > "$temp"
+    mv -- "$temp" "$generation_evidence"
   else
     cleanup_fail_marker "${bids_dir}/.bids_validation_complete"
-    [[ $debug_pipeline -eq 0 ]] && date +"%Y-%m-%d %H:%M:%S" > "${bids_dir}/.bids_validation_complete"
+    date +"%Y-%m-%d %H:%M:%S" > "${bids_dir}/.bids_validation_complete"
   fi
   bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED"
   log_message INFO Finished bids validation for dataset

@@ -54,9 +54,9 @@ stderr_log="${stderr_log//%j/$PBS_JOBID}"
 if [[ -n "${conversion_stage:-}" ]]; then
   stage="$conversion_stage/${BG_ATTEMPT_ID:?}/${BG_EXECUTION:?}"
   complete_file="$stage/conversion_complete"
-  mkdir -p -m 700 "$stage"
-  mkdir "$stage/dataset"
   if [[ $debug_pipeline -eq 0 ]]; then
+    mkdir -p -m 700 "$stage"
+    mkdir "$stage/dataset"
     python3 "$pkg_dir/bids_generation.py" prepare "$stage" "$loc_bids_root" "$sub_id" "${ses_id:-}"
   fi
   loc_bids_root="$stage/dataset"
@@ -78,11 +78,13 @@ else
   ses_str=""
   cache_dirs=("$cache_dir")
 fi
-mkdir -p "$out_dir"
-cd "$out_dir" || { echo "Failed to change directory to $out_dir"; exit 1; }
+if [[ $debug_pipeline -eq 0 ]]; then
+  mkdir -p "$out_dir"
+  cd "$out_dir" || { echo "Failed to change directory to $out_dir"; exit 1; }
+fi
 
 # Staging handles cache seeding before any verified retry is restored.
-if [[ -z "${conversion_stage:-}" && "$heudiconv_clear_cache" =~ ^(1|TRUE|true|yes|YES)$ ]]; then
+if [[ $debug_pipeline -eq 0 && -z "${conversion_stage:-}" && "$heudiconv_clear_cache" =~ ^(1|TRUE|true|yes|YES)$ ]]; then
   for cache in "${cache_dirs[@]}"; do
     if [[ -d "$cache" ]]; then
       log_message INFO "Clearing heudiconv cache at $cache"
@@ -120,11 +122,13 @@ else
 fi
 
 if [[ $cmd_status -eq 0 ]]; then
-  if [[ -n "${conversion_stage:-}" && $debug_pipeline -eq 0 ]]; then
-    python3 "$pkg_dir/bids_generation.py" ready "$stage" "$sub_id" "${ses_id:-}" "$BG_ATTEMPT_ID"
+  if [[ $debug_pipeline -eq 0 ]]; then
+    if [[ -n "${conversion_stage:-}" ]]; then
+      python3 "$pkg_dir/bids_generation.py" ready "$stage" "$sub_id" "${ses_id:-}" "$BG_ATTEMPT_ID"
+    fi
+    cleanup_fail_marker "$complete_file"
+    bg_complete_marker "$complete_file" "$out_dir"
   fi
-  cleanup_fail_marker "$complete_file"
-  [[ $debug_pipeline -eq 0 ]] && bg_complete_marker "$complete_file" "$out_dir"
   bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED"
   log_message INFO Finished heudiconv for subject $sub_id $ses_str "(time elapsed: $(time_elapsed))"
 else

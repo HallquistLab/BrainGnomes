@@ -294,6 +294,20 @@ test_that("debug mode works end-to-end under cohort_publication without mutating
   expect_false(file.exists(file.path(stage_dir, "att-dbg", "exec-dbg", "ready.json")))
   expect_length(list.files(bids_dir, all.files = TRUE, no.. = TRUE), 0L)
 
+  # A legacy debug job also runs lock-free. Leave caches and markers alone.
+  cache <- file.path(bids_dir, ".heudiconv", "01")
+  dir.create(cache, recursive = TRUE)
+  writeLines("cached", file.path(cache, "info"))
+  legacy_env <- c(conv_env[!startsWith(conv_env, "conversion_stage=")], "heudiconv_clear_cache=1")
+  for (suffix in c("sbatch", "pbs")) {
+    script <- file.path(pkg_dir, "hpc_scripts", paste0("bids_conversion_subject.", suffix))
+    result <- system2("bash", shQuote(script), stdout = TRUE, stderr = TRUE,
+      env = c(legacy_env, "PBS_JOBID=101.pbs", paste0("PBS_O_WORKDIR=", root)))
+    expect_null(attr(result, "status"))
+    expect_true(file.exists(file.path(cache, "info")))
+    expect_false(dir.exists(file.path(bids_dir, "sub-01")))
+  }
+
   # Debug gated bids_validation exits 0 without writing generation_evidence.
   evidence <- file.path(run_dir, "bids-validated")
   val_env <- c(
