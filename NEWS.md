@@ -1,5 +1,18 @@
 # BrainGnomes (development version)
 
+* Dependent Slurm submissions now include `--kill-on-invalid-dep=yes` by
+  default (unless explicitly overridden in `sched_args`) so Slurm
+  automatically cancels jobs whose upstream dependencies can never be
+  satisfied instead of leaving them stuck in `DependencyNeverSatisfied`.
+  For queued Slurm allocations that remain stuck in `DependencyNeverSatisfied`,
+  `inspect_project(refresh = TRUE)` and `diagnose_project()` flag them as
+  `IMPOSSIBLE_DEPENDENCY`, `reconcile_project_jobs(dry_run = TRUE)` previews
+  `CANCEL_IMPOSSIBLE_DEPENDENCY` without side effects, and
+  `reconcile_project_jobs(dry_run = FALSE)` (and live submission preflight)
+  cancels those exact allocations via `scancel` and marks them `FAILED_BY_EXT`
+  only after Slurm confirms terminal cancellation (preserving
+  `CANCELLATION_PENDING` duplicate-submission protection while accounting
+  catches up).
 * Centralize scheduler argument resolution in `get_job_sched_args()` across
   configuration validation, dry-run previews, job contracts, provenance, and
   Slurm/PBS submissions. Project-wide `compute_environment.scheduler_args`

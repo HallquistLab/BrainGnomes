@@ -43,7 +43,9 @@ diagnosis_submission_issues <- function(inspection, job_id = NULL, subject_id = 
 diagnosis_active_issues <- function(inspection, job_id = NULL, subject_id = NULL) {
   active <- inspection$active
   if (!is.data.frame(active)) return(data.frame())
-  wanted <- active$health %in% c("STALE_DATABASE", "DATABASE_LAG", "UNCONFIRMED", "OVERDUE", "SUSPENDED")
+  wanted <- active$health %in% c(
+    "STALE_DATABASE", "IMPOSSIBLE_DEPENDENCY", "DATABASE_LAG", "UNCONFIRMED", "OVERDUE", "SUSPENDED"
+  )
   if (!is.null(job_id)) wanted <- wanted & active$job_id == job_id
   if (!is.null(subject_id)) wanted <- wanted & !is.na(active$sub_id) & active$sub_id == subject_id
   active[wanted, , drop = FALSE]

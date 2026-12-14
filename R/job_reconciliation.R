@@ -26,6 +26,41 @@ pending_tracked_job_clause <- function(fields, table_alias = NULL) {
     " = 'FAILED_BY_EXT'", unconfirmed, "))")
 }
 
+#' Request Slurm cancellation for exact confirmed job identifiers
+#'
+#' Validates that supplied identifiers match Slurm numeric/array job ID syntax
+#' before invoking `scancel`. Never raises an uncaught error when `scancel` is
+#' absent or fails; returns structured status so reconciliation can preserve
+#' unconfirmed rows safely.
+#'
+#' @param job_ids Character vector of Slurm job identifiers to cancel.
+#' @param query_timeout Maximum seconds for the `scancel` invocation.
+#' @return List with logical `ok` and character `detail`.
+#' @noRd
+cancel_slurm_jobs <- function(job_ids, query_timeout = 15L) {
+  job_ids <- unique(trimws(as.character(job_ids)))
+  job_ids <- job_ids[!is.na(job_ids) & nzchar(job_ids)]
+  if (!length(job_ids)) return(list(ok = TRUE, detail = ""))
+  invalid <- !grepl("^[0-9]+(_[0-9]+)?$", job_ids)
+  if (any(invalid)) {
+    return(list(
+      ok = FALSE,
+      detail = paste0("Refused to cancel non-Slurm job identifier(s): ", paste(job_ids[invalid], collapse = ", "))
+    ))
+  }
+  if (!nzchar(Sys.which("scancel"))) {
+    return(list(ok = FALSE, detail = "Scheduler command is unavailable: scancel"))
+  }
+  res <- tryCatch(
+    suppressWarnings(system2("scancel", args = vapply(job_ids, shQuote, character(1)),
+                             stdout = TRUE, stderr = TRUE, timeout = query_timeout)),
+    error = function(e) structure(conditionMessage(e), status = 1L)
+  )
+  status <- attr(res, "status")
+  ok <- is.null(status) || identical(as.integer(status), 0L)
+  list(ok = ok, detail = trimws(paste(res, collapse = "\n")))
+}
+
 #' Reconcile active tracking rows against confirmed scheduler failures
 #' @param sqlite_db Existing tracking database path.
 #' @param unit_key Optional logical work unit to restrict the query.
@@ -38,8 +73,8 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
                                       dry_run = TRUE, jobs = NULL) {
   empty <- data.frame(job_id = character(), contract_id = character(),
     unit_key = character(), job_role = character(), scheduler = character(),
-    status = character(), scheduler_status = character(), query_detail = character(), action = character(),
-    applied = logical())
+    status = character(), scheduler_status = character(), scheduler_reason = character(),
+    query_detail = character(), action = character(), applied = logical())
   if (!checkmate::test_file_exists(sqlite_db)) return(empty)
   con <- DBI::dbConnect(RSQLite::SQLite(), sqlite_db, flags = RSQLite::SQLITE_RO,
                         synchronous = NULL)
@@ -69,6 +104,7 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
   jobs$last_restart <- if ("last_restart" %in% names(jobs)) as.integer(jobs$last_restart) else rep(NA_integer_, nrow(jobs))
   jobs$last_execution <- if ("last_execution" %in% names(jobs)) as.character(jobs$last_execution) else rep(NA_character_, nrow(jobs))
   jobs$scheduler_status <- rep(NA_character_, nrow(jobs))
+  jobs$scheduler_reason <- rep(NA_character_, nrow(jobs))
   jobs$query_detail <- rep(NA_character_, nrow(jobs))
   missing_scheduler <- is.na(jobs$scheduler) | !nzchar(trimws(jobs$scheduler))
   jobs$query_detail[missing_scheduler] <- "Tracking record has no scheduler identity; restore it from submission evidence before recovery."
@@ -86,6 +122,9 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
       jobs$scheduler_status[chunk] <- observed$scheduler_status[
         match(jobs$job_id[chunk], observed$job_id)
       ]
+      if ("scheduler_reason" %in% names(observed)) {
+        jobs$scheduler_reason[chunk] <- observed$scheduler_reason[match(jobs$job_id[chunk], observed$job_id)]
+      }
       if ("query_detail" %in% names(observed)) {
         jobs$query_detail[chunk] <- observed$query_detail[match(jobs$job_id[chunk], observed$job_id)]
       }
@@ -98,7 +137,11 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
     }
   }
   failed <- jobs$scheduler_status %in% c("FAILED", "CANCELLED")
+  impossible_dep <- tolower(trimws(as.character(jobs$scheduler))) %in% c("slurm", "sbatch") &
+    jobs$scheduler_status %in% "QUEUED" &
+    tolower(trimws(as.character(jobs$scheduler_reason))) %in% "dependencyneversatisfied"
   jobs$action[failed] <- "UPDATE_TERMINAL_FAILURE"
+  jobs$action[impossible_dep] <- "CANCEL_IMPOSSIBLE_DEPENDENCY"
   jobs$action[jobs$scheduler_status %in% "COMPLETED"] <- "VERIFY_OUTPUTS"
   jobs$action[is.na(jobs$scheduler_status) | jobs$scheduler_status %in%
                 c("MISSING", "UNKNOWN", "UNAVAILABLE")] <- "CONFIRM_OUTCOME"
@@ -133,7 +176,44 @@ apply_tracked_job_repairs <- function(sqlite_db, jobs) {
   jobs$applied <- rep(FALSE, nrow(jobs))
   failed <- jobs$scheduler_status %in% c("FAILED", "CANCELLED") & jobs$action != "REVIEW_STATUS_CONFLICT"
   recovered <- jobs$action %in% "RECOVER_VERIFIED_OUTPUTS"
-  if (!any(failed | recovered)) return(jobs)
+  impossible <- jobs$action %in% "CANCEL_IMPOSSIBLE_DEPENDENCY"
+  if (!any(failed | recovered | impossible)) return(jobs)
+
+  impossible_confirmed <- rep(FALSE, nrow(jobs))
+  impossible_terminal <- rep(NA_character_, nrow(jobs))
+  if (any(impossible)) {
+    cancel_ids <- unique(jobs$job_id[impossible])
+    cancel_res <- cancel_slurm_jobs(cancel_ids)
+    if (!isTRUE(cancel_res$ok)) {
+      msg <- if (nzchar(cancel_res$detail)) {
+        paste0("Impossible dependency cancellation failed: ", cancel_res$detail)
+      } else {
+        "Impossible dependency cancellation failed."
+      }
+      for (index in which(impossible)) {
+        existing <- if ("query_detail" %in% names(jobs)) jobs$query_detail[[index]] else NA_character_
+        jobs$query_detail[[index]] <- if (is.na(existing) || !nzchar(existing)) msg else paste(existing, msg)
+      }
+    } else {
+      confirm <- scheduler_job_status(cancel_ids, scheduler = "slurm")
+      for (index in which(impossible)) {
+        obs_status <- confirm$scheduler_status[match(jobs$job_id[[index]], confirm$job_id)]
+        if (!is.na(obs_status) && obs_status %in% c("CANCELLED", "FAILED")) {
+          impossible_confirmed[[index]] <- TRUE
+          impossible_terminal[[index]] <- obs_status
+          jobs$scheduler_status[[index]] <- obs_status
+        } else {
+          # Preserve duplicate-submission protection until Slurm confirms termination.
+          jobs$action[[index]] <- "CANCELLATION_PENDING"
+          note <- "Cancellation requested via scancel; awaiting Slurm terminal confirmation."
+          existing <- if ("query_detail" %in% names(jobs)) jobs$query_detail[[index]] else NA_character_
+          jobs$query_detail[[index]] <- if (is.na(existing) || !nzchar(existing)) note else paste(existing, note)
+        }
+      }
+    }
+  }
+
+  if (!any(failed | recovered | impossible_confirmed)) return(jobs)
   con <- job_submission_connect(sqlite_db)
   fields <- tryCatch(DBI::dbListFields(con, "job_tracking"),
                      finally = DBI::dbDisconnect(con))
@@ -163,6 +243,16 @@ apply_tracked_job_repairs <- function(sqlite_db, jobs) {
       ), params = list(if (identical(toupper(trimws(jobs$status[[index]])), "FAILED_BY_EXT")) "FAILED_BY_EXT" else {
                          jobs$scheduler_status[[index]]
                        }, jobs$scheduler_status[[index]],
+                       job_contract_timestamp(), jobs$job_id[[index]],
+                       jobs$contract_id[[index]], jobs$status[[index]], jobs$last_restart[[index]], jobs$last_execution[[index]])) == 1L
+    }
+    for (index in which(impossible_confirmed)) {
+      jobs$applied[[index]] <<- DBI::dbExecute(connection, paste(
+        "UPDATE job_tracking SET status = 'FAILED_BY_EXT', scheduler_terminal_state = ?,",
+        "time_ended = COALESCE(time_ended, ?), failure_category = COALESCE(failure_category, 'DEPENDENCY')",
+        "WHERE job_id = ? AND contract_id IS ? AND status IS ?",
+        "AND last_restart IS ? AND last_execution IS ?"
+      ), params = list(impossible_terminal[[index]],
                        job_contract_timestamp(), jobs$job_id[[index]],
                        jobs$contract_id[[index]], jobs$status[[index]], jobs$last_restart[[index]], jobs$last_execution[[index]])) == 1L
     }

@@ -14,10 +14,14 @@ reconcile_project_jobs(input = getwd(), dry_run = TRUE)
 \value{
 A data frame with database and scheduler states, proposed actions,
 and an \code{applied} flag for each active tracked job. \code{UPDATE_TERMINAL_FAILURE}
-proposes a confirmed failure/cancellation repair; \code{CONFIRM_OUTCOME} and
-\code{VERIFY_OUTPUTS} require further investigation and leave records unchanged.
-\code{RECOVER_VERIFIED_OUTPUTS} identifies an exact worker marker with verified outputs.
-Other records have action \code{UNCHANGED}.
+proposes a confirmed failure/cancellation repair; \code{CANCEL_IMPOSSIBLE_DEPENDENCY}
+identifies a queued Slurm allocation with \code{DependencyNeverSatisfied} (which
+transitions to \code{FAILED_BY_EXT} on \code{dry_run = FALSE} once \code{scancel} is
+confirmed terminal, or \code{CANCELLATION_PENDING} while Slurm confirmation is
+still in flight); \code{CONFIRM_OUTCOME} and \code{VERIFY_OUTPUTS} require further
+investigation and leave records unchanged. \code{RECOVER_VERIFIED_OUTPUTS}
+identifies an exact worker marker with verified outputs. Other records have
+action \code{UNCHANGED}.
 }
 \description{
 Preview scheduler observations with the default \code{dry_run = TRUE}. With
@@ -29,7 +33,10 @@ with action \code{VERIFY_OUTPUTS} and remain unchanged.
 }
 \details{
 The recorded end time for a recovered failure is the reconciliation time when
-no worker end time exists. This function submits and cancels no jobs.
+no worker end time exists. This function submits no jobs; with
+\code{dry_run = FALSE}, it cancels queued Slurm allocations confirmed as
+\code{DependencyNeverSatisfied} via \code{scancel} and records terminal status only
+after Slurm confirms cancellation. \code{dry_run = TRUE} remains read-only.
 Unbound uncertain submissions require \code{\link[=resolve_project_submission]{resolve_project_submission()}}.
 
 Unlike a \code{\link[=run_project]{run_project()}} preflight, this explicit operation reviews all active

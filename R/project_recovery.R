@@ -8,7 +8,10 @@
 #' with action `VERIFY_OUTPUTS` and remain unchanged.
 #'
 #' The recorded end time for a recovered failure is the reconciliation time when
-#' no worker end time exists. This function submits and cancels no jobs.
+#' no worker end time exists. This function submits no jobs; with
+#' `dry_run = FALSE`, it cancels queued Slurm allocations confirmed as
+#' `DependencyNeverSatisfied` via `scancel` and records terminal status only
+#' after Slurm confirms cancellation. `dry_run = TRUE` remains read-only.
 #' Unbound uncertain submissions require [resolve_project_submission()].
 #'
 #' Unlike a [run_project()] preflight, this explicit operation reviews all active
@@ -38,10 +41,14 @@
 #' @param dry_run Preview changes without updating SQLite. Defaults to `TRUE`.
 #' @return A data frame with database and scheduler states, proposed actions,
 #'   and an `applied` flag for each active tracked job. `UPDATE_TERMINAL_FAILURE`
-#'   proposes a confirmed failure/cancellation repair; `CONFIRM_OUTCOME` and
-#'   `VERIFY_OUTPUTS` require further investigation and leave records unchanged.
-#'   `RECOVER_VERIFIED_OUTPUTS` identifies an exact worker marker with verified outputs.
-#'   Other records have action `UNCHANGED`.
+#'   proposes a confirmed failure/cancellation repair; `CANCEL_IMPOSSIBLE_DEPENDENCY`
+#'   identifies a queued Slurm allocation with `DependencyNeverSatisfied` (which
+#'   transitions to `FAILED_BY_EXT` on `dry_run = FALSE` once `scancel` is
+#'   confirmed terminal, or `CANCELLATION_PENDING` while Slurm confirmation is
+#'   still in flight); `CONFIRM_OUTCOME` and `VERIFY_OUTPUTS` require further
+#'   investigation and leave records unchanged. `RECOVER_VERIFIED_OUTPUTS`
+#'   identifies an exact worker marker with verified outputs. Other records have
+#'   action `UNCHANGED`.
 #' @examples
 #' \dontrun{
 #' scfg <- load_project("/project/my_study")

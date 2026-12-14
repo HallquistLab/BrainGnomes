@@ -177,6 +177,11 @@ build_active_job_health <- function(scfg, jobs, retrieved_at = Sys.time(),
       paste(scheduler_rows$scheduler, scheduler_rows$job_id, sep = "\r")
     )
     active$scheduler_status <- scheduler_rows$scheduler_status[scheduler_match]
+    scheduler_reason <- if ("scheduler_reason" %in% names(scheduler_rows)) {
+      scheduler_rows$scheduler_reason[scheduler_match]
+    } else {
+      rep(NA_character_, nrow(active))
+    }
 
     uncertain <- active$scheduler_status %in% c(
       "MISSING", "UNKNOWN", "UNAVAILABLE"
@@ -184,16 +189,20 @@ build_active_job_health <- function(scfg, jobs, retrieved_at = Sys.time(),
     terminal <- active$scheduler_status %in% c(
       "COMPLETED", "FAILED", "CANCELLED"
     )
+    impossible_dep <- active$scheduler_status %in% "QUEUED" &
+      tolower(trimws(as.character(scheduler_reason))) %in% "dependencyneversatisfied"
     suspended <- active$scheduler_status == "SUSPENDED"
-    mismatch <- !uncertain & !terminal & !suspended &
+    mismatch <- !uncertain & !terminal & !suspended & !impossible_dep &
       active$scheduler_status != active$database_status
     active$health[uncertain & !active$overdue] <- "UNCONFIRMED"
     active$health[terminal] <- "STALE_DATABASE"
+    active$health[impossible_dep] <- "IMPOSSIBLE_DEPENDENCY"
     active$health[suspended] <- "SUSPENDED"
     active$health[mismatch] <- "DATABASE_LAG"
-    active$stale <- terminal | mismatch
+    active$stale <- terminal | mismatch | impossible_dep
 
     agrees <- active$scheduler_status == active$database_status
+    agrees[impossible_dep] <- FALSE
     agrees[uncertain | suspended] <- NA
     detail <- vapply(seq_len(nrow(active)), function(index) {
       query_detail <- scheduler_rows$query_detail[[scheduler_match[[index]]]]
@@ -224,7 +233,7 @@ build_active_job_health <- function(scfg, jobs, retrieved_at = Sys.time(),
   }
 
   priority <- match(active$health, c(
-    "STALE_DATABASE", "DATABASE_LAG", "SUSPENDED", "OVERDUE",
+    "STALE_DATABASE", "IMPOSSIBLE_DEPENDENCY", "DATABASE_LAG", "SUSPENDED", "OVERDUE",
     "UNCONFIRMED", "RUNNING", "QUEUED"
   ))
   order_index <- order(
