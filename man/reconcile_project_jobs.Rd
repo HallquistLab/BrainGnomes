@@ -17,8 +17,10 @@ and an \code{applied} flag for each active tracked job. \code{UPDATE_TERMINAL_FA
 proposes a confirmed failure/cancellation repair; \code{CANCEL_IMPOSSIBLE_DEPENDENCY}
 identifies a queued Slurm allocation with \code{DependencyNeverSatisfied} (which
 transitions to \code{FAILED_BY_EXT} on \code{dry_run = FALSE} once \code{scancel} is
-confirmed terminal, or \code{CANCELLATION_PENDING} while Slurm confirmation is
-still in flight); \code{CONFIRM_OUTCOME} and \code{VERIFY_OUTPUTS} require further
+confirmed terminal, or \code{CANCELLATION_PENDING} while awaiting confirmation).
+\code{REVIEW_IMPOSSIBLE_DEPENDENCY} indicates a policy override or insufficient
+evidence for safe cancellation. \code{CANCELLATION_FAILED} indicates a failed
+request without terminal confirmation. \code{CONFIRM_OUTCOME} and \code{VERIFY_OUTPUTS} require further
 investigation and leave records unchanged. \code{RECOVER_VERIFIED_OUTPUTS}
 identifies an exact worker marker with verified outputs. Other records have
 action \code{UNCHANGED}.
@@ -33,10 +35,12 @@ with action \code{VERIFY_OUTPUTS} and remain unchanged.
 }
 \details{
 The recorded end time for a recovered failure is the reconciliation time when
-no worker end time exists. This function submits no jobs; with
-\code{dry_run = FALSE}, it cancels queued Slurm allocations confirmed as
-\code{DependencyNeverSatisfied} via \code{scancel} and records terminal status only
-after Slurm confirms cancellation. \code{dry_run = TRUE} remains read-only.
+no worker end time exists. With \code{dry_run = FALSE}, a Slurm job stuck in
+\code{DependencyNeverSatisfied} can be cancelled via \code{scancel} after matching the
+pending allocation to its tracked worker. An explicit \code{--kill-on-invalid-dep=no}
+recorded at submission prevents automatic cancellation. Live submission
+preflight applies the same checks within the requested scope.
+A cancellation request alone never authorizes a duplicate submission.
 Unbound uncertain submissions require \code{\link[=resolve_project_submission]{resolve_project_submission()}}.
 
 Unlike a \code{\link[=run_project]{run_project()}} preflight, this explicit operation reviews all active

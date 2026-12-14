@@ -52,7 +52,7 @@ cancel_slurm_jobs <- function(job_ids, query_timeout = 15L) {
     return(list(ok = FALSE, detail = "Scheduler command is unavailable: scancel"))
   }
   res <- tryCatch(
-    suppressWarnings(system2("scancel", args = vapply(job_ids, shQuote, character(1)),
+    suppressWarnings(system2("scancel", args = c("--ctld", "--state=PENDING", job_ids),
                              stdout = TRUE, stderr = TRUE, timeout = query_timeout)),
     error = function(e) structure(conditionMessage(e), status = 1L)
   )
@@ -145,12 +145,17 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
   jobs$action[jobs$scheduler_status %in% "COMPLETED"] <- "VERIFY_OUTPUTS"
   jobs$action[is.na(jobs$scheduler_status) | jobs$scheduler_status %in%
                 c("MISSING", "UNKNOWN", "UNAVAILABLE")] <- "CONFIRM_OUTCOME"
-  if (all(c("failure_category", "contract_id") %in% fields)) {
-    # Use the pending index here too, avoiding a scan of completed history.
-    conflicts <- DBI::dbGetQuery(con, paste("SELECT contract_id FROM job_tracking WHERE",
-      pending_tracked_job_clause(fields), "AND contract_id IS NOT NULL",
-      "AND failure_category IN ('STATUS_CONFLICT', 'RECEIPT_CONFLICT')"))
-    jobs$action[jobs$contract_id %in% conflicts$contract_id] <- "REVIEW_STATUS_CONFLICT"
+  if ("failure_category" %in% fields) {
+    # An accepted cancellation can precede accounting by several polls.
+    # Keep its cause across calls without treating the request as termination.
+    pending <- DBI::dbGetQuery(con, paste("SELECT job_id, failure_category FROM job_tracking WHERE",
+      pending_tracked_job_clause(fields),
+      "AND failure_category IN ('STATUS_CONFLICT', 'RECEIPT_CONFLICT', 'DEPENDENCY')"))
+    category <- pending$failure_category[match(jobs$job_id, pending$job_id)]
+    awaiting <- category %in% "DEPENDENCY"
+    jobs$action[awaiting & !failed & !jobs$scheduler_status %in% c("RUNNING", "SUSPENDED", "COMPLETED")] <-
+      "CANCELLATION_PENDING"
+    jobs$action[category %in% c("STATUS_CONFLICT", "RECEIPT_CONFLICT")] <- "REVIEW_STATUS_CONFLICT"
   }
   for (i in which(jobs$action != "REVIEW_STATUS_CONFLICT" & jobs$scheduler_status %in% c("COMPLETED", "FAILED", "CANCELLED"))) {
     inventory <- verified_worker_outputs(con, jobs$contract_id[i],
@@ -163,57 +168,118 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
       jobs$verified_manifest[i] <- inventory
     }
   }
-  if (!dry_run) jobs <- apply_tracked_job_repairs(sqlite_db, jobs)
+  if (dry_run) {
+    # Preview the same eligibility checks as live preflight. Revalidate any
+    # eligible rows immediately before cancellation if the preview is applied.
+    candidates <- which(jobs$action %in% "CANCEL_IMPOSSIBLE_DEPENDENCY")
+    for (chunk in split(candidates, ceiling(seq_along(candidates) / 200L))) {
+      safe <- verified_dependency_targets(con, jobs[chunk, , drop = FALSE])
+      jobs$action[chunk[!safe]] <- "REVIEW_IMPOSSIBLE_DEPENDENCY"
+    }
+  } else {
+    jobs <- apply_tracked_job_repairs(sqlite_db, jobs)
+  }
   jobs
 }
 
-#' Apply previously observed terminal failures without another scheduler query
+#' Match a live impossible dependency to the same sealed worker and database row
+#'
+#' @param con Tracking connection, outside a write transaction.
+#' @param jobs A bounded set of candidate Slurm observations.
+#' @return A logical vector indicating which job IDs are safe to cancel.
+#' @noRd
+verified_dependency_targets <- function(con, jobs) {
+  refused <- rep(FALSE, nrow(jobs))
+  fields <- DBI::dbListFields(con, "job_tracking")
+  required <- c("contract_id", "job_manifest_path", "last_restart", "last_execution", "failure_category")
+  if (!all(required %in% fields)) return(refused)
+
+  # The queue can change between inspection and application. An ID alone
+  # can refer to a different allocation after a restart or ID rollover.
+  live <- slurm_pending_job_reasons(jobs$job_id)
+  if (!nrow(live)) return(refused)
+  identity <- live[match(jobs$job_id, live$JobID), , drop = FALSE]
+  policy <- if (DBI::dbExistsTable(con, "job_submission_attempts")) paste(
+    "AND NOT EXISTS (SELECT 1 FROM job_submission_attempts a WHERE a.contract_id = j.contract_id",
+    "AND (a.submission_state != 'ACCEPTED' OR a.scheduler_job_id IS NOT j.job_id OR",
+    "CASE WHEN json_valid(a.tracking_metadata) THEN",
+    "lower(json_extract(a.tracking_metadata, '$.kill_on_invalid_dep')) = 'no' OR",
+    "lower(json_extract(a.tracking_metadata, '$.dependency_condition')) = 'afterany'",
+    "ELSE 1 END))"
+  ) else ""
+  current <- DBI::dbGetQuery(con, paste(
+    "SELECT job_id, contract_id, job_manifest_path, status, last_restart, last_execution",
+    "FROM job_tracking j WHERE job_id IN (", paste(rep("?", nrow(jobs)), collapse = ","), ")",
+    "AND lower(scheduler) IN ('slurm', 'sbatch') AND", pending_tracked_job_clause(fields, "j"),
+    "AND failure_category IS NULL", policy
+  ), params = as.list(jobs$job_id))
+  current <- current[match(jobs$job_id, current$job_id), , drop = FALSE]
+  vapply(seq_len(nrow(jobs)), function(i) {
+    contract <- jobs$contract_id[i]
+    path <- current$job_manifest_path[i]
+    isTRUE(identity$State[i] == "PENDING" && identity$Reason[i] == "DependencyNeverSatisfied" &&
+      !is.na(contract) && nzchar(contract) && identical(current$contract_id[i], contract) &&
+      !is.na(path) && basename(dirname(path)) == contract &&
+      identity$Command[i] == file.path(dirname(path), "execution", "worker.sh") &&
+      current$status[i] %in% c("QUEUED", "FAILED_BY_EXT") && current$status[i] == jobs$status[i] &&
+      identical(current$last_restart[i], jobs$last_restart[i]) &&
+      identical(current$last_execution[i], jobs$last_execution[i]))
+  }, logical(1))
+}
+
+#' Apply observed repairs and recheck impossible Slurm dependencies before cancellation
 #' @param sqlite_db Existing tracking database.
 #' @param jobs Scheduler observations from reconcile_tracked_jobs().
 #' @return Observations with applied flags, preserving concurrent worker changes.
 #' @noRd
 apply_tracked_job_repairs <- function(sqlite_db, jobs) {
   jobs$applied <- rep(FALSE, nrow(jobs))
-  failed <- jobs$scheduler_status %in% c("FAILED", "CANCELLED") & jobs$action != "REVIEW_STATUS_CONFLICT"
-  recovered <- jobs$action %in% "RECOVER_VERIFIED_OUTPUTS"
-  impossible <- jobs$action %in% "CANCEL_IMPOSSIBLE_DEPENDENCY"
-  if (!any(failed | recovered | impossible)) return(jobs)
-
-  impossible_confirmed <- rep(FALSE, nrow(jobs))
-  impossible_terminal <- rep(NA_character_, nrow(jobs))
-  if (any(impossible)) {
-    cancel_ids <- unique(jobs$job_id[impossible])
-    cancel_res <- cancel_slurm_jobs(cancel_ids)
-    if (!isTRUE(cancel_res$ok)) {
-      msg <- if (nzchar(cancel_res$detail)) {
-        paste0("Impossible dependency cancellation failed: ", cancel_res$detail)
-      } else {
-        "Impossible dependency cancellation failed."
-      }
-      for (index in which(impossible)) {
-        existing <- if ("query_detail" %in% names(jobs)) jobs$query_detail[[index]] else NA_character_
-        jobs$query_detail[[index]] <- if (is.na(existing) || !nzchar(existing)) msg else paste(existing, msg)
-      }
-    } else {
-      confirm <- scheduler_job_status(cancel_ids, scheduler = "slurm")
-      for (index in which(impossible)) {
-        obs_status <- confirm$scheduler_status[match(jobs$job_id[[index]], confirm$job_id)]
-        if (!is.na(obs_status) && obs_status %in% c("CANCELLED", "FAILED")) {
-          impossible_confirmed[[index]] <- TRUE
-          impossible_terminal[[index]] <- obs_status
-          jobs$scheduler_status[[index]] <- obs_status
-        } else {
-          # Preserve duplicate-submission protection until Slurm confirms termination.
-          jobs$action[[index]] <- "CANCELLATION_PENDING"
-          note <- "Cancellation requested via scancel; awaiting Slurm terminal confirmation."
-          existing <- if ("query_detail" %in% names(jobs)) jobs$query_detail[[index]] else NA_character_
-          jobs$query_detail[[index]] <- if (is.na(existing) || !nzchar(existing)) note else paste(existing, note)
+  impossible <- which(jobs$action %in% "CANCEL_IMPOSSIBLE_DEPENDENCY")
+  requested <- rep(FALSE, nrow(jobs))
+  if (length(impossible)) {
+    con <- job_submission_connect(sqlite_db)
+    # Keep Slurm calls outside write transactions, including on partial failures.
+    tryCatch({
+      for (chunk in split(impossible, ceiling(seq_along(impossible) / 200L))) {
+        safe <- verified_dependency_targets(con, jobs[chunk, , drop = FALSE])
+        review <- chunk[!safe]
+        if (length(review)) {
+          jobs$action[review] <- "REVIEW_IMPOSSIBLE_DEPENDENCY"
+          jobs$query_detail[review] <- paste("Cancellation skipped. Check worker identity, current state",
+                                             "and dependency policy before manual recovery.")
+        }
+        target <- chunk[safe]
+        if (!length(target)) next
+        ids <- jobs$job_id[target]
+        result <- cancel_slurm_jobs(ids)
+        # A nonzero batch exit can still mean some requests succeeded.
+        confirm <- scheduler_job_status(ids, scheduler = "slurm")
+        status <- confirm$scheduler_status[match(ids, confirm$job_id)]
+        jobs$scheduler_status[target] <- status
+        terminal <- status %in% c("CANCELLED", "FAILED")
+        changed <- status %in% c("RUNNING", "SUSPENDED", "COMPLETED")
+        jobs$action[target[changed]] <- "CONFIRM_OUTCOME"
+        jobs$action[target[status %in% "COMPLETED"]] <- "VERIFY_OUTPUTS"
+        pending <- target[!terminal & !changed]
+        if (length(pending)) {
+          if (isTRUE(result$ok)) {
+            requested[pending] <- TRUE
+            jobs$action[pending] <- "CANCELLATION_PENDING"
+            detail <- "Cancellation requested. Awaiting Slurm terminal confirmation."
+          } else {
+            jobs$action[pending] <- "CANCELLATION_FAILED"
+            detail <- paste("Slurm cancellation failed.", result$detail)
+          }
+          previous <- jobs$query_detail[pending]
+          jobs$query_detail[pending] <- trimws(paste(ifelse(is.na(previous), "", previous), detail))
         }
       }
-    }
+    }, finally = DBI::dbDisconnect(con))
   }
 
-  if (!any(failed | recovered | impossible_confirmed)) return(jobs)
+  failed <- jobs$scheduler_status %in% c("FAILED", "CANCELLED") & jobs$action != "REVIEW_STATUS_CONFLICT"
+  recovered <- jobs$action %in% "RECOVER_VERIFIED_OUTPUTS"
+  if (!any(failed | recovered | requested)) return(jobs)
   con <- job_submission_connect(sqlite_db)
   fields <- tryCatch(DBI::dbListFields(con, "job_tracking"),
                      finally = DBI::dbDisconnect(con))
@@ -233,28 +299,34 @@ apply_tracked_job_repairs <- function(sqlite_db, jobs) {
         jobs$verified_execution[index], jobs$verified_manifest[index],
         jobs$job_id[index], jobs$contract_id[index], jobs$status[index], jobs$last_restart[index], jobs$last_execution[index])) == 1L
     }
-    for (index in which(failed & !recovered)) {
-      # Compare identity and observed state before changing any tracking row.
-      jobs$applied[[index]] <<- DBI::dbExecute(connection, paste(
-        "UPDATE job_tracking SET status = ?, scheduler_terminal_state = ?,",
-        "time_ended = COALESCE(time_ended, ?), failure_category = COALESCE(failure_category, 'SCHEDULER')",
-        "WHERE job_id = ? AND contract_id IS ? AND status IS ?",
+    for (index in which(requested)) {
+      # Leave the job pending and protected from duplicate submissions. The
+      # next poll may see only CANCELLED, with no remaining controller reason.
+      DBI::dbExecute(connection, paste(
+        "UPDATE job_tracking SET failure_category = 'DEPENDENCY'",
+        "WHERE job_id = ? AND contract_id = ? AND status IS ? AND failure_category IS NULL",
         "AND last_restart IS ? AND last_execution IS ?"
-      ), params = list(if (identical(toupper(trimws(jobs$status[[index]])), "FAILED_BY_EXT")) "FAILED_BY_EXT" else {
-                         jobs$scheduler_status[[index]]
-                       }, jobs$scheduler_status[[index]],
-                       job_contract_timestamp(), jobs$job_id[[index]],
-                       jobs$contract_id[[index]], jobs$status[[index]], jobs$last_restart[[index]], jobs$last_execution[[index]])) == 1L
+      ), params = list(jobs$job_id[index], jobs$contract_id[index], jobs$status[index],
+                       jobs$last_restart[index], jobs$last_execution[index]))
     }
-    for (index in which(impossible_confirmed)) {
+    for (index in which(failed & !recovered)) {
+      # A worker may already have marked a child blocked through its parent.
+      # Slurm can also cancel the child before the first reconciliation.
+      blocked <- toupper(trimws(jobs$status[index])) %in% "FAILED_BY_EXT" ||
+        (tolower(jobs$scheduler[index]) %in% c("slurm", "sbatch") &&
+           jobs$scheduler_reason[index] %in% "DependencyNeverSatisfied")
       jobs$applied[[index]] <<- DBI::dbExecute(connection, paste(
-        "UPDATE job_tracking SET status = 'FAILED_BY_EXT', scheduler_terminal_state = ?,",
-        "time_ended = COALESCE(time_ended, ?), failure_category = COALESCE(failure_category, 'DEPENDENCY')",
+        "UPDATE job_tracking SET status = CASE WHEN failure_category = 'DEPENDENCY'",
+        "THEN 'FAILED_BY_EXT' ELSE ? END, scheduler_terminal_state = ?,",
+        "time_ended = COALESCE(time_ended, ?), failure_category = COALESCE(failure_category, ?)",
         "WHERE job_id = ? AND contract_id IS ? AND status IS ?",
-        "AND last_restart IS ? AND last_execution IS ?"
-      ), params = list(impossible_terminal[[index]],
-                       job_contract_timestamp(), jobs$job_id[[index]],
-                       jobs$contract_id[[index]], jobs$status[[index]], jobs$last_restart[[index]], jobs$last_execution[[index]])) == 1L
+        "AND last_restart IS ? AND last_execution IS ?",
+        "AND COALESCE(failure_category, '') NOT IN ('STATUS_CONFLICT', 'RECEIPT_CONFLICT')"
+      ), params = list(if (blocked) "FAILED_BY_EXT" else jobs$scheduler_status[index],
+                       jobs$scheduler_status[index], job_contract_timestamp(),
+                       if (blocked) "DEPENDENCY" else "SCHEDULER", jobs$job_id[index],
+                       jobs$contract_id[index], jobs$status[index], jobs$last_restart[index],
+                       jobs$last_execution[index])) == 1L
     }
   })
   jobs

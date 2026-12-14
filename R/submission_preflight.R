@@ -193,7 +193,7 @@ assess_project_submission <- function(scfg, execution, refresh = FALSE,
       obs_match <- match(jobs$job_id, observations$job_id)
       states <- observations$scheduler_status[obs_match]
       actions <- if ("action" %in% names(observations)) observations$action[obs_match] else rep(NA_character_, nrow(jobs))
-      ifelse(actions %in% "CANCEL_IMPOSSIBLE_DEPENDENCY",
+      reason <- ifelse(actions %in% "CANCEL_IMPOSSIBLE_DEPENDENCY",
         "Queued job has an impossible Slurm dependency; cancellation and repair are available.",
         ifelse(actions %in% "CANCELLATION_PENDING",
           "Awaiting Slurm terminal confirmation before retry.",
@@ -202,6 +202,9 @@ assess_project_submission <- function(scfg, execution, refresh = FALSE,
               "Earlier job is still active.", ifelse(states %in% c("FAILED", "CANCELLED"),
                 "Confirmed scheduler failure/cancellation; tracking repair is available.",
                 "Scheduler outcome is unconfirmed; absence is not rejection.")))))
+      reason[actions %in% "CANCELLATION_FAILED"] <- "Cancellation failed. Check Slurm before retrying."
+      reason[actions %in% "REVIEW_IMPOSSIBLE_DEPENDENCY"] <- "Review this dependency manually before retrying."
+      reason
     }
     if (!is.null(observations) && "query_detail" %in% names(observations)) {
       details <- observations$query_detail[match(jobs$job_id, observations$job_id)]

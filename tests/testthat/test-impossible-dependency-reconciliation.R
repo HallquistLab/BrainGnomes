@@ -8,6 +8,7 @@ test_that("dependent Slurm submissions pass --kill-on-invalid-dep=yes unless exp
   Sys.chmod(script, mode = "0755")
 
   captured_calls <- list()
+  # Capture a single submission command without invoking a real scheduler.
   run_sub <- function(scheduler, wait_jobs = NULL, sched_args = NULL) {
     captured_calls <<- list()
     testthat::with_mocked_bindings(
@@ -38,6 +39,11 @@ test_that("dependent Slurm submissions pass --kill-on-invalid-dep=yes unless exp
   # Independent Slurm job does NOT get --kill-on-invalid-dep=yes
   cmd_indep <- run_sub("sbatch", wait_jobs = NULL, sched_args = "--mem=4G")
   expect_false(grepl("--kill-on-invalid-dep", cmd_indep, fixed = TRUE))
+
+  expect_false(grepl("--dependency", run_sub("sbatch", character()), fixed = TRUE))
+  # A comment containing an option is not a scheduler policy.
+  comment <- run_sub("sbatch", "101", "--comment='keep --kill-on-invalid-dep=no as text'")
+  expect_match(comment, "--kill-on-invalid-dep=yes", fixed = TRUE)
 
   # Explicit user override is preserved without duplication
   cmd_override <- run_sub("sbatch", wait_jobs = "101", sched_args = "--mem=4G --kill-on-invalid-dep=no")
@@ -120,6 +126,13 @@ test_that("slurm_job_status enriches queued jobs with squeue pending reasons and
   expect_true(is.na(obs_nosq$scheduler_reason))
 })
 
+# Return matching sealed Slurm worker commands for the test contracts.
+mock_impossible_workers <- function(job_ids, ...) {
+  data.frame(JobID = job_ids, State = "PENDING", Reason = "DependencyNeverSatisfied",
+             Dependency = "afterok:100(failed)",
+             Command = paste0("/runs/c-", job_ids, "/execution/worker.sh"))
+}
+
 test_that("reconcile_tracked_jobs handles dry-run, confirmed cancel, pending cancel, conflicts, PBS, and idempotence", {
   root <- tempfile("reconcile_dep_")
   dir.create(root, recursive = TRUE)
@@ -128,6 +141,7 @@ test_that("reconcile_tracked_jobs handles dry-run, confirmed cancel, pending can
   create_tracking_db(db)
   ensure_tracking_db_schema(db)
 
+  # Create a tracked allocation with the specified scheduler and state.
   insert_row <- function(job_id, contract_id, unit_key, stage, sub_id, scheduler = "slurm",
                          status = "QUEUED", failure_category = NA_character_, stream = NA_character_) {
     con <- job_submission_connect(db)
@@ -144,6 +158,12 @@ test_that("reconcile_tracked_jobs handles dry-run, confirmed cancel, pending can
   insert_row("103", "c-103", "aroma:02", "aroma", "02", "slurm", "QUEUED")
   insert_row("104", "c-104", "aroma:03", "aroma", "03", "torque", "QUEUED")
   insert_row("105", "c-105", "aroma:04", "aroma", "04", "slurm", "QUEUED", failure_category = "STATUS_CONFLICT")
+
+  con <- job_submission_connect(db)
+  DBI::dbExecute(con, "UPDATE job_tracking SET job_manifest_path = '/runs/' || contract_id || '/job-manifest.json'")
+  DBI::dbExecute(con, "UPDATE job_tracking SET parent_id = (SELECT id FROM job_tracking WHERE job_id = '100') WHERE job_id IN ('101', '102')")
+  DBI::dbDisconnect(con)
+  local_mocked_bindings(slurm_pending_job_reasons = mock_impossible_workers)
 
   # 1. Dry-run is strictly read-only and never calls scancel
   cancel_calls <- list()
@@ -243,6 +263,7 @@ test_that("reconcile_tracked_jobs handles dry-run, confirmed cancel, pending can
   expect_identical(r101$failure_category, "DEPENDENCY")
   # 102 stays QUEUED until Slurm confirms termination (duplicate-submission protection)
   expect_identical(r102$status, "QUEUED")
+  expect_identical(r102$failure_category, "DEPENDENCY")
   expect_true(is.na(r102$scheduler_terminal_state))
 
   # 3. Second reconciliation after accounting catches up confirms 102 without calling scancel again;
@@ -270,6 +291,16 @@ test_that("reconcile_tracked_jobs handles dry-run, confirmed cancel, pending can
   expect_false("101" %in% queried_ids)
   expect_length(cancel_calls2, 0L)
   expect_true(obs_second$applied[obs_second$job_id == "102"])
+  con <- job_submission_connect(db)
+  child <- DBI::dbGetQuery(con, paste(
+    "SELECT j.status, j.failure_category, j.scheduler_terminal_state, p.job_id AS parent",
+    "FROM job_tracking j JOIN job_tracking p ON p.id = j.parent_id WHERE j.job_id = '102'"
+  ))
+  DBI::dbDisconnect(con)
+  expect_identical(child$status, "FAILED_BY_EXT")
+  expect_identical(child$failure_category, "DEPENDENCY")
+  expect_identical(child$scheduler_terminal_state, "CANCELLED")
+  expect_identical(child$parent, "100")
 
   # 4. cancel_slurm_jobs rejects malformed job IDs safely
   bad_cancel <- cancel_slurm_jobs(c("123; rm -rf /"))
@@ -320,6 +351,11 @@ test_that("preflight and inspect_project surface IMPOSSIBLE_DEPENDENCY and unblo
     scope_deferred = FALSE
   ), class = c("bg_project_execution", "list"))
 
+  con <- job_submission_connect(db)
+  DBI::dbExecute(con, "UPDATE job_tracking SET job_manifest_path = '/runs/c-501/job-manifest.json'")
+  DBI::dbDisconnect(con)
+  local_mocked_bindings(slurm_pending_job_reasons = mock_impossible_workers)
+
   # 1. inspect_project(refresh = TRUE) flags IMPOSSIBLE_DEPENDENCY, increments n_active_attention,
   # and diagnosis_active_issues includes it
   insp <- testthat::with_mocked_bindings(
@@ -339,6 +375,8 @@ test_that("preflight and inspect_project surface IMPOSSIBLE_DEPENDENCY and unblo
   expect_true(insp$active$stale[[1L]])
   expect_identical(insp$overview$n_active_attention, 1L)
   expect_identical(nrow(diagnosis_active_issues(insp)), 1L)
+  diagnosis <- diagnose_project(insp, interactive = FALSE)
+  expect_identical(diagnosis$active_issues$health, "IMPOSSIBLE_DEPENDENCY")
 
   # 2. Live prepare_project_submission STILL blocks with CANCELLATION_PENDING if Slurm
   # has not confirmed terminal cancellation yet (preventing duplicate submissions)
@@ -360,21 +398,9 @@ test_that("preflight and inspect_project surface IMPOSSIBLE_DEPENDENCY and unblo
     class = "bg_submission_preflight_error"
   )
 
-  # 3. Live prepare_project_submission auto-cancels confirmed DependencyNeverSatisfied and clears blockers
-  q_n <- 0L
+  # 3. A later preflight confirms termination without repeating scancel.
   preflight_res <- testthat::with_mocked_bindings(
     scheduler_job_status = function(job_ids, scheduler = "local", user = NULL) {
-      q_n <<- q_n + 1L
-      if (q_n == 1L) {
-        return(data.frame(
-          job_id = job_ids, scheduler = "slurm",
-          scheduler_status = rep("QUEUED", length(job_ids)),
-          scheduler_raw_status = rep("PENDING", length(job_ids)),
-          scheduler_reason = rep("DependencyNeverSatisfied", length(job_ids)),
-          query_detail = rep("Pending reason: DependencyNeverSatisfied.", length(job_ids)),
-          stringsAsFactors = FALSE
-        ))
-      }
       data.frame(
         job_id = job_ids, scheduler = "slurm",
         scheduler_status = rep("CANCELLED", length(job_ids)),
@@ -384,10 +410,98 @@ test_that("preflight and inspect_project surface IMPOSSIBLE_DEPENDENCY and unblo
         stringsAsFactors = FALSE
       )
     },
-    cancel_slurm_jobs = function(job_ids, query_timeout = 15L) list(ok = TRUE, detail = ""),
+    cancel_slurm_jobs = function(...) stop("Unexpected second cancellation"),
     prepare_project_submission(scfg, execution, dry_run = FALSE)
   )
   expect_identical(nrow(preflight_res$blockers), 0L)
   expect_identical(nrow(preflight_res$repairs), 1L)
   expect_identical(preflight_res$repairs$job_id[[1L]], "501")
+})
+
+
+test_that("squeue evidence covers every task and preserves recent automatic cancellations", {
+  accounting <- data.frame(JobID = c("60_0", "60_1"), State = "PENDING")
+  line <- "60_0|PENDING|DependencyNeverSatisfied|afterok:30(failed)|/run/c-60/execution/worker.sh"
+  reply <- line
+  local_mocked_bindings(
+    Sys.which = function(...) "squeue",
+    system2 = function(command, args, ...) {
+      expect_true(all(c("--array", "--states=all") %in% args))
+      reply
+    }, .package = "base"
+  )
+  for (extra in c("", "60_1|PENDING|None||", "60_1|PENDING|||", "60_1|RUNNING|None||",
+                  "60|PENDING|DependencyNeverSatisfied||", line, "malformed")) {
+    reply <- c(line, extra[nzchar(extra)])
+    expect_equal(nrow(slurm_pending_job_reasons("60", accounting = accounting)), 0L)
+  }
+  reply <- c(line, sub("60_0", "60_1", line))
+  expect_equal(slurm_pending_job_reasons("60", accounting = accounting)$Reason, "DependencyNeverSatisfied")
+  reply <- gsub("PENDING", "CANCELLED", reply)
+  accounting$State <- "CANCELLED by 123"
+  expect_equal(slurm_pending_job_reasons("60", accounting = accounting)$State, "CANCELLED")
+})
+
+test_that("stale observations and policy overrides never authorize cancellation", {
+  db <- file.path(withr::local_tempdir(), "jobs.sqlite")
+  create_tracking_db(db)
+  ensure_job_submission_schema(db)
+  con <- job_submission_connect(db)
+  on.exit(DBI::dbDisconnect(con), add = TRUE)
+  for (id in as.character(11:20)) {
+    DBI::dbExecute(con, paste(
+      "INSERT INTO job_tracking (job_id, contract_id, scheduler, status, job_manifest_path)",
+      "VALUES (?, ?, 'slurm', 'QUEUED', ?)"
+    ), params = list(id, paste0("c-", id), paste0("/runs/c-", id, "/job-manifest.json")))
+  }
+  for (id in c("14", "15")) {
+    policy <- if (id == "14") '{"kill_on_invalid_dep":"no"}' else '{"dependency_condition":"afterany"}'
+    DBI::dbExecute(con, paste(
+      "INSERT INTO job_submission_attempts (contract_id, scheduler_job_id, submission_state, manifest_path, tracking_metadata, prepared_at)",
+      "VALUES (?, ?, 'ACCEPTED', 'manifest', ?, 'today')"
+    ), params = list(paste0("c-", id), id, policy))
+  }
+  cancelled <- character()
+  local_mocked_bindings(
+    slurm_pending_job_reasons = function(job_ids, ...) {
+      live <- mock_impossible_workers(job_ids)
+      live$Command[live$JobID == "11"] <- "/runs/unrelated/execution/worker.sh"
+      live$Reason[live$JobID == "12"] <- "Priority"
+      live$State[live$JobID == "13"] <- "RUNNING"
+      live
+    },
+    scheduler_job_status = function(job_ids, scheduler, ...) {
+      data.frame(job_id = job_ids, scheduler = "slurm",
+                 scheduler_status = ifelse(job_ids %in% c("18", cancelled[1]), "CANCELLED", "QUEUED"),
+                 scheduler_reason = "DependencyNeverSatisfied", query_detail = NA_character_)
+    },
+    cancel_slurm_jobs = function(job_ids, ...) {
+      cancelled <<- sort(job_ids)
+      list(ok = FALSE, detail = "Partial cancellation")
+    }
+  )
+  preview <- reconcile_tracked_jobs(db)
+  expect_setequal(preview$job_id[preview$action == "REVIEW_IMPOSSIBLE_DEPENDENCY"], as.character(11:15))
+  DBI::dbExecute(con, "UPDATE job_tracking SET failure_category = 'STATUS_CONFLICT' WHERE job_id = '16'")
+  DBI::dbExecute(con, "UPDATE job_tracking SET last_restart = 1 WHERE job_id = '17'")
+  result <- apply_tracked_job_repairs(db, preview)
+  expect_identical(cancelled, c("19", "20"))
+  expect_setequal(result$job_id[result$applied], c("18", "19"))
+  expect_identical(result$action[result$job_id == "20"], "CANCELLATION_FAILED")
+  expect_match(result$query_detail[result$job_id == "20"], "Partial cancellation")
+  blocked <- DBI::dbGetQuery(con, "SELECT job_id FROM job_tracking WHERE status = 'FAILED_BY_EXT' AND failure_category = 'DEPENDENCY'")
+  expect_setequal(blocked$job_id, c("18", "19"))
+  expect_equal(DBI::dbGetQuery(con, "SELECT count(*) AS n FROM job_tracking WHERE status = 'QUEUED'")$n, 8L)
+})
+
+test_that("Slurm receives a pending-only cancellation for validated IDs", {
+  local_mocked_bindings(
+    Sys.which = function(...) "scancel",
+    system2 = function(command, args, ...) {
+      expect_identical(command, "scancel")
+      expect_identical(args, c("--ctld", "--state=PENDING", "32", "34_1"))
+      character()
+    }, .package = "base"
+  )
+  expect_true(cancel_slurm_jobs(c("32", "34_1"))$ok)
 })

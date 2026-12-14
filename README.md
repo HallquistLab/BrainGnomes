@@ -452,6 +452,17 @@ marker and stage outputs. Dry runs report pending metadata without contacting
 the scheduler or repairing records. `doctor_project()` remains an optional,
 read-only review of configuration and the submission environment.
 
+Dependent Slurm jobs use `--kill-on-invalid-dep=yes` by default. If a parent
+fails, Slurm can cancel an `afterok` child while an `afterany` controller can
+still run. Set `--kill-on-invalid-dep=no` in `sched_args` to manage cancellation
+yourself. BrainGnomes records that choice for new submissions.
+
+For a job stuck in `DependencyNeverSatisfied`, live preflight and applied
+reconciliation can request cancellation after checking the pending Slurm job
+against its tracked worker. An explicit opt-out, mixed array states or
+missing identity evidence prevents automatic cancellation. The retry gate
+stays closed until the scheduler confirms termination.
+
 With Flywheel synchronization, project checks run first and subject/session
 checks are explicitly deferred. The controller checks the discovered scope
 before submitting any subject jobs, including new subjects or sessions. Its
@@ -472,16 +483,16 @@ Two recovery actions handle different evidence:
 
 | Function | Use | Effect |
 | --- | --- | --- |
-| `reconcile_project_jobs()` | A known scheduler job has stale tracking status | Preview accounting results; apply confirmed failures/cancellations with `dry_run = FALSE`. |
+| `reconcile_project_jobs()` | A known scheduler job has stale tracking status | Preview recovery. With `dry_run = FALSE`, request eligible Slurm cancellations and repair confirmed outcomes. |
 | `resolve_project_submission()` | Acceptance of one submission was never confirmed | Bind a confirmed allocation ID, or record evidence that the scheduler rejected the request. |
 
 ```r
-diagnosis <- diagnose_project(scfg, interactive = FALSE)
+diagnosis <- diagnose_project(active_status, interactive = FALSE)
 diagnosis$submission_issues
 diagnosis$active_issues
 diagnosis$submission_preflight
 
-# Preview first; neither call submits or cancels jobs.
+# Preview first. Applying the plan can cancel verified impossible dependencies.
 reconcile_project_jobs(scfg)
 reconcile_project_jobs(scfg, dry_run = FALSE)
 

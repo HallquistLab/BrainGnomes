@@ -1,7 +1,7 @@
 ---
 title: "Inspecting and Diagnosing Pipeline Runs"
 author: "Michael Hallquist & Dan Shallal"
-date: "23 Oct 2026"
+date: "14 Dec 2026"
 output:
   rmarkdown::html_vignette:
     toc: true
@@ -400,8 +400,8 @@ recovery <- reconcile_project_jobs(scfg)
 recovery[, c("job_id", "status", "scheduler_status", "action", "applied")]
 ```
 
-After reviewing the observations, explicitly apply confirmed failure or
-cancellation repairs:
+Review the proposed changes before applying them. Applying recovery checks all
+active project jobs and can send Slurm cancellation requests.
 
 ```{r reconcile-apply, eval=FALSE}
 recovery <- reconcile_project_jobs(scfg, dry_run = FALSE)
@@ -411,9 +411,20 @@ recovery <- reconcile_project_jobs(scfg, dry_run = FALSE)
 records whether it was made. `CONFIRM_OUTCOME` leaves missing or uncertain
 accounting untouched. `VERIFY_OUTPUTS` means scheduler completion alone did
 not establish that required outputs are valid, so the row remains unchanged.
-Other records are `UNCHANGED`. Neither reconciliation mode submits or cancels
-jobs. Unlike the scoped automatic gate, this manual operation reviews the
-project's active tracked jobs.
+A refreshed inspection labels a Slurm job stuck in `DependencyNeverSatisfied`
+as `IMPOSSIBLE_DEPENDENCY`. Slurm normally handles cancellation through
+`--kill-on-invalid-dep=yes`, which BrainGnomes adds to dependent submissions.
+An `afterany` controller can still run when its parent fails.
+
+* `CANCEL_IMPOSSIBLE_DEPENDENCY` proposes cancelling a verified pending worker.
+  Applied reconciliation and live submission preflight recheck its identity
+  and dependency before requesting cancellation.
+* `REVIEW_IMPOSSIBLE_DEPENDENCY` calls for manual review. This includes a
+  recorded `--kill-on-invalid-dep=no` override or missing worker identity.
+* `CANCELLATION_PENDING` keeps duplicate submissions blocked while accounting
+  catches up. Reconcile again to record the terminal state.
+* `CANCELLATION_FAILED` means the request failed without terminal confirmation.
+  Read `query_detail` and check the allocation in Slurm before retrying.
 
 Unknown legacy states and `FAILED_BY_EXT` allocations without confirmed
 termination are included. A dependency-blocked status describes logical work,
