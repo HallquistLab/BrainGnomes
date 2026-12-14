@@ -163,7 +163,11 @@ ensure_tracking_db_schema <- function(sqlite_db, busy_timeout = 10) {
     stdout_log = "TEXT",
     stderr_log = "TEXT",
     last_restart = "INTEGER",
-    last_execution = "VARCHAR"
+    last_execution = "VARCHAR",
+    sentinel_contract = "VARCHAR",
+    sentinel_restart = "INTEGER",
+    sentinel_execution = "VARCHAR",
+    requires_publication = "INTEGER"
   )
   for (column in setdiff(names(contract_columns), col_names)) {
     statement <- paste(
@@ -187,7 +191,7 @@ ensure_tracking_db_schema <- function(sqlite_db, busy_timeout = 10) {
   fields <- DBI::dbListFields(con, "job_tracking")
   pending_columns <- intersect(c("status", "scheduler_terminal_state", "unit_key", "job_role",
     "scheduler", "job_id", "contract_id", "job_name", "stage", "stream", "sub_id", "ses_id",
-    "sequence_id"), fields)
+    "sequence_id", "last_restart", "last_execution"), fields)
   DBI::dbExecute(con, paste("CREATE INDEX IF NOT EXISTS job_tracking_pending_v1 ON job_tracking (",
     paste(pending_columns, collapse = ","), ") WHERE", pending_tracked_job_clause(fields)))
   DBI::dbExecute(con, paste("CREATE INDEX IF NOT EXISTS job_tracking_unit_role",
@@ -265,6 +269,10 @@ create_tracking_db = function(sqlite_db) {
       stderr_log TEXT,
       last_restart INTEGER,
       last_execution VARCHAR,
+      sentinel_contract VARCHAR,
+      sentinel_restart INTEGER,
+      sentinel_execution VARCHAR,
+      requires_publication INTEGER,
       FOREIGN KEY (parent_id) REFERENCES job_tracking (id)
     );
     "
@@ -429,7 +437,8 @@ add_tracked_job_parent = function(sqlite_db = NULL, job_id = NULL, parent_job_id
 #' @param sqlite_db Existing tracking database.
 #' @param job_id Failed root allocation.
 #' @param exclude Allocation IDs whose entire descendant branches are excluded.
-#' @param connection Optional open importer transaction.
+#' @param connection Optional open worker transaction.
+#' @param busy_timeout SQLite lock wait in seconds when opening a connection.
 #' @return Number of pending descendants marked blocked, invisibly.
 #' @noRd
 cascade_tracked_job_failure <- function(sqlite_db, job_id, exclude = NULL, connection = NULL, busy_timeout = 10) {
@@ -520,15 +529,9 @@ cascade_tracked_job_failure <- function(sqlite_db, job_id, exclude = NULL, conne
 update_tracked_job_status <- function(sqlite_db = NULL, job_id = NULL, status, 
                                       output_manifest = NULL, cascade = FALSE, exclude = NULL,
                                       strict = FALSE) {
-  if (nzchar(Sys.getenv("BG_ATTEMPT_ID")) && same_tracking_db_path(sqlite_db, Sys.getenv("sqlite_db"))) {
-    manifest <- if (is.character(output_manifest) && length(output_manifest) == 1L &&
-                    !is.na(output_manifest) && nzchar(trimws(output_manifest))) {
-      output_manifest
-    } else NULL
-    return(write_worker_status(job_id, status, manifest, cascade))
-  }
+  worker <- nzchar(Sys.getenv("BG_ATTEMPT_ID")) && same_tracking_db_path(sqlite_db, Sys.getenv("sqlite_db"))
   checkmate::assert_flag(strict)
-  if (strict) {
+  if (strict && !worker) {
     checkmate::assert_string(sqlite_db)
     checkmate::assert_file_exists(sqlite_db)
   }
@@ -536,8 +539,6 @@ update_tracked_job_status <- function(sqlite_db = NULL, job_id = NULL, status,
   if (is.numeric(job_id)) job_id <- as.character(job_id)
   if (strict) checkmate::assert_string(job_id)
   if (!checkmate::test_string(job_id)) return(invisible(NULL)) # quiet failure on invalid job id
-  resolved_job_id <- resolve_tracked_job_id(sqlite_db, job_id)
-  if (checkmate::test_string(resolved_job_id)) job_id <- resolved_job_id
 
   checkmate::assert_string(status)
   status <- toupper(status)
@@ -547,6 +548,11 @@ update_tracked_job_status <- function(sqlite_db = NULL, job_id = NULL, status,
     warning("Only status FAILED or FAILED_BY_EXT can cascade in `update_tracked_job_status`")
   }
   
+  if (worker) {
+    return(write_worker_status(job_id, status, output_manifest, cascade, exclude = exclude, strict = strict))
+  }
+  resolved_job_id <- resolve_tracked_job_id(sqlite_db, job_id)
+  if (checkmate::test_string(resolved_job_id)) job_id <- resolved_job_id
   now <- job_contract_timestamp()
   time_field <- switch(status,
                        QUEUED = "time_submitted",
@@ -722,7 +728,7 @@ get_tracked_job_status <- function(job_id = NULL, return_children = FALSE, retur
   })
   df <- tryCatch({
     RSQLite::sqliteSetBusyHandler(con, 10000L)
-    reconcile_worker_status(sqlite_db, con)
+    warn_pending_worker_status(sqlite_db)
     dbGetQuery(con, str, params = param)
   }, error = function(e) {
     stop(format_tracking_db_error(sqlite_db, operation = "get_tracked_job_status query", err = e), call. = FALSE)

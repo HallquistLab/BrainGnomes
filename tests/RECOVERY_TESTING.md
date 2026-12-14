@@ -24,7 +24,7 @@ independent processes, and executable scheduler stand-ins:
 | Cancellation | Command success means a request, not terminal evidence. Immediate retries remain blocked while the allocation is active. |
 | Inspection | Mixed timestamp formats, accepted attempts missing bindings, active older attempts, unknown states, corrupt metadata, unreadable reports, and missing databases cannot silently imply readiness. |
 | Scheduler adapters | Array tasks and steps, held/running/failed/cancelled states, missing/expired accounting, command errors, shared Slurm owners, and TORQUE exit codes are represented explicitly. |
-| Cost boundaries | Preflight checks pending submissions and imports fallback and legacy worker events. Terminated workers with missing exit records also require attempt-specific marker and derivative checks. SQLite query-plan checks prove pending scans use a covering index rather than completed BLOB history. Accounting batches and timeouts are tested. |
+| Cost boundaries | Preflight checks pending submissions and imports matching emergency JSON files. Read-only inspection warns about pending updates without copying job history. Terminated workers with missing exit records also require attempt-specific marker and derivative checks. SQLite query-plan checks prove pending scans use a covering index rather than completed BLOB history. Accounting batches and timeouts are tested. |
 
 Scheduler stand-ins validate subprocess boundaries and arguments, not a site's
 Slurm/TORQUE installation, retention policy, permissions, or filesystem behavior.
@@ -62,7 +62,9 @@ tracking, not scientific outputs.
 
 ## Concurrent worker and BIDS generation fixtures
 
-The ordinary suite runs a small locked-database fixture, a publisher crash
+The ordinary suite tests stale scheduler and sentinel results, delayed array
+starts, scoped replay, archival failure, publication identity and a small
+locked-database fixture. It also covers a publisher crash
 during a participant swap, and a failed-validator gate. To run 101 sealed
 bootstrap processes behind the same writer lock, use an interactive Slurm
 allocation with the checkout and package dependencies visible on the node.

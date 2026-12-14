@@ -45,10 +45,12 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
                         synchronous = NULL)
   on.exit(DBI::dbDisconnect(con), add = TRUE)
   RSQLite::sqliteSetBusyHandler(con, 10000L)
-  if (is.null(jobs)) reconcile_worker_status(sqlite_db, if (dry_run) con else NULL, unit_key)
+  if (is.null(jobs)) {
+    if (dry_run) warn_pending_worker_status(sqlite_db) else reconcile_worker_status(sqlite_db, unit_key)
+  }
   if (!DBI::dbExistsTable(con, "job_tracking")) return(empty)
   fields <- DBI::dbListFields(con, "job_tracking")
-  columns <- c("job_id", "contract_id", "unit_key", "job_role", "scheduler", "status")
+  columns <- c("job_id", "contract_id", "unit_key", "job_role", "scheduler", "status", "last_restart", "last_execution")
   selected <- ifelse(columns %in% fields, columns, paste("NULL AS", columns))
   query <- paste("SELECT", paste(selected, collapse = ","),
                  "FROM job_tracking WHERE", pending_tracked_job_clause(fields))
@@ -62,6 +64,10 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
       DBI::dbGetQuery(con, query)
     }
   }
+  # Older databases have no execution columns. Never substitute a newer
+  # execution after querying accounting on behalf of a preselected row.
+  if (!"last_restart" %in% names(jobs)) jobs$last_restart <- rep(NA_integer_, nrow(jobs))
+  if (!"last_execution" %in% names(jobs)) jobs$last_execution <- rep(NA_character_, nrow(jobs))
   jobs$scheduler_status <- rep(NA_character_, nrow(jobs))
   jobs$query_detail <- rep(NA_character_, nrow(jobs))
   missing_scheduler <- is.na(jobs$scheduler) | !nzchar(trimws(jobs$scheduler))
@@ -101,10 +107,13 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
     jobs$action[jobs$contract_id %in% conflicts$contract_id] <- "REVIEW_STATUS_CONFLICT"
   }
   for (i in which(jobs$action != "REVIEW_STATUS_CONFLICT" & jobs$scheduler_status %in% c("COMPLETED", "FAILED", "CANCELLED"))) {
-    inventory <- verified_worker_outputs(con, jobs$contract_id[i])
+    inventory <- verified_worker_outputs(con, jobs$contract_id[i],
+      expected_execution = jobs$last_execution[i], expected_restart = jobs$last_restart[i])
     if (!is.null(inventory)) {
       jobs$action[i] <- "RECOVER_VERIFIED_OUTPUTS"
       if (!"verified_manifest" %in% names(jobs)) jobs$verified_manifest <- NA_character_
+      if (!"verified_execution" %in% names(jobs)) jobs$verified_execution <- NA_character_
+      jobs$verified_execution[i] <- attr(inventory, "execution")
       jobs$verified_manifest[i] <- inventory
     }
   }
@@ -125,28 +134,34 @@ apply_tracked_job_repairs <- function(sqlite_db, jobs) {
   con <- job_submission_connect(sqlite_db)
   fields <- tryCatch(DBI::dbListFields(con, "job_tracking"),
                      finally = DBI::dbDisconnect(con))
-  if (!all(c("contract_id", "scheduler_terminal_state", "failure_category") %in% fields)) {
+  if (!all(c("contract_id", "scheduler_terminal_state", "failure_category", "last_restart", "last_execution") %in% fields)) {
     ensure_tracking_db_schema(sqlite_db)
   }
+  if (!"last_restart" %in% names(jobs)) jobs$last_restart <- NA_integer_
+  if (!"last_execution" %in% names(jobs)) jobs$last_execution <- NA_character_
+  if (!"verified_execution" %in% names(jobs)) jobs$verified_execution <- jobs$last_execution
   job_submission_transaction(sqlite_db, function(connection) {
     for (index in which(recovered)) {
       jobs$applied[[index]] <<- DBI::dbExecute(connection, paste(
         "UPDATE job_tracking SET status='COMPLETED', time_ended=?, scheduler_terminal_state=?,",
-        "output_manifest=?, failure_category='RECOVERED' WHERE contract_id=? AND status IS ?"
-      ), params = list(job_contract_timestamp(), jobs$scheduler_status[index], jobs$verified_manifest[index],
-        jobs$contract_id[index], jobs$status[index])) == 1L
+        "last_execution=COALESCE(last_execution, ?), output_manifest=?, failure_category='RECOVERED' WHERE job_id=? AND contract_id=? AND status IS ?",
+        "AND last_restart IS ? AND last_execution IS ?"
+      ), params = list(job_contract_timestamp(), jobs$scheduler_status[index],
+        jobs$verified_execution[index], jobs$verified_manifest[index],
+        jobs$job_id[index], jobs$contract_id[index], jobs$status[index], jobs$last_restart[index], jobs$last_execution[index])) == 1L
     }
     for (index in which(failed & !recovered)) {
       # Compare identity and observed state before changing any tracking row.
       jobs$applied[[index]] <<- DBI::dbExecute(connection, paste(
         "UPDATE job_tracking SET status = ?, scheduler_terminal_state = ?,",
         "time_ended = COALESCE(time_ended, ?), failure_category = COALESCE(failure_category, 'SCHEDULER')",
-        "WHERE job_id = ? AND contract_id IS ? AND status IS ?"
+        "WHERE job_id = ? AND contract_id IS ? AND status IS ?",
+        "AND last_restart IS ? AND last_execution IS ?"
       ), params = list(if (identical(toupper(trimws(jobs$status[[index]])), "FAILED_BY_EXT")) "FAILED_BY_EXT" else {
                          jobs$scheduler_status[[index]]
                        }, jobs$scheduler_status[[index]],
                        job_contract_timestamp(), jobs$job_id[[index]],
-                       jobs$contract_id[[index]], jobs$status[[index]])) == 1L
+                       jobs$contract_id[[index]], jobs$status[[index]], jobs$last_restart[[index]], jobs$last_execution[[index]])) == 1L
     }
   })
   jobs

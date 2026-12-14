@@ -147,7 +147,7 @@ ensure_job_submission_schema <- function(sqlite_db, busy_timeout = 10) {
 
 #' Read registered attempts without migrating or writing the database
 #' @param sqlite_db Tracking database path.
-#' @param preview Include pending worker fallbacks in a read-only overlay.
+#' @param preview Warn about pending worker updates during inspection.
 #' @param busy_timeout SQLite lock wait in seconds per operation.
 #' @return A data frame of pre-submission attempts, possibly empty.
 #' @noRd
@@ -157,7 +157,7 @@ read_job_submission_attempts <- function(sqlite_db, preview = FALSE, busy_timeou
   on.exit(DBI::dbDisconnect(con), add = TRUE)
   RSQLite::sqliteSetBusyHandler(con, as.integer(busy_timeout * 1000))
   if (!DBI::dbExistsTable(con, "job_submission_attempts")) return(data.frame())
-  if (preview) reconcile_worker_status(sqlite_db, con)
+  if (preview) warn_pending_worker_status(sqlite_db)
   DBI::dbGetQuery(con, "SELECT * FROM job_submission_attempts ORDER BY prepared_at, rowid")
 }
 
@@ -255,7 +255,7 @@ register_job_submission <- function(sqlite_db, contract, tracking_args) {
               "compute_file", "code_file", "n_nodes", "n_cpus", "wall_time",
               "mem_per_cpu", "mem_total", "scheduler", "scheduler_options",
               "stage", "stream", "sub_id", "ses_id", "job_role", "unit_key",
-              "attempt", "job_manifest_path", "job_manifest_checksum",
+              "attempt", "requires_publication", "cohort_subjects", "job_manifest_path", "job_manifest_checksum",
               "stdout_log", "stderr_log", "parent_job_id", "child_level", "dependency_condition")
   metadata <- tracking_args[intersect(fields, names(tracking_args))]
   assert_provenance_metadata(metadata, "Submission attempt metadata")
@@ -375,7 +375,8 @@ bind_job_submission <- function(sqlite_db, contract_id, job_id) {
 #' @noRd
 bind_submission_row <- function(con, contract_id, job_id) {
   record <- DBI::dbGetQuery(con,
-    "SELECT * FROM job_submission_attempts WHERE contract_id = ?", params = list(contract_id))
+    paste("SELECT scheduler_job_id, submission_state, submitted_at, prepared_at",
+          "FROM job_submission_attempts WHERE contract_id = ?"), params = list(contract_id))
   if (nrow(record) != 1L) stop("Worker attempt is not registered: ", contract_id, call. = FALSE)
   if (!is.na(record$scheduler_job_id) && record$scheduler_job_id != job_id) {
     stop("Submission acknowledgement conflicts with the worker job ID.", call. = FALSE)
@@ -388,7 +389,9 @@ bind_submission_row <- function(con, contract_id, job_id) {
   if (nrow(existing) && identical(record$submission_state, "ACCEPTED") &&
       identical(record$scheduler_job_id, job_id)) return(job_id)
   if (!nrow(existing)) {
-    metadata <- jsonlite::fromJSON(record$tracking_metadata[[1L]], simplifyVector = FALSE)
+    encoded <- DBI::dbGetQuery(con, "SELECT tracking_metadata FROM job_submission_attempts WHERE contract_id = ?",
+                               params = list(contract_id))
+    metadata <- jsonlite::fromJSON(encoded$tracking_metadata[[1L]], simplifyVector = FALSE)
     metadata$parent_id <- NULL
     if (!is.null(metadata$parent_job_id)) {
       parent <- DBI::dbGetQuery(con, "SELECT id FROM job_tracking WHERE job_id = ?",
@@ -413,28 +416,4 @@ bind_submission_row <- function(con, contract_id, job_id) {
     "acknowledged_at = COALESCE(acknowledged_at, ?) WHERE contract_id = ?"
   ), params = list(job_id, format(Sys.time(), "%Y-%m-%dT%H:%M:%OSZ", tz = "UTC"), contract_id))
   job_id
-}
-
-#' Mark a non-array bootstrap failure without depending on BrainGnomes startup
-#' @param sqlite_db Tracking database path.
-#' @param contract_id Prepared UUID.
-#' @param job_id Allocation ID.
-#' @param exit_code Bootstrap process exit code.
-#' @param receipt_path Persistent failure record.
-#' @param array_task Whether failure belongs to one array task, not the allocation.
-#' @return NULL, invisibly; array allocation completion remains sentinel-owned.
-#' @noRd
-record_job_bootstrap_failure <- function(sqlite_db, contract_id, job_id, exit_code, receipt_path, array_task = FALSE) {
-  job_id <- bind_job_submission(sqlite_db, contract_id, job_id)
-  job_submission_transaction(sqlite_db, function(con) {
-    DBI::dbExecute(con, paste(
-      "UPDATE job_submission_attempts SET bootstrap_failure_path =",
-      "COALESCE(bootstrap_failure_path, ?) WHERE contract_id = ?"
-    ), params = list(receipt_path, contract_id))
-    if (!array_task) DBI::dbExecute(con, paste(
-      "UPDATE job_tracking SET status = 'FAILED', time_ended = ?, exit_code = ?,",
-      "failure_category = 'BOOTSTRAP' WHERE job_id = ? AND status IN ('QUEUED','STARTED')"
-    ), params = list(format(Sys.time(), "%Y-%m-%dT%H:%M:%OSZ", tz = "UTC"), exit_code, job_id))
-  })
-  invisible(NULL)
 }

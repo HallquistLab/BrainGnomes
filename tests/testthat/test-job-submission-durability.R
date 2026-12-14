@@ -205,12 +205,14 @@ test_that("bootstrap failure receipts are published even when R cannot execute",
   } else {
     expect_identical(attr(result, "status"), 127L)
   }
-  files <- list.files(execution$fallback_dir, pattern = "[.]tsv$", full.names = TRUE)
-  events <- lapply(files, function(path) strsplit(readLines(path), "\t", fixed = TRUE)[[1L]])
-  failed <- Filter(function(event) event[[7L]] == "BOOTSTRAP", events)
-  expect_length(failed, 1L)
-  expect_identical(failed[[1]][2:4], c(contract$contract_id, "840", "allocation"))
-  expect_identical(failed[[1]][8L], "127")
+  files <- list.files(execution$fallback_dir, pattern = "[.]json$", full.names = TRUE)
+  expect_length(files, 1L)
+  event <- jsonlite::read_json(files[[1L]])
+  expect_identical(event$kind, "BOOTSTRAP")
+  expect_identical(event$contract_id, contract$contract_id)
+  expect_identical(event$job_id, "840")
+  expect_identical(event$task_id, "allocation")
+  expect_equal(event$exit_code, 127L)
 })
 
 test_that("scheduler acknowledgement parsing requires one unambiguous ID", {
@@ -350,12 +352,14 @@ test_that("bootstrap failure persists without loading the BrainGnomes namespace"
                        PBS_JOBID = NA, PBS_ARRAYID = NA, PBS_ARRAY_INDEX = NA))
   result <- suppressWarnings(system2("bash", shQuote(execution$script), stdout = TRUE, stderr = TRUE))
   expect_identical(attr(result, "status"), 1L)
+  expect_warning(expect_equal(nrow(get_tracked_job_status("830", sqlite_db = fixture$db)), 0L),
+                 "Pending worker updates")
+  reconcile_worker_status(fixture$db)
   row <- get_tracked_job_status("830", sqlite_db = fixture$db)
   expect_identical(row$status, "FAILED")
   expect_identical(row$failure_category, "BOOTSTRAP")
   expect_identical(row$exit_code, 1L)
-  reconcile_worker_status(fixture$db)
-  expect_false(dir.exists(execution$fallback_dir))
+  expect_length(list.files(execution$fallback_dir), 0L)
   receipt <- read_job_submission_attempts(fixture$db)$bootstrap_failure_path
   expect_true(file.exists(receipt))
   expect_match(readLines(receipt), contract$contract_id, fixed = TRUE)
@@ -365,11 +369,12 @@ test_that("bootstrap failure persists without loading the BrainGnomes namespace"
   array <- register_submission_fixture(fixture, array_tracking)
   bind_job_submission(fixture$db, array$contract$contract_id, "831")
   update_tracked_job_status(fixture$db, "831", "STARTED", strict = TRUE)
-  array_receipt <- file.path(array$contract$directory, "failure-0.tsv")
-  writeLines(paste("brain-gnomes-bootstrap-v1", array$contract$contract_id,
-    "831", "0", "1", sep = "\t"), array_receipt)
-  record_job_bootstrap_failure(fixture$db, array$contract$contract_id, "831", 1L,
-    array_receipt, array_task = TRUE)
+  write_worker_fallback_file(execution$fallback_dir, list(
+    schema_version = "brain-gnomes-worker-status-v1", contract_id = array$contract$contract_id,
+    job_id = "831", task_id = "0", execution = "failed", restart = 0L, kind = "BOOTSTRAP",
+    exit_code = 1L, timestamp = "2026-12-12T09:00:00Z", output_manifest = NA_character_,
+    stage = array_tracking$stage, unit_key = array_tracking$unit_key))
+  reconcile_worker_status(fixture$db)
   expect_identical(get_tracked_job_status("831", sqlite_db = fixture$db)$status, "STARTED")
 })
 
@@ -527,7 +532,7 @@ test_that("fallback replay preserves requeues, array ownership and conflicting e
   expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$status, "STARTED")
   emit("EXIT", 0L, restart = 1L)
   expect_identical(reconcile_worker_status(fixture$db), 0L)
-  expect_false(dir.exists(directory))
+  expect_length(list.files(directory), 0L)
   con <- tracking_db_connect(fixture$db)
   on.exit(DBI::dbDisconnect(con))
   expect_false(DBI::dbExistsTable(con, "worker_events"))
@@ -541,7 +546,7 @@ test_that("fallback replay preserves requeues, array ownership and conflicting e
   # Read-only preview warns instead of crashing inspection when a damaged fallback is present.
   expect_warning(
     expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$failure_category, "STATUS_CONFLICT"),
-    "Malformed worker fallback file"
+    "Pending worker updates"
   )
 })
 
@@ -584,6 +589,7 @@ test_that("reconciliation recovers a killed worker from its exact marker and der
     output_manifest = NA_character_, runtime_info = NULL,
     stage = tracking$stage, unit_key = tracking$unit_key
   ))
+  expect_identical(reconcile_worker_status(fixture$db), 1L)
   local_mocked_bindings(scheduler_job_status = function(job_ids, scheduler) {
     data.frame(job_id = job_ids, scheduler_status = "CANCELLED")
   })
@@ -799,7 +805,7 @@ test_that("PBS requeues increment BG_RESTART monotonically even under cross-node
   expect_identical(row$exit_code, 0L)
 })
 
-test_that("damaged contracts roll back individually during preview and applied import", {
+test_that("inspection reports pending updates and damaged contracts roll back individually", {
   fixture <- make_submission_fixture()
   bad <- register_submission_fixture(fixture)$contract
   other <- fixture$tracking
@@ -829,8 +835,8 @@ test_that("damaged contracts roll back individually during preview and applied i
   }
   con <- tracking_db_connect(fixture$db)
   on.exit(DBI::dbDisconnect(con))
-  expect_warning(reconcile_worker_status(fixture$db, con), "Conflicting scheduler allocations")
-  expect_identical(DBI::dbGetQuery(con, "SELECT job_id FROM job_tracking")$job_id, "911")
+  expect_warning(warn_pending_worker_status(fixture$db), "Pending worker updates")
+  expect_equal(DBI::dbGetQuery(con, "SELECT count(*) FROM sqlite_temp_master")[[1L]], 0L)
   expect_identical(DBI::dbGetQuery(con, "SELECT count(*) AS n FROM main.job_tracking")$n, 0L)
   expect_error(reconcile_worker_status(fixture$db), "Conflicting scheduler allocations")
   rows <- DBI::dbGetQuery(con, "SELECT job_id, status FROM main.job_tracking")
@@ -961,7 +967,7 @@ test_that("a delayed start fills in its timestamp without reversing a direct exi
   expect_identical(direct$status, "FAILED")
   expect_true(is.na(direct$time_started))
   expect_identical(reconcile_worker_status(fixture$db), 1L)
-  expect_false(dir.exists(directory))
+  expect_length(list.files(directory), 0L)
   replayed <- DBI::dbGetQuery(holder, query)
   expect_false(is.na(replayed$time_started))
   expect_identical(replayed$status, "FAILED")

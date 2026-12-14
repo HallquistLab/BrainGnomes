@@ -93,6 +93,7 @@ submit_generation_controller <- function(plan, phase, parents) {
   tracking <- enrich_job_tracking_args(scfg, list(
     sequence_id = plan$generation,
     job_name = paste(phase, plan$generation, sep = "_"),
+    cohort_subjects = paste(unique(plan$subjects$sub_id), collapse = ","),
     n_nodes = 1L,
     n_cpus = scfg[[phase]]$ncores,
     wall_time = hours_to_dhms(scfg[[phase]]$nhours),
@@ -127,7 +128,7 @@ submit_bids_generation <- function(scfg, subjects, steps, sequence_id, parent_id
   dir.create(run, recursive = TRUE, showWarnings = FALSE)
   path <- file.path(run, "bids-generation.rds")
   db <- scfg$metadata$sqlite_db
-  reconcile_worker_status(db)
+  reconcile_worker_status(db, run_id = sequence_id)
   if (file.exists(path)) {
     prior <- readRDS(path)
     if (!identical(prior$subjects, subjects) || !identical(prior$steps, steps) ||
@@ -196,6 +197,7 @@ run_generation_controller <- function(plan, phase) {
   db <- scfg$metadata$sqlite_db
   debug_mode <- isTRUE(scfg$debug)
   validation <- file.path(plan$run, "bids-validated")
+  if (!debug_mode) reconcile_worker_status(db, run_id = plan$generation)
   if (phase == "bids_publication") {
     if (debug_mode) {
       # Debug runs must never mutate canonical BIDS or write completion markers.
@@ -210,15 +212,16 @@ run_generation_controller <- function(plan, phase) {
         debug = TRUE
       ), file.path(plan$run, "publication.json"))
     } else {
-      reconcile_worker_status(db)
       con <- tracking_db_connect(db)
       on.exit(DBI::dbDisconnect(con))
       attempts <- vapply(plan$units, function(unit) value_or_default(unit$attempt, NA_character_), "")
       if (DBI::dbExistsTable(con, "job_tracking")) {
         # Scope both queries by generation so a large selection cannot exceed
         # SQLite's bound parameter limit. Only exact frozen attempts are eligible.
+        identity <- intersect(c("last_restart", "last_execution"), DBI::dbListFields(con, "job_tracking"))
         rows <- DBI::dbGetQuery(con, paste(
           "SELECT job_id, contract_id, unit_key, job_role, scheduler, status, scheduler_terminal_state",
+          if (length(identity)) paste(",", paste(identity, collapse = ", ")) else "",
           "FROM job_tracking WHERE sequence_id=? AND stage='bids_conversion'"
         ), params = list(plan$generation))
         pending <- rows[!is.na(rows$contract_id) & rows$contract_id %in% attempts & pending_tracked_job_rows(rows), , drop = FALSE]
@@ -238,6 +241,7 @@ run_generation_controller <- function(plan, phase) {
             if (length(executions) != 1L) next
             instance <- executions
           }
+          plan$units[[i]]$execution <- instance
           plan$units[[i]]$successful <- TRUE
           plan$units[[i]]$stage <- file.path(plan$stage, unit$attempt, instance)
         }
@@ -263,6 +267,7 @@ run_generation_controller <- function(plan, phase) {
   scfg$metadata$bids_directory <- result$dataset
   attr(scfg, "conversion_stage") <- NULL
   attr(scfg, "bids_generation") <- plan$generation
+  attr(scfg, "cohort_subjects") <- paste(result$eligible, collapse = ",")
   attr(scfg, "validation_evidence") <- validation
   if (phase == "bids_publication") {
     scfg$bids_validation <- utils::modifyList(list(ncores = 1, memgb = 4, nhours = 2,

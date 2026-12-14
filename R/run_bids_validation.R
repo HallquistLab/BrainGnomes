@@ -80,6 +80,7 @@ run_bids_validation <- function(scfg = getwd(), outfile = NULL, wait_jobs = NULL
   
   if (!is.null(attr(scfg, "bids_generation", exact = TRUE))) {
     tracking_args$unit_key <- paste(tracking_args$unit_key, sequence_id, sep = "::")
+    tracking_args$cohort_subjects <- attr(scfg, "cohort_subjects", exact = TRUE)
   }
   job_id <- submit_bids_validation(
     scfg,

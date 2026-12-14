@@ -343,7 +343,13 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
       con <- tracking_db_connect(sqlite_db)
       on.exit(try(DBI::dbDisconnect(con)), add = TRUE)
       
-      reconcile_worker_status(sqlite_db, con, tracking_unit_key(step_name, value_or_default(pp_stream, ex_stream), sub_id, ses_id))
+      # A pending result cannot establish that canonical outputs are ready.
+      key <- tracking_unit_key(step_name, value_or_default(pp_stream, ex_stream), sub_id, ses_id)
+      pending <- pending_worker_fallbacks(con, sqlite_db, key)
+      if (length(pending) || length(attr(pending, "errors"))) {
+        result$verification_source <- "pending_worker_status"
+        return(result)
+      }
       db_cols <- DBI::dbGetQuery(con, "PRAGMA table_info(job_tracking)")
       has_manifest <- "output_manifest" %in% db_cols$name
       fields <- if (has_manifest) {
@@ -351,7 +357,9 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
       } else {
         "job_id, status, time_ended"
       }
-      if ("job_manifest_path" %in% db_cols$name) fields <- paste(fields, "job_manifest_path", "contract_id", sep = ", ")
+      extra <- intersect(c("job_manifest_path", "job_manifest_checksum", "contract_id", "sequence_id",
+        "last_execution", "requires_publication", "failure_category"), db_cols$name)
+      fields <- paste(c(fields, extra), collapse = ", ")
       query <- glue(
         "SELECT {fields} ",
         "FROM job_tracking ",
@@ -384,21 +392,38 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
   if (!is.null(db_record) && nrow(db_record) > 0) {
     result$db_status <- db_record$status[1]
 
-    if (result$db_status == "COMPLETED") {
-      if (step_name == "bids_conversion" && checkmate::test_file_exists(db_record$job_manifest_path)) {
-        job <- tryCatch(
-          jsonlite::read_json(db_record$job_manifest_path, simplifyVector = TRUE),
-          error = function(e) NULL
-        )
-        if (is.list(job) && "conversion_stage" %in% job$execution$environment$name) {
-          publication <- if (file.exists(complete_file)) tryCatch(jsonlite::read_json(complete_file),
-            error = function(e) NULL)
-          if (!identical(publication$attempt, db_record$contract_id)) {
-            result$verification_source <- "awaiting_publication"
-            return(result)
+    if (isTRUE(db_record$failure_category %in% c("STATUS_CONFLICT", "RECEIPT_CONFLICT"))) {
+      result$verification_source <- "status_conflict"
+      return(result)
+    }
+    if (step_name == "bids_conversion" && checkmate::test_string(db_record$contract_id, min.chars = 1L)) {
+      # A private conversion is not published until its exact execution is
+      # visible at the root. Older contracts lack the scalar route flag.
+      staged <- db_record$requires_publication
+      if (!length(staged) || is.na(staged)) {
+        job <- tryCatch({
+          path <- db_record$job_manifest_path
+          if (checkmate::test_file_exists(path) &&
+              identical(unname(tools::md5sum(path)), db_record$job_manifest_checksum)) {
+            jsonlite::read_json(path, simplifyVector = TRUE)
           }
+        }, error = function(e) NULL)
+        staged <- !is.list(job) || "conversion_stage" %in% job$execution$environment$name
+      }
+      if (as.logical(staged)) {
+        publication <- if (file.exists(complete_file)) tryCatch(jsonlite::read_json(complete_file),
+          error = function(e) NULL)
+        if (!identical(result$db_status, "COMPLETED") || !is.list(publication) ||
+            !identical(publication$attempt, db_record$contract_id) ||
+            !identical(publication$generation, db_record$sequence_id) ||
+            !checkmate::test_string(db_record$last_execution, min.chars = 1L) ||
+            !identical(publication$execution, db_record$last_execution)) {
+          result$verification_source <- "awaiting_publication"
+          return(result)
         }
       }
+    }
+    if (identical(result$db_status, "COMPLETED")) {
       # Tier 1a: DB shows COMPLETED - verify manifest if available
       manifest_json <- if ("output_manifest" %in% names(db_record)) {
         db_record$output_manifest[1]

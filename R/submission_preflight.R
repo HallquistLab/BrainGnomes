@@ -9,12 +9,12 @@ read_submission_preflight_records <- function(sqlite_db) {
                         synchronous = NULL)
   on.exit(DBI::dbDisconnect(con), add = TRUE)
   RSQLite::sqliteSetBusyHandler(con, 10000L)
-  reconcile_worker_status(sqlite_db, con)
+  warn_pending_worker_status(sqlite_db)
   has_jobs <- DBI::dbExistsTable(con, "job_tracking")
   if (has_jobs) {
     fields <- DBI::dbListFields(con, "job_tracking")
     columns <- c("job_id", "job_name", "contract_id", "unit_key", "job_role",
-                 "scheduler", "status", "stage", "stream", "sub_id", "ses_id", "sequence_id")
+                 "scheduler", "status", "stage", "stream", "sub_id", "ses_id", "sequence_id", "last_restart", "last_execution")
     selected <- ifelse(columns %in% fields, columns, paste("NULL AS", columns))
     result$jobs <- DBI::dbGetQuery(con, paste("SELECT", paste(selected, collapse = ","),
       "FROM job_tracking WHERE", pending_tracked_job_clause(fields)))
@@ -22,7 +22,18 @@ read_submission_preflight_records <- function(sqlite_db) {
   if (DBI::dbExistsTable(con, "job_submission_attempts")) {
     # Project scalar JSON fields in SQLite; never deserialize scheduler objects,
     # read manifests, or load completed submission history for this gate.
-    metadata <- c("stage", "stream", "sub_id", "ses_id", "job_name", "scheduler")
+    # Read subject sets only for pending generation jobs, not historical rows.
+    if (nrow(result$jobs)) {
+      result$jobs$cohort_subjects <- NA_character_
+      for (i in which(result$jobs$stage %in% c("bids_publication", "bids_validation", "bids_release"))) {
+        scope <- DBI::dbGetQuery(con, paste(
+          "SELECT CASE WHEN json_valid(tracking_metadata) THEN json_extract(tracking_metadata, '$.cohort_subjects') END AS subjects",
+          "FROM job_submission_attempts WHERE contract_id=?"
+        ), params = list(result$jobs$contract_id[i]))
+        if (nrow(scope)) result$jobs$cohort_subjects[i] <- scope$subjects
+      }
+    }
+    metadata <- c("stage", "stream", "sub_id", "ses_id", "job_name", "scheduler", "cohort_subjects")
     selected <- paste0("CASE WHEN json_valid(a.tracking_metadata) THEN CASE WHEN ",
       "json_type(a.tracking_metadata, '$.", metadata, "') IN ('text','integer','real') ",
       "THEN json_extract(a.tracking_metadata, '$.", metadata, "') END END AS ", metadata)
@@ -95,6 +106,14 @@ submission_preflight_scope <- function(records, execution, current_run_id = NULL
     if (any(stages %in% c("mriqc", "fmriprep", "aroma"))) "prefetch_templates",
     if (length(downstream)) "subject_submission")
   project <- records$stage %in% project_stages
+  if (length(intersect(downstream, c("bids_conversion", "mriqc", "fmriprep", "aroma", "postprocess", "extract_rois")))) {
+    for (i in which(records$stage %in% c("bids_publication", "bids_validation", "bids_release"))) {
+      ids <- records$cohort_subjects[i]
+      # Legacy controllers have unknown scope. BIDS labels cannot contain commas.
+      project[i] <- isTRUE(execution$scope_deferred) || !checkmate::test_string(ids, min.chars = 1L) ||
+        any(strsplit(ids, ",", fixed = TRUE)[[1L]] %in% execution$subjects$sub_id)
+    }
+  }
   if (!is.null(current_run_id)) {
     project <- project & (is.na(records$sequence_id) | records$sequence_id != current_run_id)
   }
@@ -165,8 +184,6 @@ assess_project_submission <- function(scfg, execution, refresh = FALSE,
   if (refresh && nrow(jobs)) {
     observations <- reconcile_tracked_jobs(sqlite_db, dry_run = TRUE, jobs = jobs)
   }
-  jobs <- normalize_submission_preflight_records(records$jobs)
-  jobs <- jobs[submission_preflight_scope(jobs, execution, current_run_id), , drop = FALSE]
   uncertain <- normalize_submission_preflight_records(records$submissions)
   uncertain <- uncertain[submission_preflight_scope(uncertain, execution, current_run_id), , drop = FALSE]
   columns <- c("job_id", "contract_id", "stage", "sub_id", "ses_id", "stream", "status", "reason")
@@ -207,7 +224,12 @@ assess_project_submission <- function(scfg, execution, refresh = FALSE,
 #' @noRd
 prepare_project_submission <- function(scfg, execution, dry_run = FALSE, current_run_id = NULL) {
   cli::cli_alert_info("Checking submission records for this request...")
-  if (!dry_run) reconcile_worker_status(scfg$metadata$sqlite_db)
+  if (!dry_run) {
+    # Only matching pending files can affect this submission.
+    reconcile_worker_status(scfg$metadata$sqlite_db, scope = function(record) {
+      submission_preflight_scope(normalize_submission_preflight_records(record), execution, current_run_id)
+    })
+  }
   report <- assess_project_submission(scfg, execution, refresh = !dry_run,
                                       current_run_id = current_run_id)
   if (!dry_run && !is.null(report$observations) && nrow(report$observations) > 0L) {

@@ -4,7 +4,7 @@
 #' @noRd
 worker_fallback_dir <- function(sqlite_db) {
   if (!checkmate::test_string(sqlite_db) || !nzchar(sqlite_db)) return("")
-  paste0(sqlite_db, ".fallback")
+  paste0(normalizePath(sqlite_db, winslash = "/", mustWork = FALSE), ".fallback")
 }
 
 #' Compare two tracking database paths after filesystem normalization
@@ -37,7 +37,7 @@ read_runtime_receipt_info <- function(receipt_path) {
   if (!is.list(verified)) return(NULL)
   checksum <- tryCatch(unname(tools::md5sum(receipt_path)), error = function(e) NA_character_)
   if (!checkmate::test_string(checksum)) checksum <- NA_character_
-  host <- value_or_default(verified$runtime$system$nodename, NA_character_)
+  host <- tryCatch(verified$runtime$system$nodename, error = function(e) NULL)
   if (!checkmate::test_string(host)) host <- NA_character_
   status <- value_or_default(verified$verification_status, NA_character_)
   status <- if (checkmate::test_string(status) && nzchar(status)) toupper(status) else NA_character_
@@ -50,6 +50,7 @@ read_runtime_receipt_info <- function(receipt_path) {
 #' @noRd
 normalize_worker_output_manifest <- function(output_manifest) {
   if (is.null(output_manifest) || length(output_manifest) == 0L) return(NA_character_)
+  if (length(output_manifest) != 1L) stop("Expected a single output manifest", call. = FALSE)
   value <- as.character(output_manifest[[1L]])
   if (is.na(value) || !nzchar(trimws(value))) return(NA_character_)
   if (!jsonlite::validate(value)) stop("Invalid worker output manifest", call. = FALSE)
@@ -113,10 +114,13 @@ compare_worker_execution <- function(r1, e1, r2, e2) {
 #' @param code Wrapper exit code, or "-" for status helpers.
 #' @param signal Terminating signal name, or "-".
 #' @param runtime_info Pre-read runtime receipt metadata (computed outside SQLite lock).
-#' @return NULL invisibly. Reporting errors never change the payload exit code.
+#' @param exclude Descendant branches excluded from a failure cascade.
+#' @param strict Propagate reporting errors to the caller.
+#' @return NULL invisibly. The enclosing shell preserves the payload exit code.
 #' @noRd
 write_worker_status <- function(job_id, status, output_manifest = NULL, cascade = FALSE,
-                                code = "-", signal = "-", runtime_info = NULL) {
+                                code = "-", signal = "-", runtime_info = NULL,
+                                exclude = NULL, strict = FALSE) {
   db <- Sys.getenv("sqlite_db")
   if (!nzchar(db)) return(invisible(NULL))
   fallback_dir <- Sys.getenv("BG_FALLBACK_DIR", unset = "")
@@ -131,7 +135,7 @@ write_worker_status <- function(job_id, status, output_manifest = NULL, cascade 
     exit_code <- if (identical(code, "-") || is.null(code) || is.na(code)) NA_integer_ else suppressWarnings(as.integer(code))
     signal_val <- if (checkmate::test_string(signal) && nzchar(signal)) signal else "-"
     stamp <- format(Sys.time(), "%Y-%m-%dT%H:%M:%OS6Z", tz = "UTC")
-    raw_target <- if (is.numeric(job_id)) as.character(job_id) else as.character(job_id)
+    raw_target <- as.character(job_id)
     target_job <- if (task_id != "allocation" || identical(raw_target, Sys.getenv("BG_WORKER_JOB_ID"))) {
       worker_job
     } else {
@@ -159,6 +163,7 @@ write_worker_status <- function(job_id, status, output_manifest = NULL, cascade 
       signal = signal_val,
       timestamp = stamp,
       cascade = isTRUE(cascade),
+      exclude = as.character(exclude),
       output_manifest = manifest,
       runtime_info = runtime_info,
       stage = value_or_default(utils::URLdecode(Sys.getenv("BG_EVENT_STAGE", "-")), "-"),
@@ -168,8 +173,10 @@ write_worker_status <- function(job_id, status, output_manifest = NULL, cascade 
     if (!is.finite(timeout) || timeout < 0 || timeout > 40) timeout <- 40
     # During signal termination (e.g. Slurm KillWait grace period), cap the retry
     # budget so the emergency fallback file finishes well before SIGKILL.
-    if (!identical(signal_val, "-")) timeout <- min(timeout, 5)
+    if (!identical(signal_val, "-") || nzchar(Sys.getenv("BG_REPORT_SIGNAL"))) timeout <- min(timeout, 5)
     tryCatch({
+      if (task_id != "allocation" && kind == "STARTED" &&
+          array_start_recorded(db, contract_id, worker_job, timeout)) return(invisible(NULL))
       job_submission_transaction(db, function(con) {
         apply_worker_status_update(con, update)
       }, timeout = timeout)
@@ -177,9 +184,31 @@ write_worker_status <- function(job_id, status, output_manifest = NULL, cascade 
       message("BrainGnomes SQLite status update failed for ", target_job, " (", kind,
               "), saving fallback: ", conditionMessage(e))
       write_worker_fallback_file(fallback_dir, update)
+      if (strict) stop(e)
     })
-  }, error = function(e) message("BrainGnomes worker status unavailable: ", conditionMessage(e)))
+  }, error = function(e) {
+    if (strict) stop(e)
+    message("BrainGnomes worker status unavailable: ", conditionMessage(e))
+  })
   invisible(NULL)
+}
+
+#' Avoid taking the writer lock for an already recorded array start
+#' @param db Tracking database.
+#' @param contract_id Exact array contract.
+#' @param job_id Scheduler allocation.
+#' @param timeout Remaining retry budget.
+#' @return TRUE only when the aggregate already has start and runtime metadata.
+#' @noRd
+array_start_recorded <- function(db, contract_id, job_id, timeout) {
+  tryCatch({
+    con <- tracking_db_connect(db, busy_timeout = min(0.25, timeout))
+    on.exit(DBI::dbDisconnect(con))
+    nrow(DBI::dbGetQuery(con, paste(
+      "SELECT 1 FROM job_tracking WHERE job_id=? AND contract_id=?",
+      "AND time_started IS NOT NULL AND runtime_receipt_path IS NOT NULL"
+    ), params = list(job_id, contract_id))) == 1L
+  }, error = function(e) FALSE)
 }
 
 #' Atomically write one emergency JSON fallback update file
@@ -220,216 +249,128 @@ apply_worker_status_update <- function(con, update) {
   bind_submission_row(con, update$contract_id, update$job_id)
   if (identical(update$kind, "ACK")) return(invisible(NULL))
 
-  is_sentinel_target <- !identical(update$target_job_id, update$job_id)
-  if (is_sentinel_target) {
-    related <- DBI::dbGetQuery(con, paste(
-      "SELECT 1 FROM job_submission_attempts a JOIN job_tracking j",
-      "ON j.sequence_id = a.run_id AND j.unit_key = a.unit_key",
-      "WHERE a.contract_id = ? AND j.job_id = ? AND a.job_role = 'sentinel'",
-      "AND j.job_role IN ('controller', 'array') AND j.stage = 'postprocess'"
-    ), params = list(update$contract_id, update$target_job_id))
-    if (!nrow(related)) {
-      stop("Invalid sentinel target: ", update$target_job_id, call. = FALSE)
-    }
-  }
-
-  fields <- DBI::dbListFields(con, "job_tracking")
-  has_exec_cols <- all(c("last_restart", "last_execution") %in% fields)
-  select_cols <- c(
-    "contract_id", "sequence_id", "unit_key", "job_role", "stage",
-    "status", "time_started", "time_ended", "exit_code",
-    "failure_category", "output_manifest", "scheduler_terminal_state",
-    "runtime_receipt_path", "runtime_receipt_checksum", "runtime_host", "contract_status"
-  )
-  if (has_exec_cols) select_cols <- c(select_cols, "last_restart", "last_execution")
-  selected <- ifelse(select_cols %in% fields, select_cols, paste("NULL AS", select_cols))
+  # The submitting process migrates tracking columns before dispatch. Keep
+  # large job objects and manifests out of the worker's read/modify/write path.
   row <- DBI::dbGetQuery(con, paste(
-    "SELECT", paste(selected, collapse = ", "), "FROM job_tracking WHERE job_id = ?"
+    "SELECT status, time_started, time_ended, exit_code, failure_category,",
+    "scheduler_terminal_state, last_restart, last_execution,",
+    "sentinel_contract, sentinel_restart, sentinel_execution,",
+    "runtime_receipt_path FROM job_tracking WHERE job_id = ?"
   ), params = list(update$target_job_id))
-  if (!nrow(row)) {
-    stop("Missing target allocation for worker status update: ", update$target_job_id, call. = FALSE)
-  }
-
-  # Preserve verified RECOVERED completion against delayed worker updates.
-  if (identical(row$status[[1L]], "COMPLETED") &&
-      identical(row$failure_category[[1L]], "RECOVERED")) {
-    return(invisible(NULL))
-  }
-
-  if (identical(update$kind, "BOOTSTRAP") &&
-      checkmate::test_string(update$bootstrap_path) && nzchar(update$bootstrap_path)) {
-    DBI::dbExecute(con, paste(
-      "UPDATE job_submission_attempts SET bootstrap_failure_path =",
-      "COALESCE(bootstrap_failure_path, ?) WHERE contract_id = ?"
-    ), params = list(update$bootstrap_path, update$contract_id))
-  }
-
-  # Individual array tasks never finalize the array allocation; only STARTED
-  # advances a queued array, and once started, later tasks skip redundant writes.
-  if (!is_sentinel_target && !identical(update$task_id, "allocation")) {
-    if (!identical(update$kind, "STARTED")) return(invisible(NULL))
-    cur_status <- value_or_default(row$status[[1L]], NA_character_)
-    sched_term <- value_or_default(row$scheduler_terminal_state[[1L]], NA_character_)
-    if (cur_status %in% c("COMPLETED", "FAILED", "CANCELLED", "FAILED_BY_EXT") ||
-        sched_term %in% c("COMPLETED", "FAILED", "CANCELLED")) {
-      return(invisible(NULL))
-    }
-    already_started <- identical(cur_status, "STARTED") && !is.na(row$time_started[[1L]])
-    has_runtime <- !is.na(row$runtime_receipt_path[[1L]]) && nzchar(row$runtime_receipt_path[[1L]])
-    if (already_started && (has_runtime || is.null(update$runtime_info))) {
-      return(invisible(NULL))
-    }
-    rt <- update$runtime_info
-    time_started <- if (is.na(row$time_started[[1L]])) update$timestamp else min(row$time_started[[1L]], update$timestamp)
-    if (!has_runtime && !is.null(rt)) {
-      DBI::dbExecute(con, paste(
-        "UPDATE job_tracking SET status = 'STARTED', time_started = ?,",
-        "runtime_receipt_path = ?, runtime_receipt_checksum = ?, runtime_host = ?, contract_status = ?",
-        if (has_exec_cols) ", last_restart = COALESCE(last_restart, ?), last_execution = COALESCE(last_execution, ?)" else "",
-        "WHERE job_id = ?"
-      ), params = c(
-        list(time_started, rt$path, rt$checksum, rt$host, rt$contract_status),
-        if (has_exec_cols) list(update$restart, update$execution),
-        list(update$target_job_id)
-      ))
-    } else {
-      DBI::dbExecute(con, paste(
-        "UPDATE job_tracking SET status = 'STARTED', time_started = ? WHERE job_id = ?"
-      ), params = list(time_started, update$target_job_id))
-    }
-    return(invisible(NULL))
-  }
-
-  mapped_terminal <- worker_terminal_status(update$kind, update$exit_code)
-
-  # Sentinel cross-allocation update owns the aggregate outcome of its controller
-  # or array target while preserving the target's own execution metadata.
-  if (is_sentinel_target) {
-    if (is.na(mapped_terminal)) return(invisible(NULL))
-    manifest_val <- if (!is.na(update$output_manifest)) update$output_manifest else row$output_manifest[[1L]]
-    DBI::dbExecute(con, paste(
-      "UPDATE job_tracking SET status = ?, time_ended = ?, output_manifest = ?, failure_category = NULL",
-      "WHERE job_id = ?"
-    ), params = list(mapped_terminal, update$timestamp, manifest_val, update$target_job_id))
-    if (mapped_terminal %in% c("FAILED", "FAILED_BY_EXT") && isTRUE(update$cascade)) {
-      cascade_tracked_job_failure(NULL, update$target_job_id, connection = con)
-    }
-    return(invisible(NULL))
-  }
-
-  # Allocation-owned transition: enforce monotonic (restart, execution) ordering.
-  cur_restart <- if (has_exec_cols) suppressWarnings(as.integer(row$last_restart[[1L]])) else NA_integer_
-  cur_exec <- if (has_exec_cols) as.character(row$last_execution[[1L]]) else NA_character_
-  cmp <- compare_worker_execution(update$restart, update$execution, cur_restart, cur_exec)
-  if (cmp < 0L) {
-    # Stale update from an older superseded execution.
-    return(invisible(NULL))
-  }
-
-  is_requeue <- cmp > 0L && !is.na(cur_exec) && nzchar(cur_exec) && !identical(cur_exec, update$execution)
-  cur_status <- if (is_requeue) NA_character_ else value_or_default(row$status[[1L]], NA_character_)
-  cur_started <- if (is_requeue) NA_character_ else value_or_default(row$time_started[[1L]], NA_character_)
-  cur_ended <- if (is_requeue) NA_character_ else value_or_default(row$time_ended[[1L]], NA_character_)
-  cur_exit <- if (is_requeue) NA_integer_ else suppressWarnings(as.integer(row$exit_code[[1L]]))
-  cur_category <- if (is_requeue) NA_character_ else value_or_default(row$failure_category[[1L]], NA_character_)
-  cur_manifest <- if (is_requeue) NA_character_ else value_or_default(row$output_manifest[[1L]], NA_character_)
-  sched_term <- if (is_requeue) NA_character_ else value_or_default(row$scheduler_terminal_state[[1L]], NA_character_)
-
-  # If a postprocess sentinel already finalized this controller, a delayed exit
-  # from the controller may fill exit_code without overwriting sentinel status.
-  if (!is_requeue && identical(row$stage[[1L]], "postprocess") &&
-      identical(row$job_role[[1L]], "controller") &&
-      cur_status %in% c("COMPLETED", "FAILED", "FAILED_BY_EXT", "CANCELLED") &&
-      identical(update$kind, "EXIT")) {
-    sentinel_done <- DBI::dbGetQuery(con, paste(
-      "SELECT 1 FROM job_tracking WHERE sequence_id = ? AND unit_key = ?",
-      "AND job_role = 'sentinel' AND status IN ('COMPLETED', 'FAILED', 'FAILED_BY_EXT', 'CANCELLED') LIMIT 1"
-    ), params = list(row$sequence_id[[1L]], row$unit_key[[1L]]))
-    if (nrow(sentinel_done)) {
-      if (is.na(cur_exit) && !is.na(update$exit_code)) {
-        DBI::dbExecute(con, "UPDATE job_tracking SET exit_code = ? WHERE job_id = ?",
-          params = list(update$exit_code, update$target_job_id))
-      }
-      return(invisible(NULL))
-    }
-  }
-
-  new_status <- cur_status
-  new_started <- cur_started
-  new_ended <- cur_ended
-  new_exit <- if (!is.na(update$exit_code)) update$exit_code else cur_exit
-  new_category <- cur_category
-  new_manifest <- if (!is.na(update$output_manifest)) update$output_manifest else cur_manifest
-
-  if (!is.na(mapped_terminal)) {
-    if (identical(cur_category, "STATUS_CONFLICT") || identical(cur_category, "RECEIPT_CONFLICT")) {
-      new_status <- "UNKNOWN"
-      new_category <- "STATUS_CONFLICT"
-    } else if (!is.na(cur_status) &&
-               cur_status %in% c("COMPLETED", "FAILED", "CANCELLED", "FAILED_BY_EXT") &&
-               !identical(cur_status, mapped_terminal)) {
-      new_status <- "UNKNOWN"
-      new_category <- "STATUS_CONFLICT"
-    } else {
-      new_status <- mapped_terminal
-      if (identical(update$kind, "BOOTSTRAP")) {
-        new_category <- "BOOTSTRAP"
-      }
-    }
-    new_ended <- if (is.na(cur_ended)) update$timestamp else max(cur_ended, update$timestamp)
-  } else if (identical(update$kind, "STARTED")) {
-    new_started <- if (is.na(cur_started)) update$timestamp else min(cur_started, update$timestamp)
-    if (!(cur_status %in% c("COMPLETED", "FAILED", "CANCELLED", "FAILED_BY_EXT") ||
-          identical(cur_category, "STATUS_CONFLICT") ||
-          identical(cur_category, "RECEIPT_CONFLICT") ||
-          sched_term %in% c("COMPLETED", "FAILED", "CANCELLED"))) {
-      new_status <- "STARTED"
-    }
-  } else if (identical(update$kind, "QUEUED")) {
-    if (is.na(cur_status) || cur_status %in% c("QUEUED", "UNKNOWN")) {
-      if (!(sched_term %in% c("COMPLETED", "FAILED", "CANCELLED"))) {
-        new_status <- "QUEUED"
-      }
-    }
-  }
-
-  if (is.na(new_status)) new_status <- "QUEUED"
-
+  if (nrow(row) != 1L) stop("Missing target allocation: ", update$target_job_id)
+  terminal <- worker_terminal_status(update$kind, update$exit_code)
+  recovered <- identical(row$failure_category, "RECOVERED")
+  conflict <- row$failure_category %in% c("STATUS_CONFLICT", "RECEIPT_CONFLICT")
+  final <- row$status %in% c("COMPLETED", "FAILED", "FAILED_BY_EXT", "CANCELLED")
+  has_owner <- !is.na(row$sentinel_contract)
   rt <- update$runtime_info
-  cur_rt_path <- if (is_requeue) NA_character_ else value_or_default(row$runtime_receipt_path[[1L]], NA_character_)
-  cur_rt_md5 <- if (is_requeue) NA_character_ else value_or_default(row$runtime_receipt_checksum[[1L]], NA_character_)
-  cur_rt_host <- if (is_requeue) NA_character_ else value_or_default(row$runtime_host[[1L]], NA_character_)
-  cur_rt_status <- if (is_requeue) NA_character_ else value_or_default(row$contract_status[[1L]], NA_character_)
 
-  if (!is.null(rt) && (is_requeue || is.na(cur_rt_path) || !nzchar(cur_rt_path))) {
-    cur_rt_path <- rt$path
-    cur_rt_md5 <- rt$checksum
-    cur_rt_host <- rt$host
-    cur_rt_status <- rt$contract_status
+  if (update$job_id != update$target_job_id) {
+    # A sentinel has its own restart clock. Never compare its execution
+    # against the controller's clock or infer ownership from a sibling job.
+    issuer <- DBI::dbGetQuery(con, paste(
+      "SELECT s.last_restart, s.last_execution FROM job_tracking s JOIN job_tracking t",
+      "ON s.sequence_id = t.sequence_id AND s.unit_key = t.unit_key",
+      "WHERE s.contract_id = ? AND s.job_role = 'sentinel' AND t.job_id = ?",
+      "AND t.job_role IN ('controller', 'array') AND t.stage = 'postprocess'"
+    ), params = list(update$contract_id, update$target_job_id))
+    if (nrow(issuer) != 1L) stop("Invalid sentinel target: ", update$target_job_id)
+    if (is.na(terminal) || recovered) return(invisible(NULL))
+    if (has_owner && row$sentinel_contract != update$contract_id) stop("Conflicting sentinel contracts")
+    if (compare_worker_execution(update$restart, update$execution,
+                                 issuer$last_restart, issuer$last_execution) < 0L) return(invisible(NULL))
+    order <- compare_worker_execution(update$restart, update$execution,
+                                      row$sentinel_restart, row$sentinel_execution)
+    if (order < 0L) return(invisible(NULL))
+    disputed <- order == 0L && (conflict || (final && row$status != terminal))
+    if (disputed) terminal <- "UNKNOWN"
+    DBI::dbExecute(con, paste(
+      "UPDATE job_tracking SET status=?, time_ended=?, failure_category=?,",
+      "output_manifest=CASE WHEN ? THEN ? ELSE COALESCE(?, output_manifest) END,",
+      "sentinel_contract=?, sentinel_restart=?, sentinel_execution=? WHERE job_id=?"
+    ), params = list(terminal, update$timestamp, if (disputed) "STATUS_CONFLICT" else NA_character_,
+      has_owner && order > 0L, update$output_manifest, update$output_manifest,
+      update$contract_id, update$restart, update$execution, update$target_job_id))
+  } else if (update$task_id != "allocation") {
+    # A delayed first task can supply missing provenance after the sentinel
+    # finished. It never decides the aggregate result.
+    if (update$kind == "STARTED") {
+      if (is.na(row$time_started) || (is.na(row$runtime_receipt_path) && !is.null(rt))) {
+        DBI::dbExecute(con, paste(
+          "UPDATE job_tracking SET status=CASE WHEN ? THEN status ELSE 'STARTED' END,",
+          "time_started=COALESCE(time_started, ?), last_restart=COALESCE(last_restart, ?),",
+          "last_execution=COALESCE(last_execution, ?), runtime_receipt_path=COALESCE(runtime_receipt_path, ?),",
+          "runtime_receipt_checksum=COALESCE(runtime_receipt_checksum, ?),",
+          "runtime_host=COALESCE(runtime_host, ?), contract_status=COALESCE(contract_status, ?) WHERE job_id=?"
+        ), params = list(final || conflict || has_owner || !is.na(row$scheduler_terminal_state),
+          update$timestamp, update$restart, update$execution, value_or_default(rt$path, NA_character_),
+          value_or_default(rt$checksum, NA_character_), value_or_default(rt$host, NA_character_),
+          value_or_default(rt$contract_status, NA_character_), update$job_id))
+      }
+    }
+  } else {
+    order <- compare_worker_execution(update$restart, update$execution, row$last_restart, row$last_execution)
+    if (order < 0L) return(invisible(NULL))
+    requeue <- order > 0L && !is.na(row$last_execution) && update$execution != row$last_execution
+    # A verified recovery is final for that execution. With no known clock
+    # require a positive scheduler restart before accepting a replacement.
+    if (recovered && !(update$restart > value_or_default(row$last_restart, 0L) &&
+                       !identical(row$last_execution, update$execution))) return(invisible(NULL))
+    requeue <- requeue || recovered
+    if (requeue) {
+      DBI::dbExecute(con, paste(
+        "UPDATE job_tracking SET time_started=NULL, time_ended=NULL, exit_code=NULL,",
+        "failure_category=NULL, scheduler_terminal_state=NULL, output_manifest=NULL,",
+        "runtime_receipt_path=NULL, runtime_receipt_checksum=NULL, runtime_host=NULL, contract_status=NULL,",
+        "sentinel_contract=NULL, sentinel_restart=NULL, sentinel_execution=NULL WHERE job_id=?"
+      ), params = list(update$job_id))
+      final <- conflict <- has_owner <- FALSE
+      row$status <- "QUEUED"
+      row$scheduler_terminal_state <- NA_character_
+    }
+    status <- row$status
+    category <- if (requeue) NA_character_ else row$failure_category
+    if (!is.na(terminal) && !has_owner) {
+      if (conflict || (final && row$status != terminal)) {
+        status <- "UNKNOWN"
+        category <- "STATUS_CONFLICT"
+      } else {
+        status <- terminal
+        if (update$kind == "BOOTSTRAP") category <- "BOOTSTRAP"
+      }
+    } else if (!has_owner && !final && !conflict && is.na(row$scheduler_terminal_state)) {
+      if (update$kind == "STARTED" || (update$kind == "QUEUED" && status %in% c(NA, "UNKNOWN"))) {
+        status <- update$kind
+      }
+    }
+    # Only write fields supplied by this transition. EXIT normally carries
+    # an exit code but no inventory, and must preserve the helper's manifest.
+    changes <- list(status = status, failure_category = category,
+                    last_restart = update$restart, last_execution = update$execution)
+    if (!is.na(update$exit_code)) changes$exit_code <- update$exit_code
+    if (update$kind == "STARTED") {
+      changes$time_started <- if (requeue || is.na(row$time_started)) update$timestamp else min(row$time_started, update$timestamp)
+    }
+    if (!is.na(terminal) && !has_owner) {
+      changes$time_ended <- if (requeue || is.na(row$time_ended)) update$timestamp else max(row$time_ended, update$timestamp)
+      if (!is.na(update$output_manifest)) changes$output_manifest <- update$output_manifest
+    }
+    if (!is.null(rt) && (requeue || is.na(row$runtime_receipt_path))) {
+      changes$runtime_receipt_path <- rt$path
+      changes$runtime_receipt_checksum <- rt$checksum
+      changes$runtime_host <- rt$host
+      changes$contract_status <- rt$contract_status
+    }
+    DBI::dbExecute(con, paste("UPDATE job_tracking SET", paste0(names(changes), "=?", collapse = ", "),
+      "WHERE job_id=?"), params = c(unname(changes), list(update$job_id)))
+    if (has_owner || status %in% "UNKNOWN") terminal <- NA_character_
   }
-
-  set_clauses <- c(
-    "status = ?", "time_started = ?", "time_ended = ?", "exit_code = ?",
-    "failure_category = ?", "output_manifest = ?",
-    "runtime_receipt_path = ?", "runtime_receipt_checksum = ?",
-    "runtime_host = ?", "contract_status = ?"
-  )
-  params <- list(
-    new_status, new_started, new_ended, new_exit,
-    new_category, new_manifest,
-    cur_rt_path, cur_rt_md5, cur_rt_host, cur_rt_status
-  )
-  if (has_exec_cols) {
-    set_clauses <- c(set_clauses, "last_restart = ?", "last_execution = ?")
-    params <- c(params, list(update$restart, update$execution))
+  if (!is.null(update$bootstrap_path)) {
+    DBI::dbExecute(con, "UPDATE job_submission_attempts SET bootstrap_failure_path=? WHERE contract_id=?",
+                   params = list(update$bootstrap_path, update$contract_id))
   }
-  params <- c(params, list(update$target_job_id))
-  DBI::dbExecute(con, paste(
-    "UPDATE job_tracking SET", paste(set_clauses, collapse = ", "), "WHERE job_id = ?"
-  ), params = params)
-
-  if (new_status %in% c("FAILED", "FAILED_BY_EXT") && isTRUE(update$cascade)) {
-    cascade_tracked_job_failure(NULL, update$target_job_id, connection = con)
+  if (terminal %in% c("FAILED", "FAILED_BY_EXT") && isTRUE(update$cascade) && update$task_id == "allocation") {
+    cascade_tracked_job_failure(NULL, update$target_job_id, exclude = update$exclude, connection = con)
   }
   invisible(NULL)
 }
@@ -504,57 +445,9 @@ read_worker_fallback_json <- function(path, attempts) {
     exit_code = exit_code,
     signal = value_or_default(raw$signal, "-"),
     timestamp = sub("N?Z$", "Z", stamp),
-    cascade = isTRUE(raw$cascade),
+    cascade = isTRUE(raw$cascade) || (kind == "EXIT" && !identical(value_or_default(raw$signal, "-"), "-")),
+    exclude = as.character(raw$exclude),
     output_manifest = manifest,
-    runtime_info = rt,
-    manifest_path = attempt$manifest_path,
-    source_path = path
-  )
-}
-
-#' Decode one emergency bash fallback TSV file (bootstrap failure or R crash)
-#' @param path Fallback TSV path.
-#' @param attempts Registered attempt lookup table.
-#' @return Normalized update list with source_path attached.
-#' @noRd
-read_worker_fallback_tsv <- function(path, attempts) {
-  if (file.access(path, 4) != 0L) {
-    stop("Cannot read worker fallback file (permission denied): ", path, call. = FALSE)
-  }
-  line <- readLines(path, warn = FALSE)
-  f <- if (length(line) == 1L) strsplit(line, "\t", fixed = TRUE)[[1L]] else character()
-  if (length(f) == 12L && nzchar(f[1L]) && f[1L] != "1") {
-    stop("Unsupported worker fallback schema version: ", path, call. = FALSE)
-  }
-  if (length(f) != 12L || any(!nzchar(f)) || f[1L] != "1" ||
-      !grepl("^[0-9]+$", f[6L]) ||
-      !f[7L] %in% c("BOOTSTRAP", "EXIT") || !grepl("^[0-9]+$", f[8L]) ||
-      !grepl("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+N?Z$", f[9L]) ||
-      !grepl("^[0-9A-Za-z._-]+$", f[5L])) {
-    stop("Malformed worker fallback file: ", path, call. = FALSE)
-  }
-  idx <- match(f[2L], attempts$contract_id)
-  if (is.na(idx)) stop("Unregistered worker fallback contract: ", path, call. = FALSE)
-  attempt <- attempts[idx, , drop = FALSE]
-  if (!identical(f[11L], utils::URLencode(value_or_default(attempt$stage, "-"))) ||
-      !identical(f[12L], utils::URLencode(value_or_default(attempt$unit_key, "-")))) {
-    stop("Fallback work unit differs from its contract: ", path, call. = FALSE)
-  }
-  job_id <- canonical_worker_job_id(f[3L])
-  rt <- read_runtime_receipt_info(file.path(dirname(attempt$manifest_path), paste0("runtime-", f[5L], ".json")))
-  list(
-    contract_id = f[2L],
-    job_id = job_id,
-    target_job_id = job_id,
-    task_id = f[4L],
-    execution = f[5L],
-    restart = as.integer(f[6L]),
-    kind = f[7L],
-    exit_code = as.integer(f[8L]),
-    signal = f[10L],
-    timestamp = sub("N?Z$", "Z", f[9L]),
-    cascade = FALSE,
-    output_manifest = NA_character_,
     runtime_info = rt,
     manifest_path = attempt$manifest_path,
     source_path = path
@@ -563,15 +456,17 @@ read_worker_fallback_tsv <- function(path, attempts) {
 
 #' Collect pending emergency fallback updates and unbound submission acknowledgements
 #'
-#' Fast-path on healthy runs is O(1): one dir.exists() check plus one indexed
+#' Healthy runs need a directory check and an indexed
 #' query on submission_state IN ('SUBMITTING', 'UNKNOWN').
 #'
 #' @param con Readable tracking database connection.
 #' @param sqlite_db Tracking database path.
 #' @param unit_key Optional work unit filter.
+#' @param scope Optional predicate accepting one registered attempt.
+#' @param run_id Optional generation to reconcile.
 #' @return List of pending updates (with optional "errors" attribute).
 #' @noRd
-pending_worker_fallbacks <- function(con, sqlite_db, unit_key = NULL) {
+pending_worker_fallbacks <- function(con, sqlite_db, unit_key = NULL, scope = NULL, run_id = NULL) {
   if (!DBI::dbExistsTable(con, "job_submission_attempts")) return(list())
   fallback_dir <- worker_fallback_dir(sqlite_db)
   has_fallback_dir <- nzchar(fallback_dir) && dir.exists(fallback_dir)
@@ -587,10 +482,27 @@ pending_worker_fallbacks <- function(con, sqlite_db, unit_key = NULL) {
   }
   if (!has_fallback_dir && !nrow(unbound)) return(list())
 
+  # Restrict replay before opening a damaged file in another unit. Identity
+  # comes from SQLite, never from untrusted fields in the file itself.
+  lookup <- function(id) {
+    row <- DBI::dbGetQuery(con, paste(
+      "SELECT contract_id, manifest_path, unit_key, run_id AS sequence_id, job_role,",
+      "CASE WHEN json_valid(tracking_metadata) THEN json_extract(tracking_metadata, '$.cohort_subjects') END AS cohort_subjects,",
+      "CASE WHEN json_valid(tracking_metadata) THEN json_extract(tracking_metadata, '$.stage') END AS stage",
+      "FROM job_submission_attempts WHERE contract_id=?"
+    ), params = list(id))
+    if (!nrow(row)) stop("Unregistered worker fallback contract: ", id, call. = FALSE)
+    if (!is.null(unit_key) && !identical(row$unit_key, unit_key)) return(NULL)
+    if (!is.null(run_id) && !identical(row$sequence_id, run_id)) return(NULL)
+    if (!is.null(scope) && !isTRUE(scope(row))) return(NULL)
+    row
+  }
+
   updates <- list()
   errors <- character()
 
   for (i in seq_len(nrow(unbound))) {
+    if (is.null(lookup(unbound$contract_id[i]))) next
     ack_path <- file.path(dirname(unbound$manifest_path[i]), "submission-ack.json")
     if (!file.exists(ack_path)) next
     ack_update <- tryCatch({
@@ -633,33 +545,21 @@ pending_worker_fallbacks <- function(con, sqlite_db, unit_key = NULL) {
       errors <- c(errors, paste("Cannot read worker fallback directory:", fallback_dir))
     } else {
       paths <- list.files(fallback_dir, pattern = "[.](json|tsv)$", full.names = TRUE)
-      if (length(paths)) {
-        attempt_query <- paste(
-          "SELECT contract_id, manifest_path, unit_key,",
-          "json_extract(tracking_metadata, '$.stage') AS stage",
-          "FROM job_submission_attempts WHERE json_valid(tracking_metadata)"
-        )
-        attempts <- DBI::dbGetQuery(con, attempt_query)
-        for (path in paths) {
-          if (!file.exists(path)) next
-          parsed <- tryCatch({
-            if (grepl("[.]json$", path)) {
-              read_worker_fallback_json(path, attempts)
-            } else {
-              read_worker_fallback_tsv(path, attempts)
-            }
-          }, error = function(e) {
-            if (!file.exists(path)) return(NULL)
-            errors <<- c(errors, conditionMessage(e))
-            NULL
-          })
-          if (is.null(parsed)) next
-          if (!is.null(unit_key)) {
-            idx <- match(parsed$contract_id, attempts$contract_id)
-            if (is.na(idx) || !identical(attempts$unit_key[idx], unit_key)) next
+      for (path in paths) {
+        if (!file.exists(path)) next
+        parsed <- tryCatch({
+          id <- substr(basename(path), 1L, 36L)
+          if (!grepl("^[0-9a-fA-F-]{36}-", basename(path)) || !endsWith(path, ".json")) {
+            stop("Malformed worker fallback file or previous format: ", path)
           }
-          updates[[length(updates) + 1L]] <- parsed
-        }
+          attempt <- lookup(id)
+          if (is.null(attempt)) next
+          read_worker_fallback_json(path, attempt)
+        }, error = function(e) {
+          if (file.exists(path)) errors <<- c(errors, conditionMessage(e))
+          NULL
+        })
+        if (!is.null(parsed)) updates[[length(updates) + 1L]] <- parsed
       }
     }
   }
@@ -685,57 +585,53 @@ order_worker_fallback_group <- function(group) {
   group[order(restarts, execs, priority, stamps)]
 }
 
-#' Clone job_tracking and job_submission_attempts into TEMP for read-only preview
-#' @param con Read-only tracking connection.
-#' @return NULL invisibly.
+#' Report pending status files without cloning tables or changing SQLite
+#' @param sqlite_db Project tracking database.
+#' @return TRUE when an emergency file awaits reconciliation.
 #' @noRd
-prepare_worker_preview_tables <- function(con) {
-  for (table in c("job_tracking", "job_submission_attempts")) {
-    ddl <- DBI::dbGetQuery(con, "SELECT sql FROM main.sqlite_master WHERE type='table' AND name=?",
-                           params = list(table))$sql
-    if (!length(ddl)) next
-    DBI::dbExecute(con, sub("^CREATE TABLE", "CREATE TEMP TABLE", ddl, ignore.case = TRUE))
-    DBI::dbExecute(con, paste0("INSERT INTO temp.", table, " SELECT * FROM main.", table))
-  }
-  invisible(NULL)
+warn_pending_worker_status <- function(sqlite_db) {
+  directory <- worker_fallback_dir(sqlite_db)
+  if (!dir.exists(directory)) return(invisible(FALSE))
+  pending <- file.access(directory, 5) != 0L || length(list.files(directory, pattern = "[.](json|tsv)$")) > 0L
+  if (pending) warning("Pending worker updates in ", directory,
+    ". Showing committed SQLite state. Run reconcile_project_jobs(..., dry_run = FALSE) to import them.", call. = FALSE)
+  invisible(pending)
 }
 
-#' Persist a bootstrap fallback file beside its contract before deleting the pending copy
-#' @param update Bootstrap update with source_path and manifest_path.
-#' @return Retained path beside the contract manifest, or original path on preview.
+#' Archive bootstrap diagnostics before committing their permanent location
+#' @param update Bootstrap update with source and contract paths.
+#' @return Verified archive path. A copy failure leaves the pending file intact.
 #' @noRd
-retain_bootstrap_fallback_file <- function(update, preview = FALSE) {
-  if (!identical(update$kind, "BOOTSTRAP") || is.null(update$source_path)) {
-    return(update$source_path)
+retain_bootstrap_fallback_file <- function(update) {
+  src <- update$source_path
+  dest <- file.path(dirname(update$manifest_path), paste0("bootstrap-failure-", basename(src)))
+  if (!file.exists(dest)) {
+    tmp <- tempfile(".bootstrap-", dirname(dest))
+    on.exit(unlink(tmp))
+    if (!suppressWarnings(file.copy(src, tmp)) || !file.rename(tmp, dest)) {
+      if (!file.exists(dest)) stop("Cannot retain bootstrap failure at ", dest)
+    }
   }
-  if (preview) return(update$source_path)
-  dest <- file.path(dirname(update$manifest_path), paste0("bootstrap-failure-", basename(update$source_path)))
-  if (!file.exists(dest) && file.exists(update$source_path)) {
-    file.copy(update$source_path, dest, overwrite = FALSE)
+  if (!file.exists(dest) || (file.exists(src) && !isTRUE(tools::md5sum(src) == tools::md5sum(dest)))) {
+    stop("Bootstrap failure copy could not be verified at ", dest)
   }
   dest
 }
 
-#' Import pending emergency fallback updates into SQLite or preview them read-only
-#'
-#' Imported fallback files are deleted after durable commit (bootstrap failures
-#' are retained beside their contract manifest) and an empty fallback directory
-#' is removed so routine reads stay O(1).
-#'
-#' @param sqlite_db Existing tracking database path.
-#' @param con Optional read-only connection receiving temporary preview overlays.
+#' Import pending emergency updates and submission acknowledgements
+#' @param sqlite_db Existing tracking database.
 #' @param unit_key Optional single work unit filter.
-#' @return Number of fallback updates imported or previewed.
+#' @param scope Optional predicate accepting one registered attempt.
+#' @param run_id Optional generation filter.
+#' @return Number of updates committed. The directory stays in place for concurrent writers.
 #' @noRd
-reconcile_worker_status <- function(sqlite_db, con = NULL, unit_key = NULL) {
+reconcile_worker_status <- function(sqlite_db, unit_key = NULL, scope = NULL, run_id = NULL) {
   if (!checkmate::test_file_exists(sqlite_db)) return(invisible(0L))
-  reader <- if (is.null(con)) tracking_db_connect(sqlite_db) else con
-  if (is.null(con)) on.exit(DBI::dbDisconnect(reader))
-  updates <- pending_worker_fallbacks(reader, sqlite_db, unit_key)
+  reader <- tracking_db_connect(sqlite_db)
+  updates <- tryCatch(pending_worker_fallbacks(reader, sqlite_db, unit_key, scope, run_id),
+                      finally = DBI::dbDisconnect(reader))
   errors <- attr(updates, "errors")
-  preview <- !is.null(con)
-  if (preview && length(updates)) prepare_worker_preview_tables(con)
-
+  if (length(updates)) retry_sqlite_busy(function() ensure_tracking_db_schema(sqlite_db, busy_timeout = 0.25))
   imported <- 0L
   groups <- split(updates, vapply(updates, "[[", "", "contract_id"))
   cross <- vapply(groups, function(group) any(vapply(group,
@@ -743,49 +639,30 @@ reconcile_worker_status <- function(sqlite_db, con = NULL, unit_key = NULL) {
 
   for (group in groups[order(cross)]) {
     ordered <- order_worker_fallback_group(group)
-    jobs <- unique(vapply(ordered, "[[", "", "job_id"))
     count <- tryCatch({
-      if (length(jobs) != 1L) stop("Conflicting scheduler allocations for one contract", call. = FALSE)
-      prepared <- lapply(ordered, function(u) {
-        if (identical(u$kind, "BOOTSTRAP")) {
-          u$bootstrap_path <- retain_bootstrap_fallback_file(u, preview = preview)
-        }
-        u
-      })
-      if (preview) {
-        DBI::dbWithTransaction(con, {
-          for (u in prepared) apply_worker_status_update(con, u)
-        })
-      } else {
-        job_submission_transaction(sqlite_db, function(writer) {
-          for (u in prepared) apply_worker_status_update(writer, u)
-        })
-        for (u in prepared) {
-          if (checkmate::test_string(u$source_path) && file.exists(u$source_path)) {
-            unlink(u$source_path)
-          }
+      if (length(unique(vapply(ordered, "[[", "", "job_id"))) != 1L) {
+        stop("Conflicting scheduler allocations for one contract", call. = FALSE)
+      }
+      for (i in seq_along(ordered)) {
+        if (ordered[[i]]$kind == "BOOTSTRAP") {
+          ordered[[i]]$bootstrap_path <- retain_bootstrap_fallback_file(ordered[[i]])
         }
       }
-      length(prepared)
+      job_submission_transaction(sqlite_db, function(writer) {
+        for (u in ordered) apply_worker_status_update(writer, u)
+      })
+      for (u in ordered) {
+        if (!is.null(u$source_path) && unlink(u$source_path) != 0L && file.exists(u$source_path)) {
+          warning("Cannot remove imported worker update ", u$source_path, call. = FALSE)
+        }
+      }
+      length(ordered)
     }, error = function(e) {
       errors <<- c(errors, paste(ordered[[1L]]$contract_id, conditionMessage(e)))
       0L
     })
     imported <- imported + count
   }
-
-  if (!preview) {
-    fallback_dir <- worker_fallback_dir(sqlite_db)
-    if (nzchar(fallback_dir) && dir.exists(fallback_dir)) {
-      # rmdir atomically removes only an empty directory, preserving any
-      # concurrent fallback file created by another worker.
-      suppressWarnings(file.remove(fallback_dir))
-    }
-  }
-
-  if (length(errors)) {
-    message <- paste(errors, collapse = "\n")
-    if (preview) warning(message, call. = FALSE) else stop(message, call. = FALSE)
-  }
+  if (length(errors)) stop(paste(errors, collapse = "\n"), call. = FALSE)
   invisible(imported)
 }

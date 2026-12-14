@@ -10,5 +10,6 @@ if (!length(args)) {
   BrainGnomes:::write_worker_status(job, "STARTED", runtime_info = runtime_info)
 } else {
   stopifnot(length(args) == 2L)
-  BrainGnomes:::write_worker_status(job, "EXIT", code = args[1L], signal = args[2L])
+  BrainGnomes:::write_worker_status(job, "EXIT", code = args[1L], signal = args[2L],
+                                    cascade = args[2L] != "-")
 }

@@ -225,7 +225,11 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
   wrapper <- file.path(execution_dir, "worker.sh")
   sqlite_path <- if (!"sqlite_db" %in% names(env_variables) || is.na(env_variables[["sqlite_db"]])) "" else env_variables[["sqlite_db"]]
   fallback_dir <- if (nzchar(sqlite_path)) worker_fallback_dir(sqlite_path) else file.path(contract$directory, "fallback")
+  header_json <- jsonlite::toJSON(list(schema_version = "brain-gnomes-worker-status-v1",
+    contract_id = contract$contract_id, stage = value_or_default(contract$stage, "-"),
+    unit_key = value_or_default(contract$unit_key, "-")), auto_unbox = TRUE)
   setup <- c(
+    paste0("bg_fallback_header=", shQuote(sub("}$", "", header_json))),
     paste0("BG_ATTEMPT_ID=", shQuote(contract$contract_id)),
     paste0("export BG_EVENT_STAGE=", shQuote(utils::URLencode(value_or_default(contract$stage, "-")))),
     paste0("export BG_EVENT_UNIT=", shQuote(utils::URLencode(value_or_default(contract$unit_key, "-")))),
@@ -330,7 +334,9 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     paste0('[ "$(md5sum ', shQuote(execution_checksums), ' | cut -d " " -f 1)" = ',
            shQuote(expected_execution), ' ] || exit 1'),
     paste0("(cd ", shQuote(execution_dir), " && md5sum -c checksums.md5 >/dev/null) || exit 1"),
-    paste(shQuote(rscript), "--vanilla", shQuote(bridge), "|| exit $?"),
+    # Wait on a background bootstrap so TERM can interrupt a contended STARTED write.
+    paste(shQuote(rscript), "--vanilla", shQuote(bridge), "&"), 'bg_child=$!',
+    'wait "$bg_child" || exit $?', 'bg_child=',
     'bg_phase=EXIT', paste(interpreter, shQuote(payload), '&'), 'bg_child=$!',
     'wait "$bg_child"', 'exit $?')
   writeLines(lines, wrapper)

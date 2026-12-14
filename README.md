@@ -314,26 +314,38 @@ For a busy or locked database, each operation waits up to 250 ms for a lock.
 Between attempts the worker sleeps for a random duration from zero to 0.5
 seconds, doubling the upper bound to a maximum of four seconds (clamped to the
 remaining budget). Each update has a retry budget of 40 seconds and at most 40
-attempts (capped at 5 seconds during signal termination so fallbacks complete
-inside scheduler `KillWait` grace periods). Set `BG_SQLITE_RETRY_SECONDS` to a
-smaller value to shorten the worker budget.
+attempts. Signal handlers cap database retries at five seconds. Scheduler
+termination can still interrupt the reporter. Set `BG_SQLITE_RETRY_SECONDS`
+to a smaller value to shorten the worker budget.
 
-If delivery fails or the runtime cannot start, the wrapper saves a single
-emergency fallback file under `<sqlite_db>.fallback/`. Tracking failures do not
-change the payload's exit code. `inspect_project()` previews any pending
-fallback updates. Operational preflight and
-`reconcile_project_jobs(scfg, dry_run = FALSE)` import them into SQLite and
-remove the imported fallback files (retaining bootstrap failure records beside
-their contract manifest). Conflicting terminal updates for the same execution
-appear as `STATUS_CONFLICT`. If the process is killed before reporting or both
-storage paths fail, SQLite can lag until scheduler and output checks establish
-the outcome.
+If delivery or bootstrap fails, the worker tries to save one emergency JSON
+file per failed update under `<sqlite_db>.fallback/`. Tracking failures leave
+the payload's exit code intact. Inspection and read-only status queries show
+committed rows and warn about pending updates. Live preflight reconciles
+matching work. To reconcile the whole project, run
+`reconcile_project_jobs(scfg, dry_run = FALSE)`. Reconciliation removes files
+after commit and keeps the directory available for concurrent writers.
+Bootstrap diagnostics are retained beside the job manifest.
+
+Scheduler repairs check the observed execution and restart before applying
+changes. A postprocessing sentinel owns the aggregate outcome independently of
+the controller's exit code. Conflicting results from the same execution appear
+as `STATUS_CONFLICT`. If both delivery paths fail, SQLite may lag until
+scheduler and output checks establish the outcome.
+
+**Upgrading development builds** — Let workers from earlier builds finish and
+use their original package version to reconcile outstanding `receipts-v1/`
+and TSV files before upgrading. The new reader only imports emergency JSON
+files and submission acknowledgements. Existing historical event tables may
+stay in the database. Workers no longer use them.
 
 ### Concurrent BIDS conversion and validation
 
 Set `bids_conversion.cohort_publication` in the project YAML to opt into
 cohort publication during rollout. With this setting, conversions can run in
-parallel in private directories. The legacy route takes an exclusive lock
+parallel in private directories. The publisher records the generation, job
+contract and execution in each publication marker. A staged conversion needs
+a matching marker before it can be reused as a published input. The legacy route takes an exclusive lock
 while a conversion writes to the shared BIDS root. Cohort publication requires
 Python 3.9 or later with the POSIX `fcntl` module on worker and publisher
 nodes. Shell readers use `flock` when available and Python otherwise.

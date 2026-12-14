@@ -350,7 +350,7 @@ def assemble_participant(rows, root, trial, overwrite):
         merge_entry(tree / participant, dest, overwrite_sessions=keys)
         merge_unit_cache(tree, trial, root, row["sub_id"], session)
         shared.extend(p for p in tree.iterdir() if p.name not in (participant, ".heudiconv"))
-        markers.append(dict(path=row["marker"], attempt=row["attempt"]))
+        markers.append(dict(path=row["marker"], attempt=row["attempt"], execution=row.get("execution")))
     return shared, markers
 
 
@@ -373,7 +373,8 @@ def finish(root, journal):
     for marker in record["markers"]:
         path = Path(marker["path"])
         path.parent.mkdir(parents=True, exist_ok=True)
-        put_json(path, {"generation": record["generation"], "attempt": marker["attempt"]})
+        put_json(path, {"generation": record["generation"], "attempt": marker["attempt"],
+                        "execution": marker.get("execution")})
         path.with_name(path.name.removesuffix("_complete") + "_fail").unlink(missing_ok=True)
     put_json(work / "published.json", record)
     journal.unlink()

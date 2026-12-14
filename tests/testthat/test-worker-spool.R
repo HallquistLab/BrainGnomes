@@ -40,13 +40,14 @@ test_that("workers run behind a locked database and independent reconcilers conv
   codes <- vapply(file.path(root, paste0("code-", numbers)), function(file) as.integer(readLines(file)), 0L)
   expect_equal(unname(codes), numbers %% 2L * 7L)
   expect_true(all(read_job_submission_attempts(db)$submission_state == "SUBMITTING"))
-  # Preview observes worker-first binding without committing to SQLite.
-  expect_equal(nrow(get_tracked_job_status(sequence_id = "locked", sqlite_db = db)), count)
+  # Readers expose committed rows while warning about pending deliveries.
+  expect_warning(expect_equal(nrow(get_tracked_job_status(sequence_id = "locked", sqlite_db = db)), 0L),
+                 "Pending worker updates")
   expect_true(all(read_job_submission_attempts(db)$submission_state == "SUBMITTING"))
   results <- parallel::mclapply(1:2, function(i) reconcile_worker_status(db), mc.cores = 2L)
   expect_false(any(vapply(results, inherits, logical(1), "try-error")))
   expect_equal(reconcile_worker_status(db), 0L)
-  expect_false(dir.exists(worker_fallback_dir(db)))
+  expect_length(list.files(worker_fallback_dir(db)), 0L)
   con <- tracking_db_connect(db)
   on.exit(DBI::dbDisconnect(con))
   expect_false(DBI::dbExistsTable(con, "worker_events"))

@@ -255,7 +255,8 @@ function trap_job_failure() {
   log_message ERROR "  Job ID     : $job_id"
   log_message ERROR "  Job Name   : $job_name"
   log_message ERROR "  Working Dir: $(pwd)"
-  mark_failed_in_tracking_db "$step" "signal:${signal}" "$resolved_job_id"
+  # Apply the same short retry budget to the child and the wrapper on TERM.
+  BG_REPORT_SIGNAL="$signal" mark_failed_in_tracking_db "$step" "signal:${signal}" "$resolved_job_id"
 
   exit 1
 }
