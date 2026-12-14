@@ -192,6 +192,10 @@ ensure_tracking_db_schema <- function(sqlite_db, busy_timeout = 10) {
   pending_columns <- intersect(c("status", "scheduler_terminal_state", "unit_key", "job_role",
     "scheduler", "job_id", "contract_id", "job_name", "stage", "stream", "sub_id", "ses_id",
     "sequence_id", "last_restart", "last_execution"), fields)
+  existing_pending_idx <- DBI::dbGetQuery(con, "PRAGMA index_info(job_tracking_pending_v1)")
+  if (nrow(existing_pending_idx) > 0L && !all(pending_columns %in% existing_pending_idx$name)) {
+    DBI::dbExecute(con, "DROP INDEX IF EXISTS job_tracking_pending_v1")
+  }
   DBI::dbExecute(con, paste("CREATE INDEX IF NOT EXISTS job_tracking_pending_v1 ON job_tracking (",
     paste(pending_columns, collapse = ","), ") WHERE", pending_tracked_job_clause(fields)))
   DBI::dbExecute(con, paste("CREATE INDEX IF NOT EXISTS job_tracking_unit_role",

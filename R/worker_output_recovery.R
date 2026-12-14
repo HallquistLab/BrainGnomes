@@ -19,8 +19,8 @@ verified_worker_outputs <- function(con, contract_id, expected_execution = NULL,
   if (!nrow(row) || !checkmate::test_file_exists(row$job_manifest_path) ||
       row$failure_category %in% c("STATUS_CONFLICT", "RECEIPT_CONFLICT") || is.na(row$job_manifest_checksum) ||
       unname(tools::md5sum(row$job_manifest_path)) != row$job_manifest_checksum) return(NULL)
-  if ((!is.null(expected_execution) && !identical(as.character(row$last_execution), expected_execution)) ||
-      (!is.null(expected_restart) && !identical(as.integer(row$last_restart), expected_restart))) return(NULL)
+  if ((!is.null(expected_execution) && !identical(as.character(row$last_execution), as.character(expected_execution))) ||
+      (!is.null(expected_restart) && !identical(as.integer(row$last_restart), as.integer(expected_restart)))) return(NULL)
   manifest <- tryCatch(jsonlite::read_json(row$job_manifest_path, simplifyVector = TRUE), error = function(e) NULL)
   if (!is.list(manifest)) return(NULL)
   env <- as.list(setNames(manifest$execution$environment$value, manifest$execution$environment$name))

@@ -411,6 +411,10 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
         staged <- !is.list(job) || "conversion_stage" %in% job$execution$environment$name
       }
       if (as.logical(staged)) {
+        if (result$db_status %in% c("FAILED", "FAILED_BY_EXT")) {
+          result$verification_source <- "db_status_failed"
+          return(result)
+        }
         publication <- if (file.exists(complete_file)) tryCatch(jsonlite::read_json(complete_file),
           error = function(e) NULL)
         if (!identical(result$db_status, "COMPLETED") || !is.list(publication) ||

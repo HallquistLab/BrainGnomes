@@ -22,6 +22,8 @@
     exit_code = integer(), failure_category = character(),
     stdout_log = character(), stderr_log = character(),
     last_restart = integer(), last_execution = character(),
+    sentinel_contract = character(), sentinel_restart = integer(),
+    sentinel_execution = character(), requires_publication = integer(),
     stringsAsFactors = FALSE
   )
 }

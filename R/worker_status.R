@@ -289,7 +289,7 @@ apply_worker_status_update <- function(con, update) {
       "output_manifest=CASE WHEN ? THEN ? ELSE COALESCE(?, output_manifest) END,",
       "sentinel_contract=?, sentinel_restart=?, sentinel_execution=? WHERE job_id=?"
     ), params = list(terminal, update$timestamp, if (disputed) "STATUS_CONFLICT" else NA_character_,
-      has_owner && order > 0L, update$output_manifest, update$output_manifest,
+      order > 0L, update$output_manifest, update$output_manifest,
       update$contract_id, update$restart, update$execution, update$target_job_id))
   } else if (update$task_id != "allocation") {
     # A delayed first task can supply missing provenance after the sentinel
@@ -445,7 +445,8 @@ read_worker_fallback_json <- function(path, attempts) {
     exit_code = exit_code,
     signal = value_or_default(raw$signal, "-"),
     timestamp = sub("N?Z$", "Z", stamp),
-    cascade = isTRUE(raw$cascade) || (kind == "EXIT" && !identical(value_or_default(raw$signal, "-"), "-")),
+    cascade = isTRUE(raw$cascade) ||
+      (kind %in% c("EXIT", "BOOTSTRAP") && !identical(value_or_default(raw$signal, "-"), "-")),
     exclude = as.character(raw$exclude),
     output_manifest = manifest,
     runtime_info = rt,
@@ -553,8 +554,7 @@ pending_worker_fallbacks <- function(con, sqlite_db, unit_key = NULL, scope = NU
             stop("Malformed worker fallback file or previous format: ", path)
           }
           attempt <- lookup(id)
-          if (is.null(attempt)) next
-          read_worker_fallback_json(path, attempt)
+          if (is.null(attempt)) NULL else read_worker_fallback_json(path, attempt)
         }, error = function(e) {
           if (file.exists(path)) errors <<- c(errors, conditionMessage(e))
           NULL

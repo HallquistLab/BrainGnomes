@@ -160,7 +160,14 @@ test_that("an old canonical BIDS directory cannot substitute for exact publicati
   write_json_atomic(list(generation = "run", attempt = job$contract_id, execution = "exec0"), marker)
   expect_true(is_step_complete(scfg, "01", step_name = "bids_conversion")$complete)
   race_update(job, "FAILED")
-  expect_false(is_step_complete(scfg, "01", step_name = "bids_conversion")$complete)
+  conflict_res <- is_step_complete(scfg, "01", step_name = "bids_conversion")
+  expect_false(conflict_res$complete)
+  expect_identical(conflict_res$verification_source, "status_conflict")
+  race_update(job, "STARTED", 1L)
+  race_update(job, "FAILED", 1L)
+  failed_res <- is_step_complete(scfg, "01", step_name = "bids_conversion")
+  expect_false(failed_res$complete)
+  expect_identical(failed_res$verification_source, "db_status_failed")
 })
 
 test_that("generation preflight distinguishes disjoint cohorts and the current run", {
@@ -219,4 +226,71 @@ test_that("a terminated sealed worker preserves its signal exit under a persiste
   row <- get_tracked_job_status("799", sqlite_db = db)
   expect_identical(row$status, "FAILED")
   expect_equal(row$exit_code, 143L)
+})
+
+test_that("pre-migration databases recover verified outputs and refresh the pending covering index", {
+  root <- withr::local_tempdir()
+  db <- file.path(root, "tracking.sqlite")
+  marker <- file.path(root, "complete")
+  output <- file.path(root, "output")
+  dir.create(output)
+  job <- race_allocation(db, "720", stage = "fmriprep", env = c(complete_file = marker))
+  writeLines("{}", file.path(job$directory, "runtime-exec0.json"))
+  writeLines(c("timestamp", paste(job$contract_id, "exec0", output, sep = "\t")), marker)
+  writeLines("image", file.path(output, "sub-01_desc-preproc_T1w.nii"))
+
+  # Simulate a pre-PR tracking database lacking execution columns and carrying an older pending index.
+  con <- job_submission_connect(db)
+  on.exit(DBI::dbDisconnect(con), add = TRUE)
+  DBI::dbExecute(con, "DROP INDEX IF EXISTS job_tracking_pending_v1")
+  DBI::dbExecute(con, "ALTER TABLE job_tracking DROP COLUMN last_restart")
+  DBI::dbExecute(con, "ALTER TABLE job_tracking DROP COLUMN last_execution")
+  DBI::dbExecute(con, paste(
+    "CREATE INDEX job_tracking_pending_v1 ON job_tracking",
+    "(status, scheduler_terminal_state, unit_key, job_role, scheduler, job_id, contract_id, job_name, stage, stream, sub_id, ses_id, sequence_id)",
+    "WHERE (COALESCE(UPPER(TRIM(status)), '') NOT IN ('COMPLETED','FAILED','CANCELLED','FAILED_BY_EXT') OR",
+    "(COALESCE(UPPER(TRIM(status)), '') = 'FAILED_BY_EXT' AND COALESCE(UPPER(TRIM(scheduler_terminal_state)), '') NOT IN ('FAILED','CANCELLED','COMPLETED')))"
+  ))
+
+  local_mocked_bindings(scheduler_job_status = function(job_ids, scheduler) {
+    data.frame(job_id = job_ids, scheduler_status = "COMPLETED")
+  })
+  preview <- reconcile_tracked_jobs(db, dry_run = TRUE)
+  expect_identical(preview$action, "RECOVER_VERIFIED_OUTPUTS")
+  applied <- reconcile_tracked_jobs(db, dry_run = FALSE)
+  expect_true(applied$applied)
+  row <- get_tracked_job_status("720", sqlite_db = db)
+  expect_identical(row$status, "COMPLETED")
+  expect_identical(row$failure_category, "RECOVERED")
+  expect_identical(row$last_execution, "exec0")
+
+  idx_cols <- DBI::dbGetQuery(con, "PRAGMA index_info(job_tracking_pending_v1)")$name
+  expect_true(all(c("last_restart", "last_execution") %in% idx_cols))
+})
+
+test_that("sentinel first failure clears stale target manifests and bootstrap signals cascade", {
+  db <- file.path(withr::local_tempdir(), "tracking.sqlite")
+  parent <- race_allocation(db, "721", "controller")
+  sentinel <- race_allocation(db, "722", "sentinel")
+  race_update(parent, "COMPLETED", manifest = "{}")
+  race_update(sentinel, "STARTED")
+  race_update(sentinel, "FAILED", target = parent$id)
+  row <- get_tracked_job_status(parent$id, sqlite_db = db)
+  expect_identical(row$status, "FAILED")
+  expect_true(is.na(row$output_manifest))
+
+  root_job <- race_allocation(db, "723", key = "root")
+  child <- race_allocation(db, "724", key = "child")
+  add_tracked_job_parent(db, child$id, root_job$id, 1L)
+  write_worker_fallback_file(worker_fallback_dir(db), list(
+    schema_version = "brain-gnomes-worker-status-v1",
+    contract_id = root_job$contract_id, job_id = root_job$id, target_job_id = root_job$id,
+    task_id = "allocation", execution = "exec0", restart = 0L, kind = "BOOTSTRAP",
+    exit_code = 143L, signal = "TERM", timestamp = "2026-12-13T10:00:00Z",
+    cascade = FALSE, output_manifest = NA_character_,
+    stage = root_job$stage, unit_key = root_job$unit_key
+  ))
+  expect_identical(reconcile_worker_status(db), 1L)
+  expect_identical(get_tracked_job_status(root_job$id, sqlite_db = db)$status, "FAILED")
+  expect_identical(get_tracked_job_status(child$id, sqlite_db = db)$status, "FAILED_BY_EXT")
 })

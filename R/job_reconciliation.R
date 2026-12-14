@@ -64,10 +64,10 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
       DBI::dbGetQuery(con, query)
     }
   }
-  # Older databases have no execution columns. Never substitute a newer
-  # execution after querying accounting on behalf of a preselected row.
-  if (!"last_restart" %in% names(jobs)) jobs$last_restart <- rep(NA_integer_, nrow(jobs))
-  if (!"last_execution" %in% names(jobs)) jobs$last_execution <- rep(NA_character_, nrow(jobs))
+  # Older databases have no execution columns (SELECT NULL returns logical NA).
+  # Coerce to typed NA and never substitute a newer execution after accounting.
+  jobs$last_restart <- if ("last_restart" %in% names(jobs)) as.integer(jobs$last_restart) else rep(NA_integer_, nrow(jobs))
+  jobs$last_execution <- if ("last_execution" %in% names(jobs)) as.character(jobs$last_execution) else rep(NA_character_, nrow(jobs))
   jobs$scheduler_status <- rep(NA_character_, nrow(jobs))
   jobs$query_detail <- rep(NA_character_, nrow(jobs))
   missing_scheduler <- is.na(jobs$scheduler) | !nzchar(trimws(jobs$scheduler))
@@ -137,8 +137,8 @@ apply_tracked_job_repairs <- function(sqlite_db, jobs) {
   if (!all(c("contract_id", "scheduler_terminal_state", "failure_category", "last_restart", "last_execution") %in% fields)) {
     ensure_tracking_db_schema(sqlite_db)
   }
-  if (!"last_restart" %in% names(jobs)) jobs$last_restart <- NA_integer_
-  if (!"last_execution" %in% names(jobs)) jobs$last_execution <- NA_character_
+  jobs$last_restart <- if ("last_restart" %in% names(jobs)) as.integer(jobs$last_restart) else rep(NA_integer_, nrow(jobs))
+  jobs$last_execution <- if ("last_execution" %in% names(jobs)) as.character(jobs$last_execution) else rep(NA_character_, nrow(jobs))
   if (!"verified_execution" %in% names(jobs)) jobs$verified_execution <- jobs$last_execution
   job_submission_transaction(sqlite_db, function(connection) {
     for (index in which(recovered)) {
