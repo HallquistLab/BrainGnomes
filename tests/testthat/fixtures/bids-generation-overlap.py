@@ -86,6 +86,32 @@ def exercise(module, base):
         assert {p.name for p in (tree / "sub-A").iterdir()} == {"ses-old", "ses-first", "ses-second"}
     assert not (state / "publication.json").exists()
 
+    # A cleanup error after commit must not invalidate a successful publication.
+    # Retrying that generation can reclaim the leftover backup.
+    from unittest.mock import patch
+    from io import StringIO
+    backup = snapshots[0].parent / "backup"
+    backup.mkdir()
+    with patch.object(module.shutil, "rmtree", side_effect=PermissionError("busy")), patch("sys.stderr", new_callable=StringIO) as warning:
+        module.publish(*runs[0])
+        assert "could not reclaim publication backup" in warning.getvalue()
+    assert backup.is_dir() and not (state / "publication.json").exists()
+    module.publish(*runs[0])
+    assert not backup.exists()
+
+    # A failed detach must leave a retryable marker and the shared data intact.
+    marker = state / "linked-files"
+    with patch.object(module.shutil, "copy2", side_effect=OSError("no space")):
+        try:
+            module.detach_for_legacy_write(root, marker)
+        except OSError as exc:
+            assert "no space" in str(exc)
+        else:
+            raise AssertionError("Legacy writer admitted after failed detach")
+    assert marker.exists()
+    module.detach_for_legacy_write(root, marker)
+    assert not marker.exists()
+
     for name, reuse in (("unchanged", True), ("changed", False)):
         stage = base / name
         (stage / "dataset").mkdir(parents=True)

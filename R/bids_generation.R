@@ -108,6 +108,11 @@ submit_generation_controller <- function(plan, phase, parents) {
 }
 
 #' Submit selected raw conversions and freeze the evidence needed by the publisher
+#'
+#' @details Cohort publication builds read-only generation views and reuses
+#'   staged conversions using same-filesystem hard links rather than copying
+#'   canonical imaging files. External writers must replace files by rename
+#'   under the canonical BIDS lock or write to a separate BIDS root.
 #' @param scfg Project configuration.
 #' @param subjects Selected raw and BIDS rows.
 #' @param steps Requested stages.
