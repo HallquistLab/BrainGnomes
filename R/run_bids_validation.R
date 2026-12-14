@@ -58,6 +58,7 @@ run_bids_validation <- function(scfg = getwd(), outfile = NULL, wait_jobs = NULL
     log_level = log_level_value
   )
 
+  bv_cfg <- resolve_stage_job_config(scfg, "bids_validation")$merged
   sched_script <- get_job_script(scfg, "bids_validation", subject_suffix = FALSE)
   sched_args <- get_job_sched_args(scfg, "bids_validation", stdout_log = env_variables["stdout_log"], stderr_log = env_variables["stderr_log"])
 
@@ -66,9 +67,9 @@ run_bids_validation <- function(scfg = getwd(), outfile = NULL, wait_jobs = NULL
     sequence_id = sequence_id,
     n_nodes = 1
   )
-  if (!is.null(scfg$bids_validation$ncores)) tracking_args$n_cpus <- scfg$bids_validation$ncores
-  if (!is.null(scfg$bids_validation$nhours)) tracking_args$wall_time <- hours_to_dhms(scfg$bids_validation$nhours)
-  if (!is.null(scfg$bids_validation$memgb)) tracking_args$mem_total <- scfg$bids_validation$memgb
+  if (!is.null(bv_cfg$ncores)) tracking_args$n_cpus <- bv_cfg$ncores
+  if (!is.null(bv_cfg$nhours)) tracking_args$wall_time <- hours_to_dhms(bv_cfg$nhours)
+  if (!is.null(bv_cfg$memgb)) tracking_args$mem_total <- bv_cfg$memgb
   if (!is.null(scfg$compute_environment$scheduler)) tracking_args$scheduler <- scfg$compute_environment$scheduler
   tracking_args$scheduler_options <- sched_args
   tracking_args <- enrich_job_tracking_args(

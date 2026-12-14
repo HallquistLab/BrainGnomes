@@ -1,5 +1,22 @@
 # BrainGnomes (development version)
 
+* Centralize scheduler argument resolution in `get_job_sched_args()` across
+  configuration validation, dry-run previews, job contracts, provenance, and
+  Slurm/PBS submissions. Project-wide `compute_environment.scheduler_args`
+  defaults are inherited by explicit stages, implicit stages (`fsaverage_setup`,
+  `prefetch_templates`, `submit_subjects`, `bids_publication`, `bids_validation`,
+  `bids_release`), postprocessing sentinels, and dynamic child arrays, with
+  resource defaults merged into user-configured records rather than overwriting
+  them. Equivalent short/long options and PBS `-l`/`-W` attributes are
+  normalized and deduplicated, quoted values and repeatable options are
+  preserved, controller-owned options (such as `--dependency`/`--export`/`-v`/
+  `-W depend=...`) raise explicit conflict errors, `SBATCH_*`/`PBS_ACCOUNT`
+  environment defaults fill omissions without overriding explicit configuration,
+  and resolved argument vectors and submission commands are recorded with
+  sensitive values redacted. PBS memory requests include explicit GB units.
+  Sealed workers preserve comma-separated options across child submissions.
+  Slurm flags that suppress acknowledgements, simulate submission, or wait
+  for completion conflict with asynchronous job tracking.
 * Workers update SQLite directly with a 250 ms lock timeout and randomized
   exponential backoff for up to 40 seconds per update. Signal handlers cap
   retries at five seconds. Inspection shows committed records and warns about

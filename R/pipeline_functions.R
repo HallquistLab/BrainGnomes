@@ -47,87 +47,54 @@ get_job_script <- function(scfg = NULL, job_name, subject_suffix = TRUE) {
   return(script)
 }
 
-#' Convert scheduler arguments into a scheduler-specific string
-#' @param scfg a project configuration object as produced by `load_project` or `setup_project`
-#' @param job_name The name of the job (e.g., "fmriprep", "bids_conversion")
-#' @param jobid_str An optional character string naming the job, passed to the HPC scheduler
-#' @param stdout_log The file path to the log file used for stdout
-#' @param stderr_log The file path to the log file used for stderr
-#' @return A character string of scheduler arguments
-#' @importFrom glue glue
-#' @importFrom checkmate assert_string
+#' Resolve scheduler arguments for a configured or implicit pipeline stage
+#'
+#' Centralizes scheduler argument resolution across preview, validation, job
+#' contracts, and submission.
+#'
+#' @param scfg A `bg_project_cfg` object.
+#' @param job_name Stage or job name (explicit, implicit, or legacy `"fsaverage"`).
+#' @param jobid_str Optional scheduler job name override.
+#' @param stdout_log Optional path to the stdout log file.
+#' @param stderr_log Optional path to the stderr log file.
+#' @param stream Optional stream name for `postprocess`, `extract_rois`, or
+#'   `postprocess_sentinel`.
+#' @param array Optional job array specification.
+#' @param overrides Optional explicit invocation-level scheduler argument overrides.
+#' @param as_vector Logical; if `TRUE`, return the resolved argument character
+#'   vector rather than a single shell-formatted string.
+#' @param env Optional named environment vector for reading scheduler defaults
+#'   (defaults to `Sys.getenv()`).
+#' @return A shell-formatted character string of scheduler arguments (default)
+#'   or a character vector of individual arguments when `as_vector = TRUE`.
+#' @importFrom checkmate assert_string assert_flag
 #' @keywords internal
 #' @noRd
-get_job_sched_args <- function(scfg = NULL, job_name, jobid_str = NULL, stdout_log = NULL, stderr_log = NULL) {
-  checkmate::assert_class(scfg, "bg_project_cfg")
-  checkmate::assert_string(job_name)
-  checkmate::assert_string(jobid_str, null.ok = TRUE)
-  checkmate::assert_string(stdout_log, null.ok = TRUE)
-  checkmate::assert_string(stderr_log, null.ok = TRUE)
-  
-  # job_name must be present in scfg
-  if (is.null(scfg[[job_name]])) stop("Cannot find job in scfg: ", job_name)
-
-  # if no explicit job id string is given, use the job name
-  if (is.null(jobid_str)) jobid_str <- job_name
-  jobid_str <- gsub("\\s", "", jobid_str) # job name can't have spaces
-
-  # TODO: need to use cli_opts approach to remove conflicting/redundant fields in sched_args for -n, -N, etc.
-
-  sched_args <- scfg[[job_name]]$sched_args
-
-  memgb <- scfg[[job_name]]$memgb
-  nhours <- scfg[[job_name]]$nhours
-  ncores <- scfg[[job_name]]$ncores
-  if (isTRUE(scfg$debug)) {
-    memgb <- 4
-    nhours <- 0.1
-    ncores <- 1
-  }
-
-  # convert empty strings to NULL for compatibility with glue
-  if (length(sched_args) == 0L || is.na(sched_args[1L]) || sched_args[1L] == "") sched_args <- NULL
-
-  if (scfg$compute_environment$scheduler == "slurm") {
-    # ensure that we strip off any #SBATCH prefix since we are passing arguments directly to sbatch or qsub
-    if (!is.null(sched_args)) sched_args <- sub("^\\s*#SBATCH\\s+", "", sched_args, ignore.case = TRUE)
-
-    if (!is.null(stdout_log)) stdout_log <- glue("--output={shQuote(stdout_log)}")
-    if (!is.null(stderr_log)) stderr_log <- glue("--error={shQuote(stderr_log)}")
-
-    sched_args <- glue(
-      "-N 1",
-      "-n {ncores}",
-      "--time={hours_to_dhms(nhours)}",
-      "--mem={memgb}g",
-      "--job-name={jobid_str}",
-      "{stdout_log}",
-      "{stderr_log}",
-      "{paste(sched_args, collapse=' ')}",
-      .trim = TRUE, .sep = " ", .null = NULL
-    )
-  } else {
-    if (!is.null(sched_args)) sched_args <- sub("^\\s*#PBS\\s+", "", sched_args, ignore.case = TRUE)
-
-    if (!is.null(stdout_log)) stdout_log <- glue("-o {shQuote(stdout_log)}")
-    if (!is.null(stderr_log)) stderr_log <- glue("-e {shQuote(stderr_log)}")
-
-    sched_args <- glue(
-      "-l nodes=1:ppn={ncores}",
-      "-l walltime={hours_to_dhms(nhours)}",
-      "-l mem={memgb}",
-      "-N {jobid_str}",
-      "{stdout_log}",
-      "{stderr_log}",
-      "{paste(sched_args, collapse=' ')}",
-      .trim = TRUE, .sep = " ", .null = NULL
-    )
-  }
-
-  return(trimws(sched_args))
+get_job_sched_args <- function(scfg = NULL, job_name, jobid_str = NULL,
+                               stdout_log = NULL, stderr_log = NULL,
+                               stream = NULL, array = NULL, overrides = NULL,
+                               as_vector = FALSE, env = NULL) {
+  checkmate::assert_flag(as_vector)
+  resolved <- resolve_job_sched_args(
+    scfg = scfg,
+    job_name = job_name,
+    jobid_str = jobid_str,
+    stdout_log = stdout_log,
+    stderr_log = stderr_log,
+    stream = stream,
+    array = array,
+    overrides = overrides,
+    env = env
+  )
+  if (isTRUE(as_vector)) return(resolved$args)
+  resolved$command_string
 }
 
 setup_job <- function(scfg, job_name = NULL, defaults = NULL, fields = NULL) {
+  if (is.null(defaults) && job_name %in% names(implicit_stage_defaults())) {
+    defaults <- implicit_stage_defaults()[[job_name]]
+  }
+  if (is.null(scfg[[job_name]])) scfg[[job_name]] <- list()
   if (is.null(fields)) {
     fields <- c()
     if (is.null(scfg[[job_name]]$memgb)) fields <- c(fields, glue("{job_name}/memgb"))

@@ -5,8 +5,16 @@
 #' @noRd
 project_validation_scope <- function(scfg, selection) {
   checkmate::assert_class(selection, "bg_project_selection")
+  implicit <- active_implicit_stages(scfg, selection$steps)
   for (stage in c(supported_project_steps(), "bids_validation")) {
-    if (!stage %in% selection$steps) scfg[[stage]] <- list(enable = FALSE)
+    if (stage %in% selection$steps) next
+    if (stage == "bids_validation" && stage %in% implicit) {
+      # Cohort validation uses its own report path and optional resource
+      # defaults. Retain overrides for preflight without requiring an outfile.
+      scfg$bids_validation$enable <- FALSE
+    } else {
+      scfg[[stage]] <- list(enable = FALSE)
+    }
   }
   if ("postprocess" %in% selection$steps) {
     scfg$postprocess <- scfg$postprocess[c("enable", selection$postprocess_streams)]
