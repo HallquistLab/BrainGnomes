@@ -1,8 +1,8 @@
 # BrainGnomes (development version)
 
-* Scheduled workers spool attempt-scoped events on shared storage. Status
-  inspection previews pending events, and reconciliation imports them after
-  controller restart or SQLite contention.
+* Scheduled workers update SQLite directly and retry lock contention with
+  randomized exponential backoff for up to 40 seconds. If delivery fails,
+  inspection previews the saved update and reconciliation imports it.
 * Set `bids_conversion.cohort_publication: true` for private HeuDiConv staging,
   journaled publication and a single validation gate for mixed cohort runs.
   The publisher merges participant and session tables by ID, preserves

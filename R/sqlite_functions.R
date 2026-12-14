@@ -6,8 +6,6 @@
 #' @return An SQLite connection owned by the caller, which must disconnect it.
 #' @noRd
 tracking_db_connect <- function(sqlite_db, read_only = TRUE, busy_timeout = 10) {
-  # Also embedded in the minimal worker bootstrap, which needs only DBI and
-  # RSQLite even if the full BrainGnomes namespace cannot be loaded.
   stopifnot(is.character(sqlite_db), length(sqlite_db) == 1L, !is.na(sqlite_db),
     nzchar(sqlite_db), is.logical(read_only), length(read_only) == 1L, !is.na(read_only),
     is.numeric(busy_timeout), length(busy_timeout) == 1L, is.finite(busy_timeout),

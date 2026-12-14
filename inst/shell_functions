@@ -185,7 +185,7 @@ mark_failed_in_tracking_db() {
   local had_errtrace=0
   local upd_status=0
 
-  [[ -n "$R_HOME" ]] && rscript_bin="${R_HOME}/bin/Rscript"
+  rscript_bin="${RSCRIPT_BIN:-${R_HOME:+${R_HOME}/bin/Rscript}}"
 
   if [[ -z "$resolved_job_id" || -z "$upd_job_status_path" || -z "$sqlite_db" || -z "$rscript_bin" ]]; then
     log_message WARN "Skipping SQLite FAILED update for ${step} (${reason}): missing job metadata."
@@ -539,7 +539,7 @@ rm_cli_fields() {
   '
 }
 
-# Report status with legacy strict semantics for older, unspooled workers.
+# Use the sealed reporting helper for tracked workers and keep legacy strict semantics.
 bg_report_status() {
   local rscript_bin="${RSCRIPT_BIN:-${R_HOME:+${R_HOME}/bin/Rscript}}"
   rscript_bin="${rscript_bin:-Rscript}"
@@ -565,7 +565,7 @@ bg_report_status() {
         ;;
     esac
     "$rscript_bin" "$upd_job_status_path" "$@" ||
-      printf 'BrainGnomes status helper failed for receipt spool %s\n' "$BG_RECEIPT_DIR" >&2
+      printf 'BrainGnomes status helper failed for worker %s\n' "$BG_WORKER_JOB_ID" >&2
     return 0
   fi
   "$rscript_bin" "$upd_job_status_path" "$@"

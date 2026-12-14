@@ -529,17 +529,18 @@ test_that("receipt replay preserves requeues, array ownership and conflicting ev
   )
 })
 
-test_that("a worker preserves its payload exit when its spool disappears", {
+test_that("a worker preserves its payload exit if both SQLite and fallback fail", {
   skip_on_os("windows")
   fixture <- make_submission_fixture()
   contract <- allocate_job_contract(fixture$db, fixture$tracking)
   execution <- prepare_job_execution(contract, "exit 23", "sbatch", c(sqlite_db = fixture$db))
   write_job_manifest(contract, execution$script, "sbatch", "/fake/sbatch", "",
     execution$environment, FALSE, NULL, "afterok", "sbatch", fixture$tracking)
-  unlink(execution$bootstrap_receipts, recursive = TRUE)
+  # No registration and a file blocking creation of the fallback directory.
+  file.create(execution$bootstrap_receipts)
   log <- suppressWarnings(system2("bash", shQuote(execution$script), stdout = TRUE, stderr = TRUE))
   expect_identical(attr(log, "status"), 23L)
-  expect_match(paste(log, collapse = "\n"), "receipt spool unavailable")
+  expect_match(paste(log, collapse = "\n"), "worker status unavailable")
 })
 
 test_that("reconciliation recovers a killed worker from its exact marker and derivatives", {
@@ -728,24 +729,22 @@ test_that("PBS requeues increment BG_RESTART monotonically even under cross-node
   ))
   first <- suppressWarnings(system2("bash", shQuote(execution$script), stdout = TRUE, stderr = TRUE))
   expect_identical(attr(first, "status"), 7L)
+  # Force the second execution identifier to sort before the first.
+  clock <- file.path(fixture$root, "date")
+  writeLines(c("#!/bin/bash", "echo 0000000000"), clock)
+  Sys.chmod(clock, "0755")
+  withr::local_envvar(PATH = paste(fixture$root, Sys.getenv("PATH"), sep = .Platform$path.sep))
   second <- suppressWarnings(system2("bash", shQuote(execution$script), stdout = TRUE, stderr = TRUE))
   expect_true(is.null(attr(second, "status")) || identical(attr(second, "status"), 0L))
 
-  # Simulate negative clock skew on the second node by rewriting its instance and
-  # timestamp to sort earlier than the first execution; restart=1 must still win.
-  receipt_files <- list.files(execution$bootstrap_receipts, pattern = "[.]tsv$", full.names = TRUE)
-  restarts <- integer()
-  for (rf in receipt_files) {
-    fields <- strsplit(readLines(rf, warn = FALSE), "\t", fixed = TRUE)[[1L]]
-    restarts <- c(restarts, as.integer(fields[6L]))
-    if (fields[6L] == "1") {
-      fields[5L] <- "0000000000-1-1-1"
-      fields[9L] <- "2000-01-01T00:00:00.000000Z"
-      writeLines(paste(fields, collapse = "\t"), rf)
-    }
-  }
-  expect_setequal(unique(restarts), c(0L, 1L))
-  reconcile_worker_receipts(fixture$db)
+  # Read durable SQLite directly. No preview or importer should be required.
+  expect_false(dir.exists(execution$bootstrap_receipts))
+  con <- tracking_db_connect(fixture$db)
+  on.exit(DBI::dbDisconnect(con))
+  events <- DBI::dbGetQuery(con, "SELECT DISTINCT restart, instance FROM worker_events ORDER BY restart")
+  expect_identical(events$restart, 0:1)
+  expect_true(startsWith(events$instance[2], "0000000000-"))
+  expect_identical(DBI::dbGetQuery(con, "SELECT status FROM job_tracking")$status, "COMPLETED")
   row <- get_tracked_job_status("980.pbs", sqlite_db = fixture$db)
   expect_identical(row$status, "COMPLETED")
   expect_identical(row$exit_code, 0L)
@@ -852,4 +851,86 @@ test_that("output recovery handles corrupt JSON, BSD runtime names, and aroma lo
   dir.create(bids_dir)
   writeLines("lock", file.path(bids_dir, "heudiconv.lock"))
   expect_match(project_bids_lock_issue(list(metadata = list(bids_directory = bids_dir)), "aroma"), "heudiconv.lock")
+})
+
+test_that("busy transactions roll back before retry and unrelated errors propagate", {
+  fixture <- make_submission_fixture()
+  calls <- 0L
+  suppressMessages(job_submission_transaction(fixture$db, function(con) {
+    calls <<- calls + 1L
+    expect_lte(DBI::dbGetQuery(con, "PRAGMA busy_timeout")[[1L]], 250L)
+    DBI::dbExecute(con, "CREATE TABLE retry_probe (id INTEGER PRIMARY KEY)")
+    if (calls == 1L) stop("database is locked")
+    DBI::dbExecute(con, "INSERT INTO retry_probe VALUES (1)")
+  }))
+  expect_identical(calls, 2L)
+  expect_error(retry_sqlite_busy(function() {
+    calls <<- calls + 1L
+    stop("no such table")
+  }), "no such table")
+  expect_identical(calls, 3L)
+})
+
+test_that("a delayed start fills in its timestamp without reversing a direct exit", {
+  fixture <- make_submission_fixture()
+  attempt <- register_submission_fixture(fixture)
+  contract <- attempt$contract$contract_id
+  set_job_submission_state(fixture$db, contract, "SUBMITTING")
+  directory <- file.path(dirname(attempt$tracking$job_manifest_path), "receipts-v1")
+  withr::local_envvar(c(sqlite_db = fixture$db, BG_RECEIPT_DIR = directory,
+    BG_WORKER_JOB_ID = "991", BG_ATTEMPT_ID = contract, BG_TASK_ID = "allocation",
+    BG_EXECUTION = "123-0-1", BG_RESTART = "0", BG_SQLITE_RETRY_SECONDS = "0",
+    BG_EVENT_STAGE = fixture$tracking$stage, BG_EVENT_UNIT = utils::URLencode(fixture$tracking$unit_key)))
+  holder <- job_submission_connect(fixture$db)
+  on.exit(DBI::dbDisconnect(holder))
+  DBI::dbExecute(holder, "BEGIN IMMEDIATE")
+  tryCatch(expect_message(write_worker_status("991", "STARTED"), "saving fallback"),
+    finally = DBI::dbRollback(holder))
+  expect_length(list.files(directory), 1L)
+  write_worker_status("991", "EXIT", code = "7")
+  query <- "SELECT status, time_started, exit_code FROM main.job_tracking WHERE job_id='991'"
+  direct <- DBI::dbGetQuery(holder, query)
+  expect_identical(direct$status, "FAILED")
+  expect_true(is.na(direct$time_started))
+  expect_identical(reconcile_worker_receipts(fixture$db), 1L)
+  replayed <- DBI::dbGetQuery(holder, query)
+  expect_false(is.na(replayed$time_started))
+  expect_identical(replayed$status, "FAILED")
+  expect_equal(replayed$exit_code, 7L)
+  expect_identical(reconcile_worker_receipts(fixture$db), 0L)
+})
+
+test_that("sealed helpers persist manifests directly with an unusable inherited R_HOME", {
+  skip_on_os("windows")
+  skip_if(!nzchar(Sys.which("md5sum")))
+  fixture <- make_submission_fixture()
+  tracking <- fixture$tracking
+  contract <- allocate_job_contract(fixture$db, tracking)
+  payload <- file.path(fixture$root, "payload.sh")
+  output <- file.path(fixture$root, "outputs")
+  dir.create(output)
+  writeLines("synthetic", file.path(output, "image.nii"))
+  writeLines(c("#!/bin/bash", "set -eu", 'source "$pkg_dir/shell_functions"',
+    paste('bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db"',
+          '--status COMPLETED --output_dir', shQuote(output))), payload)
+  execution <- prepare_job_execution(contract, payload, "sbatch",
+    c(sqlite_db = fixture$db, upd_job_status_path = system.file("upd_job_status.R", package = "BrainGnomes")))
+  manifest <- write_job_manifest(contract, execution$script, "sbatch", "/fake/sbatch", "",
+    execution$environment, FALSE, NULL, "afterok", "fixture", tracking)
+  tracking$job_manifest_path <- manifest$path
+  tracking$job_manifest_checksum <- manifest$checksum
+  register_job_submission(fixture$db, contract, tracking)
+  set_job_submission_state(fixture$db, contract$contract_id, "SUBMITTING")
+  log <- system2("bash", shQuote(execution$script), stdout = TRUE, stderr = TRUE,
+    env = c("R_HOME=/missing", "RSCRIPT_BIN=", "SLURM_JOB_ID=992",
+            "SLURM_ARRAY_JOB_ID=", "SLURM_ARRAY_TASK_ID="))
+  expect_null(attr(log, "status"), info = paste(log, collapse = "\n"))
+  con <- tracking_db_connect(fixture$db)
+  on.exit(DBI::dbDisconnect(con))
+  row <- DBI::dbGetQuery(con, "SELECT * FROM main.job_tracking WHERE job_id='992'")
+  expect_identical(row$status, "COMPLETED")
+  expect_equal(row$exit_code, 0L)
+  expect_false(is.na(row$time_started))
+  expect_match(row$output_manifest, "image.nii", fixed = TRUE)
+  expect_false(dir.exists(execution$bootstrap_receipts))
 })

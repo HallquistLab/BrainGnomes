@@ -24,7 +24,7 @@ independent processes, and executable scheduler stand-ins:
 | Cancellation | Command success means a request, not terminal evidence. Immediate retries remain blocked while the allocation is active. |
 | Inspection | Mixed timestamp formats, accepted attempts missing bindings, active older attempts, unknown states, corrupt metadata, unreadable reports, and missing databases cannot silently imply readiness. |
 | Scheduler adapters | Array tasks and steps, held/running/failed/cancelled states, missing/expired accounting, command errors, shared Slurm owners, and TORQUE exit codes are represented explicitly. |
-| Cost boundaries | Preflight checks pending submissions and imports worker receipts. Terminated workers with missing exit receipts also require attempt-specific marker and derivative checks. SQLite query-plan checks prove pending scans use a covering index rather than completed BLOB history. Accounting batches and timeouts are tested. |
+| Cost boundaries | Preflight checks pending submissions and imports fallback and legacy worker events. Terminated workers with missing exit records also require attempt-specific marker and derivative checks. SQLite query-plan checks prove pending scans use a covering index rather than completed BLOB history. Accounting batches and timeouts are tested. |
 
 Scheduler stand-ins validate subprocess boundaries and arguments, not a site's
 Slurm/TORQUE installation, retention policy, permissions, or filesystem behavior.

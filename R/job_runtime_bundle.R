@@ -224,7 +224,6 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
   header <- leading_lines[grepl("^#(SBATCH|PBS)([[:space:]]|$)", leading_lines)]
   wrapper <- file.path(execution_dir, "worker.sh")
   receipts <- file.path(contract$directory, "receipts-v1")
-  dir.create(receipts)
   setup <- c(
     paste0("BG_ATTEMPT_ID=", shQuote(contract$contract_id)),
     paste0("export BG_EVENT_STAGE=", shQuote(utils::URLencode(value_or_default(contract$stage, "-")))),
@@ -270,6 +269,9 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     sh = 'bg_task_id=allocation'
   )
   lines <- c("#!/bin/bash", header, setup,
+    # The submitting shell may export an R_HOME mount absent on compute nodes.
+    # Use the bootstrap executable for helpers unless explicitly overridden.
+    paste0('if [[ -z "$RSCRIPT_BIN" ]]; then export RSCRIPT_BIN=', shQuote(rscript), '; fi'),
     job_id_line,
     'BG_WORKER_JOB_ID="$bg_job_id"; export BG_WORKER_JOB_ID',
     task_id_line,
@@ -280,11 +282,12 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     if (scheduler == "sbatch") 'BG_RESTART="${SLURM_RESTART_COUNT:-0}"',
     if (scheduler == "qsub") c(
       # PBS/TORQUE lacks a standard restart counter; claim a monotonic per-task
-      # sequence slot in the receipt spool so requeues survive cross-node clock skew.
-      'if [ -d "$BG_RECEIPT_DIR" ] && [ -w "$BG_RECEIPT_DIR" ]; then',
+      # sequence slot beside the contract so requeues survive cross-node clock skew.
+      'bg_sequence_dir="${BG_JOB_MANIFEST%/*}"',
+      'if [ -w "$bg_sequence_dir" ]; then',
       '  bg_seq=0',
-      '  while ! (set -C; : > "$BG_RECEIPT_DIR/.seq-${bg_task_id}-${bg_seq}") 2>/dev/null; do',
-      '    [ -e "$BG_RECEIPT_DIR/.seq-${bg_task_id}-${bg_seq}" ] || break',
+      '  while ! (set -C; : > "$bg_sequence_dir/.seq-${bg_task_id}-${bg_seq}") 2>/dev/null; do',
+      '    [ -e "$bg_sequence_dir/.seq-${bg_task_id}-${bg_seq}" ] || break',
       '    bg_seq=$((bg_seq + 1))',
       '    [ "$bg_seq" -lt 1000 ] || break',
       '  done',
@@ -295,11 +298,19 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     # Embed the reporter so even a damaged runtime can report bootstrap failure.
     readLines(file.path(runtime$directory, "worker_events.sh"), warn = FALSE),
     'bg_phase=BOOTSTRAP', 'bg_child=', 'bg_signal_name=-',
-    'bg_exit() { bg_code=$?; trap - EXIT; bg_event "$bg_phase" "$bg_code"; exit "$bg_code"; }',
+    'bg_exit() {',
+    '  bg_code=$?; trap - EXIT',
+    '  if [[ "$bg_phase" == BOOTSTRAP ]]; then',
+    '    bg_event BOOTSTRAP "$bg_code"',
+    '  elif [[ -n "$sqlite_db" ]]; then',
+    paste('   ', shQuote(rscript), '--vanilla', shQuote(bridge),
+          '"$bg_code" "$bg_signal_name" || bg_event EXIT "$bg_code"'),
+    '  fi',
+    '  exit "$bg_code"',
+    '}',
     'trap bg_exit EXIT',
     'bg_signal() { bg_signal_name=$1; [ -z "$bg_child" ] || kill -"$1" "$bg_child" 2>/dev/null || :; exit "$2"; }',
     "trap 'bg_signal TERM 143' TERM", "trap 'bg_signal INT 130' INT", "trap 'bg_signal HUP 129' HUP",
-    'bg_event BIND -',
     paste0('[ "$(md5sum ', shQuote(checksum_file), ' | cut -d " " -f 1)" = ',
            shQuote(expected_checksums), ' ] || exit 1'),
     paste0("(cd ", shQuote(runtime$directory), " && md5sum -c checksums.md5 >/dev/null) || exit 1"),
@@ -308,7 +319,7 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
            shQuote(expected_execution), ' ] || exit 1'),
     paste0("(cd ", shQuote(execution_dir), " && md5sum -c checksums.md5 >/dev/null) || exit 1"),
     paste(shQuote(rscript), "--vanilla", shQuote(bridge), "|| exit $?"),
-    'bg_phase=EXIT', 'bg_event STARTED -', paste(interpreter, shQuote(payload), '&'), 'bg_child=$!',
+    'bg_phase=EXIT', paste(interpreter, shQuote(payload), '&'), 'bg_child=$!',
     'wait "$bg_child"', 'exit $?')
   writeLines(lines, wrapper)
   seal_job_runtime_files(file.path(execution_dir, c(execution_files, "checksums.md5")))

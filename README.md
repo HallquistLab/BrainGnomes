@@ -306,15 +306,23 @@ and verifies those checksums. A missing or changed manifest or execution-driving
 file stops the job with a pointer to its receipt. These paths also appear in
 `inspect_project(scfg)$jobs` and the run provenance.
 
-New workers record allocation, start and exit events under each contract's
-`receipts-v1/` directory. Keep these directories with the tracking database.
-`inspect_project()` previews pending receipts. Operational preflight and
-`reconcile_project_jobs(scfg, dry_run = FALSE)` import them, including events
-written after the submitting process exited. Conflicting terminal receipts
-appear as `RECEIPT_CONFLICT` in the job's failure category. Older jobs can
-finish using their original tracking helpers. Before rolling back the
-submitting package, drain new-format workers and import their receipts with
-the matching reconciler.
+Workers bind the scheduler ID and record `STARTED` in one SQLite transaction
+before launching the payload. Status updates and the final exit code commit
+directly to SQLite, so readers can see them without a running controller.
+For a busy or locked database, each operation waits up to 250 ms for a lock.
+Between attempts the worker sleeps for a random duration from zero to 0.5
+seconds, doubling the upper bound to a maximum of four seconds. Each update
+has a retry budget of 40 seconds and at most 40 attempts. Set
+`BG_SQLITE_RETRY_SECONDS` to a smaller value to shorten the worker budget.
+
+If delivery fails or the runtime cannot start, the wrapper attempts to save
+the event under the job's `receipts-v1/` directory. Keep these fallback files
+with the database. Tracking failures do not change the payload's exit code.
+`inspect_project()` previews pending updates. Operational preflight and
+`reconcile_project_jobs(scfg, dry_run = FALSE)` import them, including receipts
+from earlier workers. Conflicting terminal events appear as `RECEIPT_CONFLICT`.
+If the process is killed before reporting or both storage paths fail, SQLite
+can lag until scheduler and output checks establish the outcome.
 
 ### Concurrent BIDS conversion and validation
 
@@ -380,7 +388,7 @@ It reads pending tracking metadata and batches accounting requests for relevant
 active jobs. Confirmed failures and cancellations are repaired and reported;
 active jobs and uncertain submissions block the request even with `force = TRUE`
 or existing completion markers. For a terminated worker with a missing exit
-receipt, recovery checks its sealed contract, attempt-specific completion
+record, recovery checks its sealed contract, attempt-specific completion
 marker and stage outputs. Dry runs report pending metadata without contacting
 the scheduler or repairing records. `doctor_project()` remains an optional,
 read-only review of configuration and the submission environment.

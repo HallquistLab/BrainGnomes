@@ -29,6 +29,8 @@ test_that("workers run behind a locked database and independent reconcilers conv
       "SLURM_JOB_ID=", numbers, " bash ", shQuote(scripts), " > worker-", numbers, ".log 2>&1; ",
       "echo $? > code-", numbers, ") &"),
     "touch start", "wait"), launcher)
+  # Keep the lock past the worker retry deadline to force the exceptional path.
+  withr::local_envvar(BG_SQLITE_RETRY_SECONDS = "0.3")
   holder <- job_submission_connect(db)
   DBI::dbExecute(holder, "BEGIN IMMEDIATE")
   tryCatch(expect_equal(system2("bash", shQuote(launcher)), 0L), finally = {
@@ -50,5 +52,5 @@ test_that("workers run behind a locked database and independent reconcilers conv
   expect_equal(rows$status, ifelse(numbers %% 2L == 1L, "FAILED", "COMPLETED"))
   expect_equal(rows$exit_code, numbers %% 2L * 7L)
   expect_true(all(file.exists(rows$runtime_receipt_path)))
-  expect_equal(DBI::dbGetQuery(con, "SELECT COUNT(*) AS n FROM worker_events")$n, 3L * count)
+  expect_equal(DBI::dbGetQuery(con, "SELECT COUNT(*) AS n FROM worker_events")$n, 2L * count)
 })

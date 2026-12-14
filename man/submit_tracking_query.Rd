@@ -4,7 +4,7 @@
 \alias{submit_tracking_query}
 \title{Internal helper function to submit a query to the tracking SQLite database}
 \usage{
-submit_tracking_query(str, sqlite_db, param = NULL)
+submit_tracking_query(str, sqlite_db, param = NULL, busy_timeout = 10)
 }
 \arguments{
 \item{str}{Character string SQLite query}
@@ -12,6 +12,8 @@ submit_tracking_query(str, sqlite_db, param = NULL)
 \item{sqlite_db}{Path to SQLite database used for tracking}
 
 \item{param}{List of parameters/arguments to be used in query}
+
+\item{busy_timeout}{Maximum SQLite lock wait per operation, in seconds.}
 }
 \description{
 Internal helper function to submit a query to the tracking SQLite database

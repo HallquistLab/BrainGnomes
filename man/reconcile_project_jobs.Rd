@@ -21,7 +21,7 @@ Other records have action \code{UNCHANGED}.
 }
 \description{
 Preview scheduler observations with the default \code{dry_run = TRUE}. With
-\code{dry_run = FALSE}, durable worker receipts and confirmed scheduler outcomes update
+\code{dry_run = FALSE}, pending fallback events and confirmed scheduler outcomes update
 active database rows. Missing accounting records and unavailable schedulers
 never authorize retries. Scheduler completion alone does not establish that
 required outputs or completion manifests are valid; these rows are returned

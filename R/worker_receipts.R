@@ -1,29 +1,47 @@
-#' Publish a status helper event beside the worker contract
-#' @param job_id Allocation whose status is reported (sentinels also report children).
-#' @param status Lifecycle status.
+#' Commit a worker transition and allocation binding together
+#' @param job_id Allocation being reported, including sentinel targets.
+#' @param status Lifecycle transition or wrapper exit.
 #' @param output_manifest Optional serialized output inventory.
-#' @param cascade Whether this failure blocks descendants.
-#' @return NULL invisibly. Reporting errors go to the job log.
+#' @param cascade Whether a failure blocks descendants.
+#' @param code Wrapper exit code, or a dash for a status helper.
+#' @param signal Terminating signal name, or a dash.
+#' @return NULL invisibly. Reporting errors never change the payload exit.
 #' @noRd
-write_worker_status <- function(job_id, status, output_manifest = NULL, cascade = FALSE) {
+write_worker_status <- function(job_id, status, output_manifest = NULL, cascade = FALSE,
+                                code = "-", signal = "-") {
+  db <- Sys.getenv("sqlite_db")
+  if (!nzchar(db)) return(invisible(NULL))
   directory <- Sys.getenv("BG_RECEIPT_DIR")
   tryCatch({
+    # Generate the identity and timestamp once, even if COMMIT is ambiguous.
     key <- uuid::UUIDgenerate()
-    manifest <- "-"
-    if (!is.null(output_manifest)) {
-      manifest <- paste0(key, ".json")
-      writeLines(output_manifest, file.path(directory, manifest))
-    }
+    manifest <- if (is.null(output_manifest)) "-" else paste0(key, ".json")
     fields <- c("1", Sys.getenv("BG_ATTEMPT_ID"), Sys.getenv("BG_WORKER_JOB_ID"),
       Sys.getenv("BG_TASK_ID"), Sys.getenv("BG_EXECUTION"), Sys.getenv("BG_RESTART"),
-      toupper(status), "-", format(Sys.time(), "%Y-%m-%dT%H:%M:%OS6Z", tz = "UTC"),
-      job_id, manifest, as.integer(cascade), "-", key,
+      toupper(status), code, format(Sys.time(), "%Y-%m-%dT%H:%M:%OS6Z", tz = "UTC"),
+      job_id, manifest, as.integer(cascade), signal, key,
       Sys.getenv("BG_EVENT_STAGE", "-"), Sys.getenv("BG_EVENT_UNIT", "-"))
-    if (length(fields) != 16L || any(grepl("[\t\r\n]", fields))) stop("Invalid receipt field")
-    tmp <- tempfile(".event-", tmpdir = directory)
-    writeLines(paste(fields, collapse = "\t"), tmp)
-    if (!file.rename(tmp, file.path(directory, paste0(key, ".tsv")))) stop("rename failed")
-  }, error = function(e) message("BrainGnomes receipt spool unavailable: ", conditionMessage(e)))
+    if (length(fields) != 16L || anyNA(fields) || any(grepl("[\t\r\n]", fields))) stop("Invalid worker event")
+    event <- decode_worker_event(fields, paste0("sqlite:", key), output_manifest)
+    timeout <- suppressWarnings(as.numeric(Sys.getenv("BG_SQLITE_RETRY_SECONDS", "40")))
+    if (!is.finite(timeout) || timeout < 0 || timeout > 40) timeout <- 40
+    tryCatch({
+      job_submission_transaction(db, function(con) {
+        import_worker_events(con, list(event))
+      }, timeout = timeout)
+    }, error = function(e) {
+      message("BrainGnomes SQLite status update failed for ", job_id, " (", status,
+              "), saving fallback: ", conditionMessage(e))
+      # Only failed deliveries need a file. Publish the event last so readers
+      # can never observe a reference to an incomplete manifest.
+      if (!nzchar(directory)) stop("Missing worker fallback directory")
+      dir.create(directory, mode = "0700", showWarnings = FALSE)
+      if (manifest != "-") writeLines(as.character(output_manifest), file.path(directory, manifest))
+      tmp <- tempfile(".event-", tmpdir = directory)
+      writeLines(paste(fields, collapse = "\t"), tmp)
+      if (!file.rename(tmp, file.path(directory, paste0(key, ".tsv")))) stop("rename failed")
+    })
+  }, error = function(e) message("BrainGnomes worker status unavailable: ", conditionMessage(e)))
   invisible(NULL)
 }
 
@@ -43,17 +61,23 @@ pending_worker_events <- function(con, unit_key = NULL) {
     DBI::dbGetQuery(con, paste(query, "AND unit_key = ?"), params = list(unit_key))
   }
   if (!nrow(attempts)) return(list())
+  # Healthy workers create no status files. Avoid scanning SQLite event
+  # history on every inspection when there is nothing to replay.
+  dirs <- file.path(dirname(attempts$manifest_path), "receipts-v1")
+  has_files <- dir.exists(dirs)
+  unbound <- attempts$submission_state %in% c("SUBMITTING", "UNKNOWN")
+  if (!any(has_files | unbound)) return(list())
   imported <- if (DBI::dbExistsTable(con, "worker_events")) {
-    DBI::dbGetQuery(con, "SELECT path FROM worker_events")$path
+    DBI::dbGetQuery(con, "SELECT path FROM worker_events WHERE path NOT LIKE 'sqlite:%'")$path
   } else character()
   if (DBI::dbExistsTable(con, "worker_event_paths")) {
     imported <- unique(c(imported, DBI::dbGetQuery(con, "SELECT path FROM worker_event_paths")$path))
   }
   events <- list()
   errors <- character()
-  for (i in seq_len(nrow(attempts))) {
-    directory <- file.path(dirname(attempts$manifest_path[i]), "receipts-v1")
-    if (attempts$submission_state[i] %in% c("SUBMITTING", "UNKNOWN")) {
+  for (i in which(has_files | unbound)) {
+    directory <- dirs[i]
+    if (unbound[i]) {
       path <- file.path(dirname(directory), "submission-ack.json")
       if (file.exists(path) && !(path %in% imported)) {
         ack_event <- tryCatch({
@@ -82,7 +106,7 @@ pending_worker_events <- function(con, unit_key = NULL) {
         if (!is.null(ack_event)) events[[length(events) + 1L]] <- ack_event
       }
     }
-    if (!dir.exists(directory)) next
+    if (!has_files[i]) next
     if (file.access(directory, 5) != 0L) {
       errors <- c(errors, paste("Cannot read worker receipt directory:", directory))
       next
@@ -111,17 +135,28 @@ read_worker_event <- function(path, attempt) {
   }
   line <- readLines(path, warn = FALSE)
   f <- if (length(line) == 1L) strsplit(line, "\t", fixed = TRUE)[[1L]] else character()
+  decode_worker_event(f, path, attempt = attempt)
+}
+
+#' Normalize a worker transition for direct delivery or fallback replay
+#' @param f Versioned status fields.
+#' @param path Stable event source identifier or fallback file.
+#' @param output_manifest In-memory inventory for a direct update.
+#' @param attempt Registered metadata for a file read from disk.
+#' @return Named fields matching the SQLite event table.
+#' @noRd
+decode_worker_event <- function(f, path, output_manifest = NULL, attempt = NULL) {
   if (length(f) %in% c(14L, 16L) && nzchar(f[1]) && f[1] != "1") {
     stop("Unsupported worker receipt schema version: ", path, call. = FALSE)
   }
   # Earlier bundles identify the work unit through the attempt alone.
-  if (length(f) == 16L &&
+  if (!is.null(attempt) && length(f) == 16L &&
       (!identical(f[15L], utils::URLencode(value_or_default(attempt$stage, "-"))) ||
        !identical(f[16L], utils::URLencode(value_or_default(attempt$unit_key, "-"))))) {
     stop("Receipt work unit differs from its contract: ", path, call. = FALSE)
   }
   if (!length(f) %in% c(14L, 16L) || any(!nzchar(f)) || f[1] != "1" ||
-      f[2] != attempt$contract_id || !grepl("^[0-9]+$", f[6]) ||
+      (!is.null(attempt) && f[2] != attempt$contract_id) || !grepl("^[0-9]+$", f[6]) ||
       !f[7] %in% c("BIND","STARTED","EXIT","BOOTSTRAP","FAILED","FAILED_BY_EXT",
                     "CANCELLED","COMPLETED","QUEUED") ||
       (f[7] %in% c("BOOTSTRAP","EXIT") && !grepl("^[0-9]+$", f[8])) ||
@@ -137,15 +172,15 @@ read_worker_event <- function(path, attempt) {
       !identical(parse_job_submission_id(target, "qsub"), target)) {
     stop("Malformed worker receipt allocation: ", path, call. = FALSE)
   }
-  manifest <- NA_character_
-  if (f[11] != "-") {
+  manifest <- if (is.null(output_manifest)) NA_character_ else as.character(output_manifest)
+  if (!is.null(attempt) && f[11] != "-") {
     manifest_path <- file.path(dirname(path), f[11])
     if (file.access(manifest_path, 4) != 0L) {
       stop("Cannot read receipt manifest: ", manifest_path, call. = FALSE)
     }
     manifest <- paste(readLines(manifest_path, warn = FALSE), collapse = "\n")
   }
-  if (!is.na(manifest) && !jsonlite::validate(manifest)) stop("Invalid receipt manifest: ", path, call. = FALSE)
+  if (length(manifest) != 1L || (!is.na(manifest) && !jsonlite::validate(manifest))) stop("Invalid receipt manifest: ", path, call. = FALSE)
   list(path = path, contract = f[2], job = job, task = f[4],
     instance = f[5], restart = as.integer(f[6]), kind = f[7], code = as.integer(if (f[8] == "-") NA else f[8]),
     stamp = f[9], target = target, manifest = manifest, cascade = as.integer(f[12]), signal = f[13], event_id = paste(f[2], f[14], sep = "/"))
@@ -287,8 +322,10 @@ import_worker_events <- function(con, events) {
       matches <- nrow(stored) == 1L && all(vapply(fields,
         function(field) identical(stored[[field]], e[[field]]), logical(1)))
       if (!matches) stop("Conflicting worker event identity: ", e$path)
-      DBI::dbExecute(con, "INSERT OR IGNORE INTO worker_event_paths (path, event_id) VALUES (?, ?)",
-        params = list(e$path, e$event_id))
+      if (stored$path != e$path) {
+        DBI::dbExecute(con, "INSERT OR IGNORE INTO worker_event_paths (path, event_id) VALUES (?, ?)",
+          params = list(e$path, e$event_id))
+      }
     }
   }
   targets <- vapply(events, "[[", "", "target")

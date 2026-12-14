@@ -1,15 +1,16 @@
 #' Open a tracking database without silently creating a worker-side database
 #' @param sqlite_db Existing tracking database path.
+#' @param busy_timeout SQLite lock wait in seconds per operation.
 #' @return An SQLite connection with a bounded busy timeout.
 #' @noRd
-job_submission_connect <- function(sqlite_db) {
+job_submission_connect <- function(sqlite_db, busy_timeout = 10) {
   if (!is.character(sqlite_db) || length(sqlite_db) != 1L ||
       is.na(sqlite_db) || !file.exists(sqlite_db)) {
     stop("Submission tracking database is missing: ", sqlite_db, call. = FALSE)
   }
   # Use durable rollback-journal commits. Never enable cross-host WAL on a
   # shared filesystem, and do not inherit RSQLite's synchronous=off default.
-  tracking_db_connect(sqlite_db, read_only = FALSE)
+  tracking_db_connect(sqlite_db, read_only = FALSE, busy_timeout = busy_timeout)
 }
 
 #' Parse a unique scheduler acknowledgement without mistaking diagnostics for IDs
@@ -54,40 +55,52 @@ is_confirmed_submission_rejection <- function(scheduler, exit_code, job_id, stde
 #' Serialize an attempt transition and its tracking-row changes
 #' @param sqlite_db Existing tracking database path.
 #' @param action Function accepting the transaction connection.
+#' @param timeout Budget in seconds for retries across the entire transaction.
 #' @return The action result, after commit.
 #' @noRd
-job_submission_transaction <- function(sqlite_db, action) {
-  retry_sqlite_busy(function() job_submission_transaction_once(sqlite_db, action))
+job_submission_transaction <- function(sqlite_db, action, timeout = 40) {
+  deadline <- proc.time()[["elapsed"]] + timeout
+  retry_sqlite_busy(function() {
+    remaining <- max(0, deadline - proc.time()[["elapsed"]])
+    job_submission_transaction_once(sqlite_db, action, busy_timeout = min(0.25, remaining))
+  }, timeout = timeout)
 }
 
 #' Retry an idempotent operation or a rolled-back transaction after SQLite contention
 #' @param action Zero-argument database operation.
-#' @return Operation result, or its final error.
+#' @param timeout Elapsed time budget for starting further attempts, in seconds.
+#' @return Operation result, or its original error.
 #' @noRd
-retry_sqlite_busy <- function(action) {
-  for (attempt in 1:4) {
-    result <- tryCatch(list(value = action()),
-      error = function(e) {
-        if (!grepl("database (table |schema )?is (locked|busy)", conditionMessage(e), ignore.case = TRUE) ||
-            attempt == 4L) stop(e)
-        message("SQLite busy on attempt ", attempt, ", retrying transaction")
-        NULL
-      })
-    if (!is.null(result)) {
-      if (attempt > 1L) message("SQLite transaction committed on attempt ", attempt)
+retry_sqlite_busy <- function(action, timeout = 40) {
+  deadline <- proc.time()[["elapsed"]] + timeout
+  for (attempt in seq_len(40L)) {
+    result <- tryCatch(list(value = action()), error = identity)
+    if (!inherits(result, "error")) {
+      if (attempt > 1L) message("SQLite operation succeeded on attempt ", attempt)
       return(result$value)
     }
-    Sys.sleep(stats::runif(1, 0.05, 0.15) * 2^(attempt - 1L))
+    if (!grepl("database (table |schema )?is (locked|busy)|SQLITE_(BUSY|LOCKED)",
+               conditionMessage(result), ignore.case = TRUE)) stop(result)
+    # Full jitter spreads simultaneous workers out. Each transaction has
+    # already released its connection and any locks before we sleep.
+    delay <- stats::runif(1L, 0, min(4, 0.5 * 2^(attempt - 1L)))
+    if (attempt == 40L || proc.time()[["elapsed"]] + delay >= deadline) break
+    message(sprintf("SQLite busy on attempt %d, retrying in %.3f s", attempt, delay))
+    Sys.sleep(delay)
+    if (proc.time()[["elapsed"]] >= deadline) break
   }
+  message("SQLite busy retry budget exhausted after ", attempt, " attempt(s)")
+  stop(result)
 }
 
 #' Execute one durable submission transaction
 #' @param sqlite_db Database path.
 #' @param action Transaction callback.
+#' @param busy_timeout Maximum SQLite lock wait per operation, in seconds.
 #' @return Callback result after commit.
 #' @noRd
-job_submission_transaction_once <- function(sqlite_db, action) {
-  con <- job_submission_connect(sqlite_db)
+job_submission_transaction_once <- function(sqlite_db, action, busy_timeout) {
+  con <- job_submission_connect(sqlite_db, busy_timeout)
   committed <- FALSE
   on.exit({
     if (!committed) try(DBI::dbRollback(con), silent = TRUE)
@@ -126,6 +139,8 @@ ensure_job_submission_schema <- function(sqlite_db) {
     "CREATE INDEX IF NOT EXISTS job_submission_state_binding",
     "ON job_submission_attempts (submission_state, contract_id, scheduler_job_id)"
   ))
+  # Prepare event storage before dispatch so workers never need to migrate it.
+  prepare_worker_event_tables(con, FALSE)
   invisible(NULL)
 }
 
@@ -368,6 +383,8 @@ bind_submission_row <- function(con, contract_id, job_id) {
   if (nrow(existing) && (is.na(existing$contract_id[[1L]]) || existing$contract_id[[1L]] != contract_id)) {
     stop("Scheduler job ID belongs to another tracking attempt: ", job_id, call. = FALSE)
   }
+  if (nrow(existing) && identical(record$submission_state, "ACCEPTED") &&
+      identical(record$scheduler_job_id, job_id)) return(job_id)
   if (!nrow(existing)) {
     metadata <- jsonlite::fromJSON(record$tracking_metadata[[1L]], simplifyVector = FALSE)
     metadata$parent_id <- NULL

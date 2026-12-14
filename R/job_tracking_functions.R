@@ -54,10 +54,11 @@ format_tracking_db_error <- function(sqlite_db = NULL, operation = "tracking DB 
 #' @param str Character string SQLite query
 #' @param sqlite_db Path to SQLite database used for tracking
 #' @param param List of parameters/arguments to be used in query
+#' @param busy_timeout Maximum SQLite lock wait per operation, in seconds.
 #' @importFrom DBI dbExistsTable
 #'
 #' @keywords internal
-submit_tracking_query = function(str, sqlite_db, param = NULL) {
+submit_tracking_query = function(str, sqlite_db, param = NULL, busy_timeout = 10) {
   # previously called submit_sqlite()
   checkmate::assert_string(str)
   if (!checkmate::test_string(sqlite_db)) {
@@ -68,7 +69,7 @@ submit_tracking_query = function(str, sqlite_db, param = NULL) {
   table_exists <- tryCatch({
     con <- dbConnect(RSQLite::SQLite(), sqlite_db, synchronous = NULL) # establish connection
     on.exit(try(dbDisconnect(con), silent = TRUE), add = TRUE)
-    sqliteSetBusyHandler(con, 10 * 1000) # busy_timeout of 10 seconds
+    sqliteSetBusyHandler(con, as.integer(busy_timeout * 1000))
     dbExistsTable(con, "job_tracking")
   }, error = function(e) {
     stop(format_tracking_db_error(sqlite_db, operation = "checking tracking table", err = e), call. = FALSE)
@@ -82,7 +83,7 @@ submit_tracking_query = function(str, sqlite_db, param = NULL) {
     })
   } else {
     tryCatch({
-      ensure_tracking_db_schema(sqlite_db)
+      ensure_tracking_db_schema(sqlite_db, busy_timeout = busy_timeout)
     }, error = function(e) {
       stop(format_tracking_db_error(sqlite_db, operation = "ensure_tracking_db_schema", err = e), call. = FALSE)
     })
@@ -90,21 +91,21 @@ submit_tracking_query = function(str, sqlite_db, param = NULL) {
   
   # open sqlite connection and execute query
   tryCatch({
-    submit_sqlite_query(str = str, sqlite_db = sqlite_db, param = param)
+    submit_sqlite_query(str = str, sqlite_db = sqlite_db, param = param, busy_timeout = busy_timeout)
   }, error = function(e) {
     stop(format_tracking_db_error(sqlite_db, operation = "submit_tracking_query dbExecute", err = e), call. = FALSE)
   })
   
 }
 
-ensure_tracking_db_schema <- function(sqlite_db) {
+ensure_tracking_db_schema <- function(sqlite_db, busy_timeout = 10) {
   con <- tryCatch({
     dbConnect(RSQLite::SQLite(), sqlite_db, synchronous = NULL)
   }, error = function(e) {
     stop(format_tracking_db_error(sqlite_db, operation = "ensure_tracking_db_schema connect", err = e), call. = FALSE)
   })
   on.exit(try(dbDisconnect(con), silent = TRUE), add = TRUE)
-  sqliteSetBusyHandler(con, 10 * 1000) # busy_timeout of 10 seconds
+  sqliteSetBusyHandler(con, as.integer(busy_timeout * 1000))
   cols <- tryCatch({
     dbGetQuery(con, "PRAGMA table_info(job_tracking)")
   }, error = function(e) {
@@ -571,11 +572,9 @@ update_tracked_job_status <- function(sqlite_db = NULL, job_id = NULL, status,
     update_sql <- glue("UPDATE job_tracking SET status = ?, {time_field} = COALESCE({time_field}, ?) WHERE job_id = ? AND {allowed}")
   }
   rows_updated <- tryCatch({
-    submit_tracking_query(
-      str = update_sql,
-      sqlite_db = sqlite_db, 
-      param = update_params
-    )
+    retry_sqlite_busy(function() submit_tracking_query(
+      str = update_sql, sqlite_db = sqlite_db, param = update_params, busy_timeout = 0.25
+    ))
   }, error = function(e) {
     message <- format_tracking_db_error(sqlite_db, operation = "update_tracked_job_status", err = e)
     if (strict) stop(message, call. = FALSE)
@@ -611,7 +610,7 @@ update_tracked_job_status <- function(sqlite_db = NULL, job_id = NULL, status,
   }
   
   if (cascade) {
-    tryCatch(cascade_tracked_job_failure(sqlite_db, job_id, exclude), error = function(error) {
+    tryCatch(retry_sqlite_busy(function() cascade_tracked_job_failure(sqlite_db, job_id, exclude)), error = function(error) {
       message <- format_tracking_db_error(sqlite_db, "cascading dependency failure", error)
       if (strict) stop(message, call. = FALSE)
       warning(message, call. = FALSE)

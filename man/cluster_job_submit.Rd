@@ -92,8 +92,9 @@ SQLite's additive \code{job_submission_attempts} table records the UUID
 before scheduler invocation. Either the submitter or an early worker can
 bind the scheduler ID without resetting worker state. Unconfirmed outcomes
 remain visible in \code{inspect_project()$submissions}; absence from a queue
-alone is not sufficient evidence to retry. Bootstrap failure receipts are
-retained when database reporting fails, but are not automatically replayed.
+alone is not sufficient evidence to retry. Workers update SQLite directly,
+retrying lock contention with randomized exponential backoff. Reconciliation
+imports saved updates after delivery or bootstrap failures.
 }
 \examples{
 \dontrun{
