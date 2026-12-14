@@ -327,6 +327,9 @@ test_that("scheduler submission distinguishes a private conversion from an in-pl
   })
   expect_identical(is_step_complete(scfg, "01", step_name = "bids_conversion")$verification_source,
     "awaiting_publication")
+  scfg_no_logs <- list(metadata = list(sqlite_db = db, bids_directory = root))
+  expect_identical(is_step_complete(scfg_no_logs, "01", step_name = "bids_conversion")$verification_source,
+    "awaiting_publication")
   scfg$bids_conversion <- list(cohort_publication = TRUE)
   execution <- list(scope_deferred = FALSE, force = FALSE,
     subjects = data.frame(sub_id = "01", ses_id = NA_character_, dicom_sub_dir = root))

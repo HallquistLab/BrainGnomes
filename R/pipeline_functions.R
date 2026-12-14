@@ -417,7 +417,7 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
           result$verification_source <- "db_status_failed"
           return(result)
         }
-        publication <- if (file.exists(complete_file)) tryCatch(jsonlite::read_json(complete_file),
+        publication <- if (checkmate::test_file_exists(complete_file)) tryCatch(jsonlite::read_json(complete_file),
           error = function(e) NULL)
         if (!identical(result$db_status, "COMPLETED") || !is.list(publication) ||
             !identical(publication$attempt, db_record$contract_id) ||
