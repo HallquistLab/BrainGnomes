@@ -360,11 +360,45 @@ def assemble_participant(rows, root, trial, overwrite):
     return shared, markers
 
 
+def detach_for_legacy_write(root, marker):
+    """Under the shell's exclusive lock, isolate in-place HeuDiConv writes."""
+    # Only pay this cost on the first legacy conversion after publication.
+    # Keep the marker on failure so a retry finishes any remaining files.
+    def detach(tree):
+        for path in tree.iterdir():
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                detach(path)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                with tempfile.NamedTemporaryFile(dir=marker.parent, delete=False) as out:
+                    temp = Path(out.name)
+                try:
+                    shutil.copy2(path, temp)
+                    os.replace(temp, path)
+                finally:
+                    temp.unlink(missing_ok=True)
+
+    detach(root)
+    marker.unlink()
+
+
+def reclaim_backup(backup):
+    """Leave an already committed publication usable if cleanup fails."""
+    try:
+        if backup.exists():
+            shutil.rmtree(backup)
+    except OSError as exc:
+        print(f"Warning: could not reclaim publication backup {backup}: {exc}", file=sys.stderr)
+
+
 def finish(root, journal):
     """Replay an interrupted publication under the canonical root's exclusive lock."""
     record = json.loads(journal.read_text())
     work = Path(record["work"])
     backup = work / "backup"
+    # Mark even ungated publications, which can share files with reusable stages.
+    # Create this before the first swap, including on journal replay.
+    (journal.parent / "linked-files").touch()
     backup.mkdir(exist_ok=True)
     for name in record["changes"]:
         replacement = work / "publish" / name
@@ -388,8 +422,7 @@ def finish(root, journal):
     journal.unlink()
     # Reclaim replaced backup trees once the swap is durable and the journal is
     # cleared. Any earlier generation views retain their own hard links.
-    if backup.exists():
-        shutil.rmtree(backup)
+    reclaim_backup(backup)
 
 
 def publish(plan, run):
@@ -413,6 +446,7 @@ def publish(plan, run):
         if current.exists():
             result = json.loads(current.read_text())
             if (Path(result["work"]) / "published.json").exists():
+                reclaim_backup(Path(result["work"]) / "backup")
                 put_json(run / "publication.json", result)
                 return
         work = Path(tempfile.mkdtemp(prefix="build-", dir=workbase))
@@ -467,7 +501,7 @@ def publish(plan, run):
         # Build the immutable generation view with same-filesystem hard links
         # (zero byte copies) and omit .heudiconv caches and root validation markers
         # that downstream BIDS readers never consume. External writers must
-        # coordinate on the canonical BIDS root or use a separate root.
+        # lock the root and replace files by rename or use a separate root.
         skip_view = {".bids_validation_complete", ".bids_validation_fail", ".heudiconv"}
         for item in root.iterdir() if plan.get("gated", True) else ():
             if item.name not in skip_view and not (changes / item.name).exists():
@@ -489,10 +523,13 @@ def publish(plan, run):
 if __name__ == "__main__":
     if sys.argv[1] == "prepare":
         prepare(Path(sys.argv[2]), Path(sys.argv[3]).resolve(strict=True), *sys.argv[4:])
+    elif sys.argv[1] == "detach":
+        root = Path(sys.argv[2]).resolve(strict=True)
+        detach_for_legacy_write(root, root.parent / ("." + root.name + ".braingnomes") / "linked-files")
     elif sys.argv[1] == "ready":
         ready(Path(sys.argv[2]), *sys.argv[3:])
     elif sys.argv[1] == "publish":
         plan_file = Path(sys.argv[2])
         publish(json.loads(plan_file.read_text()), plan_file.parent)
     else:
-        raise SystemExit("Expected ready or publish")
+        raise SystemExit("Expected prepare, detach, ready or publish")

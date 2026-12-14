@@ -65,8 +65,21 @@ test_that("publication preserves sessions, freezes readers and quarantines faile
   expect_true(file.exists(file.path(root, "sub-A", "ses-one", "test.nii")))
   expect_false(file.exists(journal))
 
+  # Legacy HeuDiConv can update both participant data and shared metadata
+  # in place. Its exclusive lock must isolate the old view and reusable stage.
+  helper <- system.file("shell_functions", package = "BrainGnomes")
+  lock <- 'source "$1"; pkg_dir=$(dirname "$1"); bg_bids_lock "$2" exclusive'
+  expect_equal(system2("bash", shQuote(c("-c", lock, "test", helper, root))), 0)
+  expect_false(file.exists(file.path(dirname(journal), "linked-files")))
+  converted <- file.path("sub-A", "ses-one", "test.nii")
+  writeLines("legacy", file.path(root, converted))
+  expect_identical(readLines(file.path(report$dataset, converted)), "new")
+  expect_identical(readLines(file.path(units[[1]]$stage, "dataset", converted)), "new")
+
   # A conflicting shared file must fail before the canonical tree is touched.
   writeLines(c("participant_id\tage", "sub-A\t44"), file.path(root, "participants.tsv"))
+  expect_true("sub-A\t30" %in% readLines(file.path(report$dataset, "participants.tsv")))
+  writeLines("new", file.path(root, converted))
   plan$generation <- "next-run"
   jsonlite::write_json(plan, input, auto_unbox = TRUE)
   failure <- suppressWarnings(system2("python3", c(tool, "publish", input), stderr = TRUE, stdout = TRUE))
