@@ -565,10 +565,29 @@ record_run_provenance <- function(scfg, run_id, execution, debug = FALSE,
     ),
     software = run_software_identity(),
     host = run_host_identity(),
-    scheduler = list(
-      configured = scfg$compute_environment$scheduler,
-      executable = artifacts$path[artifacts$role == "scheduler_executable"]
-    ),
+    scheduler = {
+      sched_family <- tryCatch(
+        normalize_scheduler_family(scfg$compute_environment$scheduler),
+        error = function(e) NULL
+      )
+      proj_args_raw <- validate_char(scfg$compute_environment$scheduler_args, empty_value = character())
+      env_raw <- if (!is.null(sched_family) && sched_family %in% c("slurm", "torque")) {
+        read_scheduler_env_defaults(scheduler = sched_family)$raw
+      } else {
+        character()
+      }
+      env_redacted <- if (length(env_raw) > 0L) {
+        stats::setNames(redact_scheduler_values(unname(env_raw)), names(env_raw))
+      } else {
+        character()
+      }
+      list(
+        configured = scfg$compute_environment$scheduler,
+        executable = artifacts$path[artifacts$role == "scheduler_executable"],
+        project_args = I(as.character(redact_scheduler_values(proj_args_raw))),
+        environment_defaults = as.list(env_redacted)
+      )
+    },
     artifacts = artifacts,
     files = list(
       provenance = normalizePath(
@@ -732,6 +751,25 @@ update_run_provenance_submission <- function(scfg, run_id,
       subjects_file, winslash = "/", mustWork = TRUE
     )
   }
+  submitted_commands <- list()
+  if (nrow(tracked_jobs) > 0L && "job_manifest_path" %in% names(tracked_jobs)) {
+    for (idx in seq_len(nrow(tracked_jobs))) {
+      mpath <- tracked_jobs$job_manifest_path[[idx]]
+      if (!checkmate::test_string(mpath) || !file.exists(mpath)) next
+      m <- tryCatch(jsonlite::read_json(mpath, simplifyVector = TRUE), error = function(e) NULL)
+      if (!is.list(m)) next
+      submitted_commands[[length(submitted_commands) + 1L]] <- list(
+        contract_id = m$contract_id,
+        job_id = as.character(tracked_jobs$job_id[[idx]]),
+        stage = m$logical_work_unit$stage,
+        stream = m$logical_work_unit$stream,
+        role = m$logical_work_unit$role,
+        scheduler = m$scheduler$configured,
+        argument_vector = I(as.character(unlist(m$scheduler$argument_vector, use.names = FALSE))),
+        command = m$execution$rendered_submission_command
+      )
+    }
+  }
   record$state <- "submitted"
   record$submission <- list(
     updated_at = run_provenance_timestamp(),
@@ -740,7 +778,8 @@ update_run_provenance_submission <- function(scfg, run_id,
     )),
     deferred_subject_submission = isTRUE(deferred) ||
       isTRUE(record$execution$scope_deferred),
-    tracked_jobs = tracked_jobs
+    tracked_jobs = tracked_jobs,
+    submitted_commands = submitted_commands
   )
   write_json_atomic(record, file)
 }

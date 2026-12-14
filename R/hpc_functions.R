@@ -103,9 +103,6 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
 
   if (scheduler %in% c("torque", "qsub")) {
     scheduler <- "qsub" # simpler internal tracking
-    if (isTRUE(export_all)) {
-      sched_args <- c("-V", sched_args)
-    } # directive to export all environment variables to script
   } else if (scheduler %in% c("slurm", "sbatch")) {
     scheduler <- "sbatch"
     if (isTRUE(export_all)) {
@@ -119,9 +116,20 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
     sched_args <- NULL # not relevant
   }
 
-  # Scheduler arguments are just pasted together with spaces.
-  # Thus, arguments like '--mem=5g' and '-n 12' are not handled differently
-  if (!is.null(sched_args)) { sched_args <- paste(sched_args, collapse=" ") }
+  # Normalize, validate, and deduplicate scheduler arguments once before submission
+  if (scheduler %in% c("sbatch", "qsub")) {
+    norm_sched <- normalize_submission_sched_args(
+      sched_args = sched_args,
+      scheduler = scheduler,
+      export_all = export_all
+    )
+    scheduler_arg_vector <- norm_sched$args
+    sched_args <- norm_sched$command_string
+    conflicting_env_vars <- norm_sched$conflicting_env_vars
+  } else {
+    scheduler_arg_vector <- character()
+    conflicting_env_vars <- character()
+  }
 
   if (is.null(tracking_args$unit_key) &&
       (checkmate::test_string(tracking_args$job_name) || checkmate::test_string(tracking_args$stage))) {
@@ -197,6 +205,14 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
     })
   }
 
+  paste_raw_args <- function(str_vec) {
+    nms <- names(str_vec)
+    stopifnot(!is.null(nms))
+    vapply(seq_along(str_vec), function(x) {
+      if (is.na(str_vec[x])) nms[x] else paste0(nms[x], "=", str_vec[x])
+    }, character(1))
+  }
+
   #pass through environment variables
   if (!is.null(tracking_sqlite_db)) {
     env_variables["sqlite_db"] <- tracking_sqlite_db
@@ -206,26 +222,37 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
   assert_absolute_scheduler_paths(env_variables, tracking_sqlite_db)
   contract_env_variables <- env_variables
   if (!is.null(env_variables)) {
+    raw_env_pairs <- paste_raw_args(env_variables)
     env_variables <- paste_args(env_variables) #convert to appropriate name-value pairs
     if (scheduler == "qsub") {
       env_variables <- paste("-v", paste(env_variables, collapse=","))
+      scheduler_arg_vector <- c(scheduler_arg_vector, "-v", paste(raw_env_pairs, collapse = ","))
     } else if (scheduler == "sbatch") {
       env_variables <- paste0("--export=", paste(env_variables, collapse=","))
+      scheduler_arg_vector <- c(scheduler_arg_vector, paste0("--export=", paste(raw_env_pairs, collapse = ",")))
     } else if (scheduler == "sh") {
       env_variables <- paste(sapply(env_variables, function(x) {
         ifelse(grepl("=", x, fixed = TRUE), x, paste0(x, "=\"$", x, "\""))
       }), collapse = " ")
     }
 
-    sched_args <- paste(sched_args, env_variables)
+    if (scheduler %in% c("qsub", "sbatch")) {
+      sched_args <- trimws(paste(c(if (checkmate::test_string(sched_args, min.chars = 1L)) sched_args, env_variables), collapse = " "))
+    } else {
+      sched_args <- paste(sched_args, env_variables)
+    }
   }
 
   if (!is.null(wait_jobs)) {
     jcomb <- paste(wait_jobs, collapse = ":") # multiple jobs are separated by colons
     if (scheduler == "qsub") {
-      sched_args <- paste0(sched_args, " -W depend=", wait_signal, ":", jcomb)
+      dep_flag <- paste0("-W depend=", wait_signal, ":", jcomb)
+      sched_args <- trimws(paste(c(if (checkmate::test_string(sched_args, min.chars = 1L)) sched_args, dep_flag), collapse = " "))
+      scheduler_arg_vector <- c(scheduler_arg_vector, "-W", paste0("depend=", wait_signal, ":", jcomb))
     } else if (scheduler == "sbatch") {
-      sched_args <- paste0(sched_args, " --dependency=", wait_signal, ":", jcomb)
+      dep_flag <- paste0("--dependency=", wait_signal, ":", jcomb)
+      sched_args <- trimws(paste(c(if (checkmate::test_string(sched_args, min.chars = 1L)) sched_args, dep_flag), collapse = " "))
+      scheduler_arg_vector <- c(scheduler_arg_vector, dep_flag)
     }
   }
 
@@ -255,13 +282,16 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
     # for direct execution, need to pass environment variables by prepending
     cmd <- paste(env_variables, run_part)
   } else if (script_exists) {
-    cmd <- paste(scheduler, sched_args, script)
+    cmd <- trimws(paste(scheduler, sched_args, shell_quote_scheduler_token(script)))
+    scheduler_arg_vector <- c(scheduler_arg_vector, script)
   } else if (scheduler == "sbatch") {
-    cmd <- paste(scheduler, sched_args, paste0("--wrap=", shQuote(script)))
+    cmd <- trimws(paste(scheduler, sched_args, paste0("--wrap=", shQuote(script))))
+    scheduler_arg_vector <- c(scheduler_arg_vector, paste0("--wrap=", script))
   } else if (scheduler == "qsub") {
-    cmd <- paste("echo", shQuote(script), "|", scheduler, sched_args)
+    cmd <- trimws(paste("echo", shQuote(script), "|", scheduler, sched_args))
   } else {
-    cmd <- paste(scheduler, sched_args, script)
+    cmd <- trimws(paste(scheduler, sched_args, script))
+    scheduler_arg_vector <- c(scheduler_arg_vector, script)
   }
 
   if (!is.null(contract)) {
@@ -271,6 +301,7 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
       scheduler = scheduler,
       scheduler_executable = unname(Sys.which(scheduler)),
       scheduler_args = sched_args,
+      scheduler_arg_vector = scheduler_arg_vector,
       env_variables = contract_env_variables,
       export_all = export_all,
       wait_jobs = wait_jobs,
@@ -305,8 +336,17 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
   if (!is.null(contract)) set_job_submission_state(tracking_sqlite_db, contract$contract_id, "SUBMITTING")
   # The attempt is durable before entering the scheduler. If process launch or
   # acknowledgement fails, record uncertainty and never automatically resubmit.
+  # Temporarily clear scheduler environment defaults that conflict with resolved
+  # CLI arguments (for example SBATCH_PARTITION or SBATCH_MEM_PER_CPU) so explicit
+  # configuration predictably wins at scheduler invocation.
+  saved_conflict_env <- if (length(conflicting_env_vars) > 0L) {
+    Sys.getenv(conflicting_env_vars, unset = NA_character_, names = TRUE)
+  } else {
+    character()
+  }
   submission_error <- NULL
   tryCatch({
+    if (length(conflicting_env_vars) > 0L) Sys.unsetenv(conflicting_env_vars)
   if (scheduler == "sh") {
     if (isTRUE(echo)) cat(cmd, "\n") # echo command to terminal
     # submit the job script and return the jobid by forking to background and returning PID
@@ -316,23 +356,28 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
   } else {
     if (script_exists) {
       if (isTRUE(echo)) cat(cmd, "\n")
-      jobres <- system2(scheduler, args = paste(sched_args, shQuote(script)), stdout = sub_stdout, stderr = sub_stderr)
+      jobres <- system2(scheduler, args = trimws(paste(sched_args, shQuote(script))), stdout = sub_stdout, stderr = sub_stderr)
     } else if (scheduler == "sbatch") {
       # one-liner command to sbatch using --wrap
       if (isTRUE(echo)) cat(cmd, "\n")
-      jobres <- system2(scheduler, args = paste0(sched_args, " --wrap=", shQuote(script)), stdout = sub_stdout, stderr = sub_stderr)
+      jobres <- system2(scheduler, args = trimws(paste(sched_args, paste0("--wrap=", shQuote(script)))), stdout = sub_stdout, stderr = sub_stderr)
     } else if (scheduler == "qsub") {
       # one-liner command to qsub using echo <cmd> | qsub syntax
       if (isTRUE(echo)) cat(cmd, "\n")
       jobres <- system(paste(cmd, ">", sub_stdout, "2>", sub_stderr))
     } else {
       if (isTRUE(echo)) cat(cmd, "\n")
-      jobres <- system2(scheduler, args = paste(sched_args, script), stdout = sub_stdout, stderr = sub_stderr)
+      jobres <- system2(scheduler, args = trimws(paste(sched_args, script)), stdout = sub_stdout, stderr = sub_stderr)
     }
     jobid <- if (file.exists(sub_stdout)) scan(file = sub_stdout, what = "char", sep = "\n", quiet = TRUE) else ""
   }
   }, error = function(error) {
     submission_error <<- error
+  }, finally = {
+    if (length(saved_conflict_env) > 0L) {
+      present <- saved_conflict_env[!is.na(saved_conflict_env)]
+      if (length(present) > 0L) do.call(Sys.setenv, as.list(present))
+    }
   })
   if (!is.null(submission_error)) {
     if (!is.null(contract)) set_job_submission_state(

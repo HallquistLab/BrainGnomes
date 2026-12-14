@@ -490,7 +490,10 @@ test_that("the child submission CLI retains options, ancestry, and the inherited
   expect_null(attr(output, "status"), info = paste(output, collapse = "\n"))
   expect_true("851" %in% output)
   row <- get_tracked_job_status("851", sqlite_db = fixture$db)
-  expect_identical(row$scheduler_options, options)
+  expect_identical(
+    row$scheduler_options,
+    "--time=01:02:03 --mem=2G --job-name=postprocess_default_array --array=0-3%2"
+  )
   expect_identical(row$child_level, 2L)
   expect_identical(row$parent_id, get_tracked_job_status("850", sqlite_db = fixture$db)$id)
   expect_identical(read_job_submission_attempts(fixture$db)$runtime_directory, runtime$directory)

@@ -633,22 +633,11 @@ resolve_project_execution <- function(scfg, steps, subject_filter = NULL,
 }
 
 stage_resource <- function(scfg, stage, stream = NA_character_) {
-  cfg <- if (stage == "fsaverage_setup") {
-    list(ncores = 1, memgb = 8, nhours = 0.15)
-  } else if (stage == "prefetch_templates") {
-    list(ncores = 1, memgb = 16, nhours = 0.5)
-  } else if (stage %in% c("bids_publication", "bids_validation", "bids_release")) {
-    user_cfg <- if (is.list(scfg[[stage]])) scfg[[stage]] else list()
-    list(
-      ncores = value_or_default(user_cfg$ncores, 1),
-      memgb = value_or_default(user_cfg$memgb, 4),
-      nhours = value_or_default(user_cfg$nhours, 2)
-    )
-  } else if (stage == "postprocess" && !is.na(stream)) {
-    scfg$postprocess[[stream]]
-  } else if (stage == "extract_rois" && !is.na(stream)) {
-    scfg$extract_rois[[stream]]
-  } else scfg[[stage]]
+  stream_arg <- if (is.null(stream) || length(stream) == 0L || is.na(stream[[1L]])) NULL else as.character(stream[[1L]])
+  cfg <- tryCatch(
+    resolve_stage_job_config(scfg, stage, stream = stream_arg)$merged,
+    error = function(e) list()
+  )
   c(
     ncores = as.numeric(value_or_default(cfg$ncores, NA_real_)),
     memgb = as.numeric(value_or_default(cfg$memgb, NA_real_)),
@@ -681,18 +670,28 @@ build_project_jobs <- function(scfg, execution) {
   jobs <- data.frame(
     stage = character(), stream = character(), scope = character(),
     n_jobs = integer(), depends_on = character(), ncores = numeric(),
-    memgb = numeric(), nhours = numeric(), stringsAsFactors = FALSE
+    memgb = numeric(), nhours = numeric(), scheduler_args = character(),
+    stringsAsFactors = FALSE
   )
   add_job <- function(stage, stream = NA_character_, scope, n_jobs,
                       depends_on = "") {
     resource <- stage_resource(scfg, stage, stream)
+    stream_arg <- if (is.na(stream)) NULL else stream
+    sched_str <- tryCatch(
+      get_job_sched_args(scfg, job_name = stage, jobid_str = stage, stream = stream_arg),
+      error = function(e) NA_character_
+    )
     jobs[nrow(jobs) + 1L, ] <<- list(
       stage, stream, scope, as.integer(n_jobs), depends_on,
-      resource[["ncores"]], resource[["memgb"]], resource[["nhours"]]
+      resource[["ncores"]], resource[["memgb"]], resource[["nhours"]],
+      as.character(sched_str)
     )
   }
   if ("flywheel_sync" %in% resolved_steps) {
     add_job("flywheel_sync", scope = "project", n_jobs = 1L)
+    if (length(setdiff(resolved_steps, "flywheel_sync")) > 0L) {
+      add_job("submit_subjects", scope = "project", n_jobs = 1L, depends_on = "flywheel_sync")
+    }
   }
   if ("fmriprep" %in% resolved_steps) {
     add_job("fsaverage_setup", scope = "project", n_jobs = 1L)
@@ -919,6 +918,9 @@ read_project_plan <- function(file) {
   plan$jobs <- as.data.frame(plan$jobs, stringsAsFactors = FALSE)
   if (!is.null(plan$preview$work)) {
     plan$preview$work <- as.data.frame(plan$preview$work, stringsAsFactors = FALSE)
+  }
+  if (!is.null(plan$preview$auxiliary_jobs)) {
+    plan$preview$auxiliary_jobs <- as.data.frame(plan$preview$auxiliary_jobs, stringsAsFactors = FALSE)
   }
   plan$request$work_units <- normalize_retry_work_units(plan$request$work_units)
   if (identical(plan$schema_version, "brain-gnomes-plan-v2") && is.null(plan$request$work_units)) {

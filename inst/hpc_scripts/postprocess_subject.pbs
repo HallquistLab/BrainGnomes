@@ -72,28 +72,7 @@ log_flag=""
 
 bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTED"
 
-### Pass forward only scheduler args that don't conflict with child arguments
-sanitize_sched_args() {
-  local args=($1)
-  local keep=()
-  local skip_next=0
-  for i in "${!args[@]}"; do
-    if [[ $skip_next -eq 1 ]]; then
-      skip_next=0
-      continue
-    fi
-    a=${args[$i]}
-    case "$a" in
-      -N|--job-name|--output|--error|-o|-e)
-        skip_next=1;;
-      *)
-        keep+=("$a");;
-    esac
-  done
-  echo "${keep[@]}"
-}
-
-sched_args="$(sanitize_sched_args "$sched_args")"
+### Scheduler option sanitization and child overrides are resolved centrally by submit_job.R.
 
 # remove fields that will be supplied by the child script
 rm_cli_fields_local() {

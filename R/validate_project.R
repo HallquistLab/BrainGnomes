@@ -74,7 +74,7 @@ validate_job_settings <- function(scfg, job_name = NULL) {
     scfg[[job_name]]$memgb <- NULL
   }
 
-  if (!checkmate::test_number(scfg[[job_name]]$nhours, lower = 1, upper = 1000)) {
+  if (!checkmate::test_number(scfg[[job_name]]$nhours, lower = 0.1, upper = 1000)) {
     message("Invalid nhours setting in ", job_name, ". We will ask you for a valid value")
     gaps <- c(gaps, paste(job_name, "nhours", sep = "/"))
     scfg[[job_name]]$nhours <- NULL
@@ -207,6 +207,8 @@ validate_project <- function(scfg = list(), quiet = FALSE, correct_problems = FA
     if (correct_problems) stop("Selected-work validation cannot repair configuration.", call. = FALSE)
     scfg <- project_validation_scope(scfg, selection)
   }
+
+  scfg <- normalize_project_scheduler_config(scfg)
 
   scfg <- normalize_project_flags(scfg, c(
     "flywheel_sync/enable",
@@ -411,6 +413,120 @@ validate_project <- function(scfg = list(), quiet = FALSE, correct_problems = FA
     extract_result <- validate_extract_configs(scfg$extract_rois, quiet)
     scfg$extract_rois <- extract_result$extract_rois
     gaps <- c(gaps, extract_result$gaps)
+  }
+
+  # Validate implicit stage records and centralized scheduler argument resolution
+  sched_val <- scfg$compute_environment$scheduler
+  valid_scheduler <- checkmate::test_subset(sched_val, c("slurm", "torque"), empty.ok = FALSE)
+
+  enabled_steps <- c(
+    if (isTRUE(scfg$flywheel_sync$enable)) "flywheel_sync",
+    if (isTRUE(scfg$bids_conversion$enable)) "bids_conversion",
+    if (isTRUE(scfg$bids_validation$enable)) "bids_validation",
+    if (isTRUE(scfg$mriqc$enable)) "mriqc",
+    if (isTRUE(scfg$fmriprep$enable)) "fmriprep",
+    if (isTRUE(scfg$aroma$enable)) "aroma",
+    if (isTRUE(scfg$postprocess$enable)) "postprocess",
+    if (isTRUE(scfg$extract_rois$enable)) "extract_rois"
+  )
+  implicit_names <- names(implicit_stage_defaults())
+  implicit_targets <- if (!is.null(selection)) {
+    intersect(active_implicit_stages(scfg, selection$steps), implicit_names)
+  } else {
+    unique(c(
+      intersect(active_implicit_stages(scfg, enabled_steps), implicit_names),
+      intersect(implicit_names, names(scfg))
+    ))
+  }
+
+  for (imp_stage in implicit_targets) {
+    imp_cfg <- scfg[[imp_stage]]
+    if (is.null(imp_cfg)) next
+    if (!is.list(imp_cfg)) {
+      if (!quiet) message("Invalid configuration block for implicit stage ", imp_stage, ".")
+      gaps <- c(gaps, imp_stage)
+      next
+    }
+    if (!is.null(imp_cfg$memgb) && !checkmate::test_number(imp_cfg$memgb, lower = 1, upper = 1000)) {
+      if (!quiet) message("Invalid memgb setting in ", imp_stage, ".")
+      gaps <- c(gaps, paste(imp_stage, "memgb", sep = "/"))
+      scfg[[imp_stage]]$memgb <- NULL
+    }
+    if (!is.null(imp_cfg$nhours) && !checkmate::test_number(imp_cfg$nhours, lower = 0.1, upper = 1000)) {
+      if (!quiet) message("Invalid nhours setting in ", imp_stage, ".")
+      gaps <- c(gaps, paste(imp_stage, "nhours", sep = "/"))
+      scfg[[imp_stage]]$nhours <- NULL
+    }
+    if (!is.null(imp_cfg$ncores) && !checkmate::test_number(imp_cfg$ncores, lower = 1, upper = 250)) {
+      if (!quiet) message("Invalid ncores setting in ", imp_stage, ".")
+      gaps <- c(gaps, paste(imp_stage, "ncores", sep = "/"))
+      scfg[[imp_stage]]$ncores <- NULL
+    }
+    if ("sched_args" %in% names(imp_cfg)) {
+      scfg[[imp_stage]]$sched_args <- validate_char(imp_cfg$sched_args)
+    }
+  }
+
+  if (valid_scheduler) {
+    # Validate project-wide compute_environment.scheduler_args first
+    proj_sched_ok <- TRUE
+    proj_sched_raw <- validate_char(scfg$compute_environment$scheduler_args)
+    if (!all(is.na(proj_sched_raw))) {
+      proj_err <- tryCatch({
+        parse_scheduler_tokens(
+          tokenize_scheduler_args(proj_sched_raw, scheduler = sched_val),
+          scheduler = sched_val,
+          source = "compute_environment.scheduler_args",
+          allow_job_controls = FALSE
+        )
+        NULL
+      }, error = function(e) conditionMessage(e))
+      if (!is.null(proj_err)) {
+        proj_sched_ok <- FALSE
+        message("Invalid compute_environment/scheduler_args: ", proj_err)
+        gaps <- c(gaps, "compute_environment/scheduler_args")
+      }
+    }
+
+    if (proj_sched_ok) {
+      check_stage_sched <- function(stage, stream = NULL, field = paste0(stage, "/sched_args")) {
+        err <- tryCatch({
+          resolve_job_sched_args(scfg, job_name = stage, stream = stream)
+          NULL
+        }, error = function(e) conditionMessage(e))
+        if (!is.null(err)) {
+          message("Invalid scheduler arguments for ", field, ": ", err)
+          gaps <<- c(gaps, field)
+        }
+      }
+
+      for (stage in intersect(enabled_steps, c("flywheel_sync", "bids_conversion", "bids_validation", "fmriprep", "mriqc", "aroma"))) {
+        check_stage_sched(stage)
+      }
+      if ("postprocess" %in% enabled_steps) {
+        pp_streams <- setdiff(names(scfg$postprocess), "enable")
+        for (st in pp_streams) {
+          check_stage_sched("postprocess", stream = st, field = paste0("postprocess/", st, "/sched_args"))
+          check_stage_sched("postprocess_sentinel", stream = st, field = "postprocess_sentinel/sched_args")
+        }
+      }
+      if ("extract_rois" %in% enabled_steps) {
+        ex_streams <- setdiff(names(scfg$extract_rois), "enable")
+        for (st in ex_streams) {
+          check_stage_sched("extract_rois", stream = st, field = paste0("extract_rois/", st, "/sched_args"))
+        }
+      }
+      for (imp_stage in setdiff(implicit_targets, "postprocess_sentinel")) {
+        check_stage_sched(imp_stage)
+      }
+      if ("bids_validation" %in% active_implicit_stages(scfg, if (!is.null(selection)) selection$steps else enabled_steps) &&
+          !("bids_validation" %in% enabled_steps)) {
+        check_stage_sched("bids_validation")
+      }
+      if ("postprocess_sentinel" %in% implicit_targets && !("postprocess" %in% enabled_steps)) {
+        check_stage_sched("postprocess_sentinel")
+      }
+    }
   }
 
   if (correct_problems) {

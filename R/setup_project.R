@@ -218,6 +218,15 @@ setup_project <- function(input = NULL, fields = NULL, project_name = NULL,
   scfg <- setup_extract_streams(scfg, fields)
   scfg <- setup_bids_validation(scfg, fields)
   scfg <- setup_compute_environment(scfg, fields)
+  if (!is.null(fields)) {
+    implicit_defs <- implicit_stage_defaults()
+    for (imp_stage in names(implicit_defs)) {
+      imp_fields <- grep(paste0("^", imp_stage, "/"), fields, value = TRUE)
+      if (length(imp_fields) > 0L) {
+        scfg <- setup_job(scfg, job_name = imp_stage, defaults = implicit_defs[[imp_stage]], fields = imp_fields)
+      }
+    }
+  }
 
   if (is.null(fields)) {
     review_setup_workflow(scfg)
@@ -318,6 +327,7 @@ create_project_from_defaults <- function(project_name, project_directory,
     }
   }
 
+  scfg <- normalize_project_scheduler_config(scfg)
   class(scfg) <- unique(c("bg_project_cfg", class(scfg)))
   write_project_config(scfg, overwrite = overwrite)
 }
@@ -1204,6 +1214,17 @@ setup_compute_environment <- function(scfg = list(), fields = NULL) {
       heading = "Compute environment",
       type = "character", len = 1L, among = c("slurm", "torque")
     )
+  }
+
+  if ("compute_environment/scheduler_args" %in% fields) {
+    sched_hint <- ifelse(!is.null(scfg$compute_environment$scheduler) && scfg$compute_environment$scheduler == "torque",
+                         "-q <queue> or -l ...", "-p <partition> or --reservation=...")
+    scfg$compute_environment$scheduler_args <- validate_char(build_cli_args(
+      args = scfg$compute_environment$scheduler_args,
+      instruct = glue(
+        "Specify project-wide default scheduler arguments inherited by all explicit and implicit stages (e.g., {sched_hint}). Press Enter when done."
+      )
+    ))
   }
 
   if ("compute_environment/flywheel" %in% fields) {

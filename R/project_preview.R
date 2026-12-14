@@ -10,6 +10,7 @@ build_project_preview <- function(scfg, execution, jobs) {
     action = character(), reason = character(), input_directory = character(),
     output_root = character(), log_directory = character(), completion_marker = character(),
     depends_on = character(), ncores = numeric(), memgb = numeric(), nhours = numeric(),
+    scheduler_args = character(),
     stringsAsFactors = FALSE
   )
   roots <- scfg$metadata
@@ -56,6 +57,7 @@ build_project_preview <- function(scfg, execution, jobs) {
     )
     output_root <- switch(stage,
       flywheel_sync = roots$flywheel_sync_directory,
+      submit_subjects = roots$log_directory,
       bids_conversion = roots$bids_directory,
       bids_publication = roots$bids_directory,
       bids_validation = roots$log_directory,
@@ -108,10 +110,49 @@ build_project_preview <- function(scfg, execution, jobs) {
             "No matching published conversion was confirmed."
         }
       }
+      unit_job_name <- if (project_scope || is.na(sub_id)) {
+        stage
+      } else {
+        tag_for_name <- pipeline_step_name_tag(stage,
+          pp_stream = if (stage == "postprocess") stream else NULL,
+          ex_stream = if (stage == "extract_rois") stream else NULL)
+        paste0(tag_for_name, "_sub-", sub_id, if (!is.na(ses_id)) paste0("_ses-", ses_id) else "")
+      }
+      unit_sched_args <- tryCatch(
+        get_job_sched_args(
+          scfg, job_name = stage, jobid_str = unit_job_name,
+          stream = if (is.na(stream)) NULL else stream
+        ),
+        error = function(e) {
+          if ("scheduler_args" %in% names(job)) as.character(job$scheduler_args) else NA_character_
+        }
+      )
       work[nrow(work) + 1L, ] <- list(
         stage, stream, sub_id, ses_id, action, reason, input,
         directory(output_root), log_directory, marker, job$depends_on,
-        job$ncores, job$memgb, job$nhours
+        job$ncores, job$memgb, job$nhours, as.character(unit_sched_args)
+      )
+    }
+  }
+  auxiliary_jobs <- data.frame(
+    stage = character(), stream = character(), ncores = numeric(),
+    memgb = numeric(), nhours = numeric(), scheduler_args = character(),
+    stringsAsFactors = FALSE
+  )
+  pp_rows <- jobs[jobs$stage == "postprocess", , drop = FALSE]
+  if (nrow(pp_rows) > 0L) {
+    for (k in seq_len(nrow(pp_rows))) {
+      st <- pp_rows$stream[[k]]
+      st_arg <- if (is.na(st)) NULL else st
+      res <- stage_resource(scfg, "postprocess_sentinel", st)
+      sentinel_name <- if (is.na(st)) "postprocess_sentinel" else paste0("postprocess_", st, "_sentinel")
+      sentinel_sched <- tryCatch(
+        get_job_sched_args(scfg, job_name = "postprocess_sentinel", jobid_str = sentinel_name, stream = st_arg),
+        error = function(e) NA_character_
+      )
+      auxiliary_jobs[nrow(auxiliary_jobs) + 1L, ] <- list(
+        "postprocess_sentinel", st, res[["ncores"]], res[["memgb"]], res[["nhours"]],
+        as.character(sentinel_sched)
       )
     }
   }
@@ -124,6 +165,7 @@ build_project_preview <- function(scfg, execution, jobs) {
       deferred = sum(work$action == "deferred")
     ),
     work = work,
+    auxiliary_jobs = auxiliary_jobs,
     limitations = c(
       "Counts describe requested work units, not an exact scheduler job list. Postprocessing controllers may create image-array and sentinel jobs.",
       "Completion-marker decisions are a read-only snapshot; inputs, permissions, cached setup work, and scheduler state are checked again at submission.",
