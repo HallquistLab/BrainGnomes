@@ -231,7 +231,7 @@ prepare_project_submission <- function(scfg, execution, dry_run = FALSE, current
 #' @return An actionable issue string, or NULL when no lock blocks this request.
 #' @noRd
 project_bids_lock_issue <- function(scfg, steps) {
-  if (!length(intersect(steps, c("bids_conversion", "mriqc", "fmriprep"))) ||
+  if (!length(intersect(steps, c("bids_conversion", "mriqc", "fmriprep", "aroma"))) ||
       !checkmate::test_string(scfg$metadata$bids_directory)) return(NULL)
   lock <- file.path(scfg$metadata$bids_directory, "heudiconv.lock")
   if (!file.exists(lock)) return(NULL)

@@ -800,3 +800,56 @@ test_that("requeues cannot inherit older execution evidence", {
   expect_identical(row$status, "QUEUED")
   expect_true(all(is.na(row[c("output_manifest", "exit_code", "runtime_receipt_path", "time_ended")])))
 })
+
+test_that("output recovery handles corrupt JSON, BSD runtime names, and aroma lock preflight", {
+  fixture <- make_submission_fixture()
+  dir <- file.path(fixture$root, "postproc")
+  dir.create(dir)
+  env <- list(out_dir = dir, stream_name = "clean", sub_id = "01", postprocess_bids_desc = "clean")
+  writeLines("{truncated", file.path(dir, ".postprocess_clean_array_summary.json"))
+  expect_null(verified_postprocess_outputs(dir, env))
+
+  # Spool-less recovery matches BSD/non-numeric BG_EXECUTION runtime receipts and handles corrupt extract_rois JSON.
+  tracking <- fixture$tracking
+  tracking$stage <- "fmriprep"
+  tracking$scheduler <- "slurm"
+  contract <- allocate_job_contract(fixture$db, tracking)
+  marker <- file.path(fixture$root, ".fmriprep_sub-01_complete")
+  output <- file.path(fixture$root, "fmriprep_out")
+  dir.create(output)
+  writeLines("bold", file.path(output, "sub-01_task-rest_desc-preproc_bold.nii.gz"))
+  manifest <- write_job_manifest(contract, "true", "sbatch", "/fake/sbatch", "",
+    c(complete_file = marker), FALSE, NULL, "afterok", "sbatch", tracking)
+  tracking$job_manifest_path <- manifest$path
+  tracking$job_manifest_checksum <- manifest$checksum
+  register_job_submission(fixture$db, contract, tracking)
+  bind_job_submission(fixture$db, contract$contract_id, "915")
+  writeLines("{}", file.path(contract$directory, "runtime-1734117600N-0-1-2.json"))
+  writeLines(c("2026-12-13 12:00:00", paste(contract$contract_id, "1734117600N-0-1-2", output, sep = "\t")), marker)
+  con <- tracking_db_connect(fixture$db)
+  on.exit(DBI::dbDisconnect(con), add = TRUE)
+  expect_type(verified_worker_outputs(con, contract$contract_id), "character")
+
+  # Corrupt extract_rois _outputs.json returns NULL instead of throwing.
+  ex_tracking <- fixture$tracking
+  ex_tracking$stage <- "extract_rois"
+  ex_tracking$unit_key <- "subject::01::::extract_rois::default"
+  ex_contract <- allocate_job_contract(fixture$db, ex_tracking)
+  ex_marker <- file.path(fixture$root, ".extract_sub-01_complete")
+  writeLines("{broken", file.path(fixture$root, ".extract_sub-01_outputs.json"))
+  ex_manifest <- write_job_manifest(ex_contract, "true", "sbatch", "/fake/sbatch", "",
+    c(complete_file = ex_marker), FALSE, NULL, "afterok", "sbatch", ex_tracking)
+  ex_tracking$job_manifest_path <- ex_manifest$path
+  ex_tracking$job_manifest_checksum <- ex_manifest$checksum
+  register_job_submission(fixture$db, ex_contract, ex_tracking)
+  bind_job_submission(fixture$db, ex_contract$contract_id, "916")
+  writeLines("{}", file.path(ex_contract$directory, "runtime-exec1.json"))
+  writeLines(c("2026-12-13 12:00:00", paste(ex_contract$contract_id, "exec1", output, sep = "\t")), ex_marker)
+  expect_null(verified_worker_outputs(con, ex_contract$contract_id))
+
+  # Standalone aroma runs also check for stale heudiconv.lock.
+  bids_dir <- file.path(fixture$root, "bids_lock_test")
+  dir.create(bids_dir)
+  writeLines("lock", file.path(bids_dir, "heudiconv.lock"))
+  expect_match(project_bids_lock_issue(list(metadata = list(bids_directory = bids_dir)), "aroma"), "heudiconv.lock")
+})

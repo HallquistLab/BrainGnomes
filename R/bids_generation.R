@@ -214,38 +214,41 @@ run_generation_controller <- function(plan, phase) {
       con <- tracking_db_connect(db)
       on.exit(DBI::dbDisconnect(con))
       attempts <- vapply(plan$units, function(unit) value_or_default(unit$attempt, NA_character_), "")
-      # Scope both queries by generation so a large selection cannot exceed
-      # SQLite's bound parameter limit. Only exact frozen attempts are eligible.
-      rows <- DBI::dbGetQuery(con, paste(
-        "SELECT job_id, contract_id, unit_key, job_role, scheduler, status, scheduler_terminal_state",
-        "FROM job_tracking WHERE sequence_id=? AND stage='bids_conversion'"
-      ), params = list(plan$generation))
-      pending <- rows[!is.na(rows$contract_id) & rows$contract_id %in% attempts & pending_tracked_job_rows(rows), , drop = FALSE]
-      if (nrow(pending)) reconcile_tracked_jobs(db, dry_run = FALSE, jobs = pending)
-      instance_sql <- if (DBI::dbExistsTable(con, "worker_events")) {
-        paste("(SELECT instance FROM worker_events e WHERE e.target=j.job_id",
-          "AND e.contract=j.contract_id AND e.task='allocation' AND e.kind!='ACK'",
-          "ORDER BY restart DESC, instance DESC LIMIT 1)")
-      } else "NULL"
-      completed <- DBI::dbGetQuery(con, paste(
-        "SELECT j.contract_id,", instance_sql, "AS instance FROM job_tracking j",
-        "WHERE j.sequence_id=? AND j.stage='bids_conversion' AND j.status='COMPLETED'"
-      ), params = list(plan$generation))
-      matched <- match(attempts, completed$contract_id)
-      for (i in which(!is.na(attempts) & !is.na(matched))) {
-        unit <- plan$units[[i]]
-        instance <- completed$instance[matched[i]]
-        if (is.na(instance)) {
-          executions <- list.dirs(file.path(plan$stage, unit$attempt), recursive = FALSE, full.names = FALSE)
-          if (length(executions) != 1L) next
-          instance <- executions
+      if (DBI::dbExistsTable(con, "job_tracking")) {
+        # Scope both queries by generation so a large selection cannot exceed
+        # SQLite's bound parameter limit. Only exact frozen attempts are eligible.
+        rows <- DBI::dbGetQuery(con, paste(
+          "SELECT job_id, contract_id, unit_key, job_role, scheduler, status, scheduler_terminal_state",
+          "FROM job_tracking WHERE sequence_id=? AND stage='bids_conversion'"
+        ), params = list(plan$generation))
+        pending <- rows[!is.na(rows$contract_id) & rows$contract_id %in% attempts & pending_tracked_job_rows(rows), , drop = FALSE]
+        if (nrow(pending)) reconcile_tracked_jobs(db, dry_run = FALSE, jobs = pending)
+        instance_sql <- if (DBI::dbExistsTable(con, "worker_events")) {
+          paste("(SELECT instance FROM worker_events e WHERE e.target=j.job_id",
+            "AND e.contract=j.contract_id AND e.task='allocation' AND e.kind!='ACK'",
+            "ORDER BY restart DESC, instance DESC LIMIT 1)")
+        } else "NULL"
+        completed <- DBI::dbGetQuery(con, paste(
+          "SELECT j.contract_id,", instance_sql, "AS instance FROM job_tracking j",
+          "WHERE j.sequence_id=? AND j.stage='bids_conversion' AND j.status='COMPLETED'"
+        ), params = list(plan$generation))
+        matched <- match(attempts, completed$contract_id)
+        for (i in which(!is.na(attempts) & !is.na(matched))) {
+          unit <- plan$units[[i]]
+          instance <- completed$instance[matched[i]]
+          if (is.na(instance)) {
+            executions <- list.dirs(file.path(plan$stage, unit$attempt), recursive = FALSE, full.names = FALSE)
+            if (length(executions) != 1L) next
+            instance <- executions
+          }
+          plan$units[[i]]$successful <- TRUE
+          plan$units[[i]]$stage <- file.path(plan$stage, unit$attempt, instance)
         }
-        plan$units[[i]]$successful <- TRUE
-        plan$units[[i]]$stage <- file.path(plan$stage, unit$attempt, instance)
       }
       input <- file.path(plan$run, "publish-input.json")
       jsonlite::write_json(list(root = plan$root, generation = plan$generation,
-        overwrite = isTRUE(scfg$bids_conversion$overwrite), gated = plan$gated, units = plan$units), input, auto_unbox = TRUE)
+        overwrite = isTRUE(scfg$bids_conversion$overwrite), gated = plan$gated, units = plan$units),
+        input, auto_unbox = TRUE, null = "null")
       tool <- system.file("bids_generation.py", package = "BrainGnomes")
       status <- system2("python3", c(shQuote(tool), "publish", shQuote(input)))
       if (status != 0L) stop("BIDS publication failed. See publisher log and journal.")

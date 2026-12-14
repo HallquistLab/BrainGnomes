@@ -386,8 +386,11 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
 
     if (result$db_status == "COMPLETED") {
       if (step_name == "bids_conversion" && checkmate::test_file_exists(db_record$job_manifest_path)) {
-        job <- jsonlite::read_json(db_record$job_manifest_path, simplifyVector = TRUE)
-        if ("conversion_stage" %in% job$execution$environment$name) {
+        job <- tryCatch(
+          jsonlite::read_json(db_record$job_manifest_path, simplifyVector = TRUE),
+          error = function(e) NULL
+        )
+        if (is.list(job) && "conversion_stage" %in% job$execution$environment$name) {
           publication <- if (file.exists(complete_file)) tryCatch(jsonlite::read_json(complete_file),
             error = function(e) NULL)
           if (!identical(publication$attempt, db_record$contract_id)) {
