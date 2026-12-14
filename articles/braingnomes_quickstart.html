@@ -72,7 +72,7 @@
                         <h4 data-toc-skip class="author">Michael
 Hallquist</h4>
             
-            <h4 data-toc-skip class="date">19 Nov 2026</h4>
+            <h4 data-toc-skip class="date">14 Dec 2026</h4>
       
       <small class="dont-index">Source: <a href="https://github.com/HallquistLab/BrainGnomes/blob/main/vignettes/braingnomes_quickstart.Rmd" class="external-link"><code>vignettes/braingnomes_quickstart.Rmd</code></a></small>
       <div class="d-none name"><code>braingnomes_quickstart.Rmd</code></div>
@@ -891,9 +891,10 @@ never perform repairs.</p>
 <tr class="odd">
 <td><code>reconcile_project_jobs(scfg)</code></td>
 <td>A known allocation has stale active tracking status</td>
-<td>Queries accounting without changing SQLite by default. Use
-<code>dry_run = FALSE</code> to apply only confirmed
-failures/cancellations.</td>
+<td>Preview scheduler evidence by default. With
+<code>dry_run = FALSE</code>, request cancellation of verified
+impossible Slurm dependencies and repair confirmed failures or
+cancellations.</td>
 </tr>
 <tr class="even">
 <td><code>resolve_project_submission(scfg, contract_id, ...)</code></td>

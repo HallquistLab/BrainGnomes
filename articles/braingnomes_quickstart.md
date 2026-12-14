@@ -756,7 +756,7 @@ Two exported R functions support explicit recovery:
 
 | Function | When to use it | Safety boundary |
 |----|----|----|
-| `reconcile_project_jobs(scfg)` | A known allocation has stale active tracking status | Queries accounting without changing SQLite by default. Use `dry_run = FALSE` to apply only confirmed failures/cancellations. |
+| `reconcile_project_jobs(scfg)` | A known allocation has stale active tracking status | Preview scheduler evidence by default. With `dry_run = FALSE`, request cancellation of verified impossible Slurm dependencies and repair confirmed failures or cancellations. |
 | `resolve_project_submission(scfg, contract_id, ...)` | One submission’s acceptance is uncertain | Immediately binds a confirmed allocation ID or records authoritative rejection evidence; no dry-run mode. |
 
 Queue absence or missing logs is not evidence of rejection, and

@@ -301,6 +301,8 @@
 <p><code>inspect_project(scfg)</code> reports the current effective project state across runs, using the newest attempt for each subject, stage, and stream. Its <code>overview</code>, <code>active</code>, <code>reconciliation</code>, <code>stages</code>, <code>subjects</code>, <code>subject_stages</code>, <code>runs</code>, <code>attempts</code>, <code>submissions</code>, and <code>jobs</code> elements are ordinary data frames. Supply <code>subject_id</code> to focus every view on one subject, or <code>run_id = "latest"</code>/an explicit ID to restrict inspection to one submission. The default uses stored tracking state and saved preflight evidence without contacting the scheduler; <code>refresh = TRUE</code> adds a read-only scheduler comparison for jobs recorded as queued or running.</p>
 <p>Outstanding older attempts and dependency-blocked allocations remain visible in <code>$active</code> until their termination is confirmed; newer successful work cannot silently clear them. Successful cancellation commands return <code>cancellation_requested</code> and leave tracking unchanged until accounting confirms termination. Uncertain legacy states, missing session scope, and inconsistent accepted bindings continue to block relevant duplicate launches.</p>
 <p>Every live <code><a href="reference/run_project.html">run_project()</a></code> call also performs a scoped submission preflight before preparing directories, fingerprinting containers, or submitting jobs. It reads pending tracking metadata and batches accounting requests for relevant active jobs. Confirmed failures and cancellations are repaired and reported; active jobs and uncertain submissions block the request even with <code>force = TRUE</code> or existing completion markers. For a terminated worker with a missing exit record, recovery checks its sealed contract, attempt-specific completion marker and stage outputs. Dry runs report pending metadata without contacting the scheduler or repairing records. <code><a href="reference/doctor_project.html">doctor_project()</a></code> remains an optional, read-only review of configuration and the submission environment.</p>
+<p>Dependent Slurm jobs use <code>--kill-on-invalid-dep=yes</code> by default. If a parent fails, Slurm can cancel an <code>afterok</code> child while an <code>afterany</code> controller can still run. Set <code>--kill-on-invalid-dep=no</code> in <code>sched_args</code> to manage cancellation yourself. BrainGnomes records that choice for new submissions.</p>
+<p>For a job stuck in <code>DependencyNeverSatisfied</code>, live preflight and applied reconciliation can request cancellation after checking the pending Slurm job against its tracked worker. An explicit opt-out, mixed array states or missing identity evidence prevents automatic cancellation. The retry gate stays closed until the scheduler confirms termination.</p>
 <p>With Flywheel synchronization, project checks run first and subject/session checks are explicitly deferred. The controller checks the discovered scope before submitting any subject jobs, including new subjects or sessions. Its final report is saved with the run and exposed as <code>submission_preflight</code> through <code><a href="reference/inspect_project.html">inspect_project()</a></code> and <code><a href="reference/get_run_provenance.html">get_run_provenance()</a></code>. Saved reports describe the assessment at its recorded time; live submission issues are reported separately.</p>
 <div class="sourceCode" id="cb17"><pre class="downlit sourceCode r">
 <code class="sourceCode R"><span><span class="va">subject_status</span> <span class="op">&lt;-</span> <span class="fu"><a href="reference/inspect_project.html">inspect_project</a></span><span class="op">(</span><span class="va">scfg</span>, subject_id <span class="op">=</span> <span class="st">"540294"</span><span class="op">)</span></span>
@@ -325,7 +327,7 @@
 <tr>
 <td><code><a href="reference/reconcile_project_jobs.html">reconcile_project_jobs()</a></code></td>
 <td>A known scheduler job has stale tracking status</td>
-<td>Preview accounting results; apply confirmed failures/cancellations with <code>dry_run = FALSE</code>.</td>
+<td>Preview recovery. With <code>dry_run = FALSE</code>, request eligible Slurm cancellations and repair confirmed outcomes.</td>
 </tr>
 <tr>
 <td><code><a href="reference/resolve_project_submission.html">resolve_project_submission()</a></code></td>
@@ -335,12 +337,12 @@
 </tbody>
 </table>
 <div class="sourceCode" id="cb18"><pre class="downlit sourceCode r">
-<code class="sourceCode R"><span><span class="va">diagnosis</span> <span class="op">&lt;-</span> <span class="fu"><a href="reference/diagnose_project.html">diagnose_project</a></span><span class="op">(</span><span class="va">scfg</span>, interactive <span class="op">=</span> <span class="cn">FALSE</span><span class="op">)</span></span>
+<code class="sourceCode R"><span><span class="va">diagnosis</span> <span class="op">&lt;-</span> <span class="fu"><a href="reference/diagnose_project.html">diagnose_project</a></span><span class="op">(</span><span class="va">active_status</span>, interactive <span class="op">=</span> <span class="cn">FALSE</span><span class="op">)</span></span>
 <span><span class="va">diagnosis</span><span class="op">$</span><span class="va">submission_issues</span></span>
 <span><span class="va">diagnosis</span><span class="op">$</span><span class="va">active_issues</span></span>
 <span><span class="va">diagnosis</span><span class="op">$</span><span class="va">submission_preflight</span></span>
 <span></span>
-<span><span class="co"># Preview first; neither call submits or cancels jobs.</span></span>
+<span><span class="co"># Preview first. Applying the plan can cancel verified impossible dependencies.</span></span>
 <span><span class="fu"><a href="reference/reconcile_project_jobs.html">reconcile_project_jobs</a></span><span class="op">(</span><span class="va">scfg</span><span class="op">)</span></span>
 <span><span class="fu"><a href="reference/reconcile_project_jobs.html">reconcile_project_jobs</a></span><span class="op">(</span><span class="va">scfg</span>, dry_run <span class="op">=</span> <span class="cn">FALSE</span><span class="op">)</span></span>
 <span></span>

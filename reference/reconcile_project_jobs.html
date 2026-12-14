@@ -85,15 +85,26 @@ with action <code>VERIFY_OUTPUTS</code> and remain unchanged.</p>
     <h2 id="value">Value<a class="anchor" aria-label="anchor" href="#value"></a></h2>
     <p>A data frame with database and scheduler states, proposed actions,
 and an <code>applied</code> flag for each active tracked job. <code>UPDATE_TERMINAL_FAILURE</code>
-proposes a confirmed failure/cancellation repair; <code>CONFIRM_OUTCOME</code> and
-<code>VERIFY_OUTPUTS</code> require further investigation and leave records unchanged.
-<code>RECOVER_VERIFIED_OUTPUTS</code> identifies an exact worker marker with verified outputs.
-Other records have action <code>UNCHANGED</code>.</p>
+proposes a confirmed failure/cancellation repair; <code>CANCEL_IMPOSSIBLE_DEPENDENCY</code>
+identifies a queued Slurm allocation with <code>DependencyNeverSatisfied</code> (which
+transitions to <code>FAILED_BY_EXT</code> on <code>dry_run = FALSE</code> once <code>scancel</code> is
+confirmed terminal, or <code>CANCELLATION_PENDING</code> while awaiting confirmation).
+<code>REVIEW_IMPOSSIBLE_DEPENDENCY</code> indicates a policy override or insufficient
+evidence for safe cancellation. <code>CANCELLATION_FAILED</code> indicates a failed
+request without terminal confirmation. <code>CONFIRM_OUTCOME</code> and <code>VERIFY_OUTPUTS</code> require further
+investigation and leave records unchanged. <code>RECOVER_VERIFIED_OUTPUTS</code>
+identifies an exact worker marker with verified outputs. Other records have
+action <code>UNCHANGED</code>.</p>
     </div>
     <div class="section level2">
     <h2 id="details">Details<a class="anchor" aria-label="anchor" href="#details"></a></h2>
     <p>The recorded end time for a recovered failure is the reconciliation time when
-no worker end time exists. This function submits and cancels no jobs.
+no worker end time exists. With <code>dry_run = FALSE</code>, a Slurm job stuck in
+<code>DependencyNeverSatisfied</code> can be cancelled via <code>scancel</code> after matching the
+pending allocation to its tracked worker. An explicit <code>--kill-on-invalid-dep=no</code>
+recorded at submission prevents automatic cancellation. Live submission
+preflight applies the same checks within the requested scope.
+A cancellation request alone never authorizes a duplicate submission.
 Unbound uncertain submissions require <code><a href="resolve_project_submission.html">resolve_project_submission()</a></code>.</p>
 <p>Unlike a <code><a href="run_project.html">run_project()</a></code> preflight, this explicit operation reviews all active
 tracked jobs in the project, not just the scope of a new request. Its preview
