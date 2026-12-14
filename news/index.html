@@ -46,7 +46,10 @@
 
     <div class="section level2">
 <h2 class="pkg-version" data-toc-text="development version" id="braingnomes-development-version">BrainGnomes (development version)<a class="anchor" aria-label="anchor" href="#braingnomes-development-version"></a></h2>
-<ul><li>Download DICOMs with the new Flywheel CLI (<code>flyw export run</code>) on Slurm and PBS. Projects configured with legacy <code>fw</code>, including 23.0.0, continue to use <code>fw sync</code>.</li>
+<ul><li><p>Workers update SQLite directly with a 250 ms lock timeout and randomized exponential backoff for up to 40 seconds per update. Signal handlers cap retries at five seconds. Inspection shows committed records and warns about pending emergency JSON files. Reconciliation removes files after commit. Drain earlier development builds and reconcile their pending receipts with the original version before upgrading.</p></li>
+<li><p>Scheduler repairs and postprocessing sentinels check execution identity so delayed reports cannot finalize a newer restart. Staged BIDS conversions require an exact publication marker before the pipeline can reuse them. Dry runs use the same check, and status reports include the publication time. Replaying an older failed execution alongside its successful restart no longer blocks dependent jobs.</p></li>
+<li><p>Set <code>bids_conversion.cohort_publication: true</code> for private HeuDiConv staging, journaled publication and a single validation gate for mixed cohort runs. The publisher merges participant and session tables by ID, preserves unrelated HeuDiConv caches, and records excluded participants in the run’s publication report. Cohort publication requires POSIX locking and Python 3.9 or later.</p></li>
+<li><p>Download DICOMs with the new Flywheel CLI (<code>flyw export run</code>) on Slurm and PBS. Projects configured with legacy <code>fw</code>, including 23.0.0, continue to use <code>fw sync</code>.</p></li>
 </ul></div>
     <div class="section level2">
 <h2 class="pkg-version" data-toc-text="1.0-2" id="braingnomes-10-2-2026-11-05">BrainGnomes 1.0-2 (2026-11-05)<a class="anchor" aria-label="anchor" href="#braingnomes-10-2-2026-11-05"></a></h2>

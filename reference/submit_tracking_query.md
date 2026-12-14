@@ -6,7 +6,7 @@ database
 ## Usage
 
 ``` r
-submit_tracking_query(str, sqlite_db, param = NULL)
+submit_tracking_query(str, sqlite_db, param = NULL, busy_timeout = 10)
 ```
 
 ## Arguments
@@ -22,3 +22,7 @@ submit_tracking_query(str, sqlite_db, param = NULL)
 - param:
 
   List of parameters/arguments to be used in query
+
+- busy_timeout:
+
+  Maximum SQLite lock wait per operation, in seconds.

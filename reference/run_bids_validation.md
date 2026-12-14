@@ -1,10 +1,8 @@
 # Run BIDS validation on the project BIDS directory
 
-BIDS validation is configured with the project but submitted separately
-through this function. It is not a
-[`run_project()`](https://hallquistlab.github.io/BrainGnomes/reference/run_project.md)
-stage and can be invoked whenever validation of the project BIDS
-directory is desired.
+Submit validation independently for the configured BIDS dataset. A mixed
+run with cohort publication enabled also uses this function to validate
+its published dataset snapshot before releasing downstream work.
 
 ## Usage
 

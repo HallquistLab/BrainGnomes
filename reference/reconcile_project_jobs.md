@@ -1,11 +1,12 @@
 # Recover stale active job records using scheduler accounting
 
 Preview scheduler observations with the default `dry_run = TRUE`. With
-`dry_run = FALSE`, only confirmed scheduler failures and cancellations
-update active database rows. Missing accounting records and unavailable
-schedulers never authorize retries. Scheduler completion alone does not
-establish that required outputs or completion manifests are valid; these
-rows are returned with action `VERIFY_OUTPUTS` and remain unchanged.
+`dry_run = FALSE`, pending fallback events and confirmed scheduler
+outcomes update active database rows. Missing accounting records and
+unavailable schedulers never authorize retries. Scheduler completion
+alone does not establish that required outputs or completion manifests
+are valid; these rows are returned with action `VERIFY_OUTPUTS` and
+remain unchanged.
 
 ## Usage
 
@@ -29,7 +30,8 @@ A data frame with database and scheduler states, proposed actions, and
 an `applied` flag for each active tracked job. `UPDATE_TERMINAL_FAILURE`
 proposes a confirmed failure/cancellation repair; `CONFIRM_OUTCOME` and
 `VERIFY_OUTPUTS` require further investigation and leave records
-unchanged. Other records have action `UNCHANGED`.
+unchanged. `RECOVER_VERIFIED_OUTPUTS` identifies an exact worker marker
+with verified outputs. Other records have action `UNCHANGED`.
 
 ## Details
 
@@ -42,10 +44,12 @@ Unlike a
 [`run_project()`](https://hallquistlab.github.io/BrainGnomes/reference/run_project.md)
 preflight, this explicit operation reviews all active tracked jobs in
 the project, not just the scope of a new request. Its preview contacts
-the scheduler even though it does not update SQLite. Neither mode reads
-imaging files or verifies completed outputs. Unknown legacy tracking
-states and dependency-blocked allocations without confirmed scheduler
-termination are included. For a dependency-blocked row, confirmed
+the scheduler even though it does not update SQLite. Neither mode
+verifies legacy timestamp-only markers. New attempt-scoped completion
+markers can recover a terminal scheduler allocation when the stage
+outputs also verify. Unknown legacy tracking states and
+dependency-blocked allocations without confirmed scheduler termination
+are included. For a dependency-blocked row, confirmed
 failure/cancellation records `scheduler_terminal_state` but retains
 logical status `FAILED_BY_EXT`; run-based retries still require
 `include_blocked = TRUE` to select that work.
