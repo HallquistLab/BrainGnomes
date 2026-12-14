@@ -48,7 +48,7 @@ log_flag=""
 [[ -n "$log_file" ]] && log_flag="-l $log_file" # if log_file is set, pass it to rel
 
 # ensure TemplateFlow home exists before mounting
-if [ ! -d "$templateflow_home" ]; then
+if [[ $debug_pipeline -eq 0 && ! -d "$templateflow_home" ]]; then
   log_message INFO "Creating missing templateflow_home directory: $templateflow_home"
   mkdir -p "$templateflow_home"
 fi
@@ -56,17 +56,8 @@ fi
 # normalize important paths
 prefetch_container=$(abspath "$prefetch_container")
 prefetch_script=$(abspath "$prefetch_script")
-templateflow_home=$(abspath "$templateflow_home")
+if [[ $debug_pipeline -eq 0 ]]; then templateflow_home=$(abspath "$templateflow_home"); fi
 prefetch_script_dir=$(dirname "$prefetch_script")
-
-# Create temp files for summary/manifest OUTSIDE templateflow_home to avoid
-# poisoning the TemplateFlow cache.  When templateflow_home is empty, any file
-# (including hidden dot-files) causes templateflow's _init_cache() to skip
-# skeleton extraction, which makes api.get() return empty results.
-prefetch_tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/braingnomes_prefetch_${PBS_JOBID}_XXXX")
-prefetch_summary_file="$prefetch_tmpdir/.braingnomes_prefetch_summary_${PBS_JOBID}.json"
-prefetch_manifest_file="$prefetch_tmpdir/.braingnomes_prefetch_manifest_${PBS_JOBID}.json"
-touch "$prefetch_summary_file" "$prefetch_manifest_file"
 
 # Resolve bind paths: templateflow_home, script dir, prefetch temp dir,
 # and (if set) the prefetch state file's parent directory so the Python
@@ -74,11 +65,19 @@ touch "$prefetch_summary_file" "$prefetch_manifest_file"
 prefetch_state_dir=""
 if [ -n "$prefetch_state_file" ]; then
   prefetch_state_dir=$(dirname "$prefetch_state_file")
-  [ ! -d "$prefetch_state_dir" ] && mkdir -p "$prefetch_state_dir"
+  if [[ $debug_pipeline -eq 0 ]]; then mkdir -p "$prefetch_state_dir"; fi
 fi
 
-bind_args=()
-bind_paths=("$templateflow_home" "$prefetch_script_dir" "$prefetch_tmpdir" "$prefetch_state_dir")
+bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_container_tmp_prepare "$templateflow_home" "$prefetch_script_dir" "$prefetch_state_dir"
+
+# The invocation already owns a private directory. A preview only needs
+# the names, and the container sees them through the short mount.
+prefetch_summary_file="$bg_ctmp_host_dir/prefetch_summary.json"
+prefetch_manifest_file="$bg_ctmp_host_dir/prefetch_manifest.json"
+
+bind_args=("-B" "$bg_ctmp_bind")
+bind_paths=("$templateflow_home" "$prefetch_script_dir" "$prefetch_state_dir")
 for path in "${bind_paths[@]}"; do
   [ -z "$path" ] && continue
   bind_args+=("-B" "$path:$path")
@@ -135,11 +134,10 @@ PY
 log_message INFO "Prefetching TemplateFlow resources into $templateflow_home for spaces: $prefetch_spaces"
 start_time=$(date +%s)
 
-bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTED"
-
 # export necessary environment variables for the container
 rel $rel_flag $log_flag export TEMPLATEFLOW_HOME="$templateflow_home"
 rel $rel_flag $log_flag export APPTAINERENV_TEMPLATEFLOW_HOME="$templateflow_home"
+rel $rel_flag $log_flag export SINGULARITYENV_TEMPLATEFLOW_HOME="$templateflow_home"
 
 # run the TemplateFlow prefetch helper inside the fMRIPrep container
 prefetch_extra_args=()
@@ -150,13 +148,14 @@ fi
 rel $rel_flag $log_flag singularity exec --cleanenv --containall "${bind_args[@]}" \
   "$prefetch_container" python "$prefetch_script" \
   --output-spaces "$prefetch_spaces" \
-  --summary-json "$prefetch_summary_file" \
-  --manifest-json "$prefetch_manifest_file" \
+  --summary-json "$bg_ctmp_mount/prefetch_summary.json" \
+  --manifest-json "$bg_ctmp_mount/prefetch_manifest.json" \
   --state-file "$prefetch_state_file" \
   "${prefetch_extra_args[@]}" \
   --scheduler-job-id "$PBS_JOBID" &
 cmd_pid=$!
 run_bg_and_wait "$cmd_pid" cmd_status
+bg_container_tmp_restore_env
 
 if [[ $cmd_status -eq 0 ]]; then
   if [[ -s "$prefetch_manifest_file" ]]; then
@@ -171,7 +170,6 @@ else
   log_message ERROR "TemplateFlow prefetch failed (exit code $cmd_status)"
 fi
 
-rm -f "$prefetch_summary_file" "$prefetch_manifest_file"
-[ -n "$prefetch_tmpdir" ] && rm -rf "$prefetch_tmpdir"
+bg_container_tmp_finish "$cmd_status"
 
 exit $cmd_status

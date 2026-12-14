@@ -67,14 +67,18 @@ bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTE
 # expose TemplateFlow cache inside the container
 rel $rel_flag $log_flag export TEMPLATEFLOW_HOME="$templateflow_home"
 rel $rel_flag $log_flag export APPTAINERENV_TEMPLATEFLOW_HOME="$templateflow_home"
+rel $rel_flag $log_flag export SINGULARITYENV_TEMPLATEFLOW_HOME="$templateflow_home"
+
+bg_container_tmp_prepare "$bg_bids_bind" "$loc_scratch" "$loc_mriqc_root" "$templateflow_home"
 
 # to trap sigterm, we need to background the main compute and then wait (during which time signals are received)
-rel $rel_flag $log_flag singularity run --cleanenv --net --network none -B "$bg_bids_bind" -B "$loc_scratch" \
+rel $rel_flag $log_flag singularity run --cleanenv --containall --net --network none -B "$bg_ctmp_bind" -B "$bg_bids_bind" -B "$loc_scratch" \
   -B "$loc_mriqc_root" -B "$templateflow_home" "$mriqc_container" \
   "$loc_bids_root" "$loc_mriqc_root/" participant \
   $cli_options & # all options setup by submit_mriqc()
 cmd_pid=$!
 run_bg_and_wait "$cmd_pid" cmd_status
+bg_container_tmp_finish "$cmd_status"
 
 if [[ $cmd_status -eq 0 ]]; then
   cleanup_fail_marker "$complete_file"

@@ -17,6 +17,22 @@
   Sealed workers preserve comma-separated options across child submissions.
   Slurm flags that suppress acknowledgements, simulate submission, or wait
   for completion conflict with asynchronous job tracking.
+* Every Singularity/Apptainer container invocation (HeuDiConv, fMRIPrep, MRIQC,
+  AROMA, fsaverage setup, TemplateFlow prefetch/query planning, and FSL
+  commands) now binds a private per-invocation host temporary directory under
+  `compute_environment.container_tmp_directory` (defaulting to
+  `<scratch_directory>/container_tmp`) to a short in-container mount path
+  `compute_environment.container_tmp_mount` (defaulting to `/ctmp`). Both
+  `APPTAINER_*`/`SINGULARITY_*` and `APPTAINERENV_TMPDIR`/`SINGULARITYENV_TMPDIR`
+  are exported under `--cleanenv --containall` so AF_UNIX sockets (such as
+  Python `multiprocessing.Manager`) stay short and temporary files use the
+  selected storage. Preflight checks writability and rejects unsafe mounts
+  and bind collisions. Per-invocation records distinguish process exit codes
+  from application success checks. Either type of failure retains scratch.
+* Scheduled project workers create private host `TMPDIR` directories under
+  `<scratch_directory>/worker_tmp` when scratch is absolute and contains no
+  whitespace. Set the submitting shell's `TMPDIR` before launching R or the
+  CLI on clusters with limited node `/tmp`. See the README for NFS guidance.
 * Workers update SQLite directly with a 250 ms lock timeout and randomized
   exponential backoff for up to 40 seconds per update. Signal handlers cap
   retries at five seconds. Inspection shows committed records and warns about

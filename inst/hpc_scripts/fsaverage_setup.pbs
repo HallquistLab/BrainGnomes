@@ -52,7 +52,8 @@ bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTE
 # GNU cp's archive mode without metadata preservation as a compatible fallback.
 fsaverage_dest="${loc_mrproc_root}/sourcedata/freesurfer/fsaverage"
 rel $rel_flag mkdir -p "$fsaverage_dest"
-rel $rel_flag singularity exec --cleanenv --containall -B "$loc_mrproc_root" "$fmriprep_container" \
+bg_container_tmp_prepare "$loc_mrproc_root"
+rel $rel_flag singularity exec --cleanenv --containall -B "$bg_ctmp_bind" -B "$loc_mrproc_root" "$fmriprep_container" \
     sh -c '
       set -eu
       source_dir="$1"
@@ -69,6 +70,7 @@ rel $rel_flag singularity exec --cleanenv --containall -B "$loc_mrproc_root" "$f
     ' sh /opt/freesurfer/subjects/fsaverage "$fsaverage_dest" &
 cmd_pid=$!
 run_bg_and_wait "$cmd_pid" cmd_status
+bg_container_tmp_finish "$cmd_status"
 
 log_message DEBUG "Exit status of fsaverage_setup is $cmd_status"
 

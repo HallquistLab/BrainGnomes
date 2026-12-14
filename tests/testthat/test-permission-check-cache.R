@@ -37,11 +37,11 @@ test_that("collect_submit_permission_issues caches repeated project-level checks
   )
 
   # With path-only cache keys:
-  #  Call 1 (sub-01): logs/sub-01 (1), track.sqlite (2), scratch (3), postproc/sub-01 (4)
-  #    (stderr dirname = stdout dirname → cache hit, no new call)
-  #  Call 2 (sub-02): logs/sub-02 (5), postproc/sub-02 (6)
-  #    (track.sqlite, scratch → cache hits; stderr dirname → cache hit of logs/sub-02)
-  expect_equal(n_calls, 6L)
+  #  Call 1 (sub-01): logs/sub-01 (1), track.sqlite (2), scratch (3), postproc/sub-01 (4),
+  #    scratch/container_tmp (5) (stderr dirname = stdout dirname → cache hit, no new call)
+  #  Call 2 (sub-02): logs/sub-02 (6), postproc/sub-02 (7)
+  #    (track.sqlite, scratch, scratch/container_tmp → cache hits; stderr dirname → cache hit of logs/sub-02)
+  expect_equal(n_calls, 7L)
 })
 
 test_that("submit_subjects reuses one permission-check cache across subjects", {

@@ -423,6 +423,21 @@ rebase_project_template <- function(scfg, project_directory, default_dirs) {
       )
     }
   }
+  # Rebase container_tmp_directory when it lived inside the template root so a
+  # new project never shares temporary scratch space with its template.
+  ctmp_dir <- if (is.list(scfg$compute_environment)) scfg$compute_environment$container_tmp_directory else NULL
+  if (checkmate::test_string(ctmp_dir) && checkmate::test_string(old_root)) {
+    ctmp_norm <- path.expand(ctmp_dir)
+    absolute <- grepl("^(/|[A-Za-z]:[/\\\\]|\\\\\\\\)", ctmp_norm)
+    if (!absolute) ctmp_norm <- file.path(old_root, ctmp_norm)
+    ctmp_norm <- normalize_template_directory(ctmp_norm)
+    ctmp_key <- if (.Platform$OS.type == "windows") tolower(ctmp_norm) else ctmp_norm
+    root_key <- if (.Platform$OS.type == "windows") tolower(old_root) else old_root
+    if (identical(ctmp_key, root_key) || startsWith(ctmp_key, paste0(root_key, "/"))) {
+      suffix <- substring(ctmp_norm, nchar(old_root) + 1L)
+      scfg$compute_environment$container_tmp_directory <- paste0(project_directory, suffix)
+    }
+  }
   # Relative validator reports resolve under the new log directory at execution.
   if (checkmate::test_string(scfg$bids_validation$outfile)) {
     scfg$bids_validation$outfile <- basename(scfg$bids_validation$outfile)
@@ -1225,6 +1240,30 @@ setup_compute_environment <- function(scfg = list(), fields = NULL) {
         "Specify project-wide default scheduler arguments inherited by all explicit and implicit stages (e.g., {sched_hint}). Press Enter when done."
       )
     ))
+  }
+
+  if ("compute_environment/container_tmp_directory" %in% fields) {
+    default_ctmp <- scfg$compute_environment$container_tmp_directory
+    if (!checkmate::test_string(default_ctmp)) default_ctmp <- default_container_tmp_directory(scfg)
+    ctmp_input <- prompt_input(
+      prompt = "Container temp base directory:",
+      instruct = "Choose a writable absolute path with room for concurrent containers (default scratch_directory/container_tmp). If Python reports NFS cleanup errors, use adequately sized local scratch.",
+      type = "character", len = 1L, default = default_ctmp
+    )
+    scfg$compute_environment$container_tmp_directory <- normalize_project_path(ctmp_input)
+  }
+
+  if ("compute_environment/container_tmp_mount" %in% fields) {
+    default_mount <- validate_char(scfg$compute_environment$container_tmp_mount, empty_value = NULL)
+    if (is.null(default_mount)) default_mount <- default_container_tmp_mount()
+    mount_input <- prompt_input(
+      prompt = "Container temp mount point:",
+      instruct = "Specify a short absolute in-container mount path for TMPDIR (default: /ctmp). Avoid system paths such as /tmp or project bind paths.",
+      type = "character", len = 1L, default = default_mount
+    )
+    scfg$compute_environment$container_tmp_mount <- validate_container_tmp_mount(
+      mount_input, bind_paths = project_container_bind_paths(scfg)
+    )
   }
 
   if ("compute_environment/flywheel" %in% fields) {

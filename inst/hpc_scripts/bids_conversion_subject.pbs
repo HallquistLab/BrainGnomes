@@ -113,12 +113,14 @@ if [[ -n "${conversion_stage:-}" && -f "$stage/reused.json" ]]; then
   log_message INFO "Reusing verified staged HeuDiConv output"
   cmd_status=0
 else
-  rel $rel_flag $log_flag singularity run --cleanenv --containall -B "$loc_bids_root" -B "$loc_sub_dicoms" -B "$heuristic_dir" \
+  bg_container_tmp_prepare "$loc_bids_root" "$loc_sub_dicoms" "$heuristic_dir"
+  rel $rel_flag $log_flag singularity run --cleanenv --containall -B "$bg_ctmp_bind" -B "$loc_bids_root" -B "$loc_sub_dicoms" -B "$heuristic_dir" \
    "$heudiconv_container" --files "$loc_sub_dicoms" -s "$sub_id" $ses_flag \
     -f "$heudiconv_heuristic" -c dcm2niix \
     -o "$loc_bids_root" $cli_options &
   cmd_pid=$!
   run_bg_and_wait "$cmd_pid" cmd_status
+  bg_container_tmp_finish "$cmd_status"
 fi
 
 if [[ $cmd_status -eq 0 ]]; then

@@ -658,11 +658,17 @@ run_fsl_command <- function(args, fsldir=NULL, echo=TRUE, run=TRUE, intern=FALSE
   if (length(args) > 1L) args <- paste(args, collapse=" ")
 
   if (!is.null(fsl_img)) {
-    # if we are using a singularity container, always look inside the container for FSLDIR
     checkmate::assert_file_exists(fsl_img, access = "r")
-    fsldir <- suppressWarnings(system2("singularity", c("exec", fsl_img, "printenv", "FSLDIR"), stdout = TRUE, stderr = FALSE))
-    fsldir <- if (length(fsldir) > 0L) trimws(fsldir[1L]) else ""
-    if (!nzchar(fsldir)) stop("Cannot find FSLDIR inside singularity container")
+    bind_paths <- unique(normalizePath(c(bind_paths, getwd(), tempdir()), winslash = "/"))
+    check_container_host_path(bind_paths)
+    # Each probe runs in its own container. Finalize its scratch before the
+    # next launch, including when it reports a nonzero status with output.
+    fsldir <- run_fsl_container(fsl_img, c("printenv", "FSLDIR"), "fsl_dir",
+                                stdout = TRUE, stderr = FALSE)
+    if (!is.null(attr(fsldir, "status")) || !length(fsldir) || !nzchar(trimws(fsldir[[1L]]))) {
+      stop("Cannot find FSLDIR inside singularity container")
+    }
+    fsldir <- trimws(fsldir[[1L]])
   } else if (is.null(fsldir)) {
     # look for FSLDIR in system environment if not passed in
     fsldir <- trimws(Sys.getenv("FSLDIR", unset = ""))
@@ -698,12 +704,8 @@ run_fsl_command <- function(args, fsldir=NULL, echo=TRUE, run=TRUE, intern=FALSE
   fslconf_path <- file.path(fsldir, "etc", "fslconf", "fsl.sh")
   if (!is.null(fsl_img)) {
     # In container mode, FSLDIR usually refers to a path that only exists inside the image.
-    fslconf_status <- suppressWarnings(system2(
-      "singularity",
-      c("exec", fsl_img, "test", "-f", fslconf_path),
-      stdout = FALSE,
-      stderr = FALSE
-    ))
+    fslconf_status <- run_fsl_container(fsl_img, c("test", "-f", fslconf_path), "fsl_conf",
+                                        stdout = FALSE, stderr = FALSE)
     if (!identical(as.integer(fslconf_status), 0L)) {
       stop("Resolved FSLDIR is invalid (missing etc/fslconf/fsl.sh): ", fsldir)
     }
@@ -713,43 +715,29 @@ run_fsl_command <- function(args, fsldir=NULL, echo=TRUE, run=TRUE, intern=FALSE
 
   # Avoid poisoning host environment with container-only FSLDIR values.
   if (is.null(fsl_img)) Sys.setenv(FSLDIR=fsldir)
-  fslsetup <- paste0("FSLDIR=", fsldir, "; PATH=${FSLDIR}/bin:${PATH}; . ${FSLDIR}/etc/fslconf/fsl.sh; ${FSLDIR}/bin/")
-
-  # Command to run (basic or singularity-wrapped)
+  fslsetup <- paste0("FSLDIR=", shQuote(fsldir, type = "sh"),
+                     '; PATH="${FSLDIR}/bin:${PATH}"; . "${FSLDIR}/etc/fslconf/fsl.sh"; "${FSLDIR}/bin/"')
   base_cmd <- paste0(fslsetup, args)
-
-  if (!is.null(fsl_img)) {
-    # Get absolute working directory and always make this available to singularity
-    bind_paths <- unique(c(bind_paths, getwd(), tempdir()))
-    bind_str <- paste(sapply(bind_paths, function(x) paste0("-B ", normalizePath(x))), collapse = " ")
-    
-    singularity_cmd <- paste(
-      "singularity exec",
-      bind_str,
-      fsl_img,
-      "bash -c",
-      shQuote(base_cmd)
-    )
-    full_cmd <- singularity_cmd
-  } else {
-    full_cmd <- base_cmd
-  }
-
-  ofile <- tempfile(pattern="stdout")
+  ofile <- tempfile(pattern = "stdout")
   efile <- tempfile(pattern = "stderr")
-  full_cmd <- paste(full_cmd, ">", shQuote(ofile), "2>", shQuote(efile))
+  on.exit(unlink(c(ofile, efile), expand = FALSE), add = TRUE)
 
   if (use_lgr) {
     to_log(lg, "info", "FSL command: {args}")
-    to_log(lg, "debug", "Shell command: {full_cmd}")
+    to_log(lg, "debug", "FSL shell command: {base_cmd}")
   } else if (checkmate::test_string(log_file)) {
     cat(args, file=log_file, append=TRUE, sep="\n")
-    # cat("FSL command: ", full_cmd, "\n")
   }
 
   if (isTRUE(echo) && !use_lgr) cat(args, "\n")
 
-  retcode <- if (isTRUE(run)) system(full_cmd) else 0 # return 0 if not run
+  retcode <- if (!isTRUE(run)) {
+    0L
+  } else if (!is.null(fsl_img)) {
+    run_fsl_container(fsl_img, c("bash", "-c", base_cmd), "fsl", bind_paths, ofile, efile)
+  } else {
+    system(paste(base_cmd, ">", shQuote(ofile), "2>", shQuote(efile)))
+  }
 
   if (file.exists(efile)) {
     stderr <- readLines(efile, warn = FALSE)

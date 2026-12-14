@@ -792,6 +792,17 @@ submit_fsaverage_setup <- function(scfg, sequence_id = NULL) {
   checkmate::assert_directory_exists(scfg$metadata$fmriprep_directory)
   checkmate::assert_file_exists(scfg$compute_environment$fmriprep_container)
 
+  ctmp_fsavg <- tryCatch(
+    resolve_container_tmp_config(scfg, bind_paths = scfg$metadata$fmriprep_directory),
+    error = function(e) {
+      if (checkmate::test_string(validate_char(scfg$compute_environment$container_tmp_directory, empty_value = NULL)) ||
+          checkmate::test_string(default_container_tmp_directory(scfg))) {
+        stop(e)
+      }
+      NULL
+    }
+  )
+
   stdout_log <- glue("{scfg$metadata$log_directory}/cp_fsaverage_setup_jobid-%j_{format(Sys.time(), '%d%b%Y_%H.%M.%S')}.out")
   stderr_log <- glue("{scfg$metadata$log_directory}/cp_fsaverage_setup_jobid-%j_{format(Sys.time(), '%d%b%Y_%H.%M.%S')}.err")
   env_variables <- c(
@@ -803,7 +814,11 @@ submit_fsaverage_setup <- function(scfg, sequence_id = NULL) {
     upd_job_status_path = system.file("upd_job_status.R", package = "BrainGnomes"),
     add_parent_path = system.file("add_parent.R", package = "BrainGnomes"),
     loc_mrproc_root = scfg$metadata$fmriprep_directory,
-    fmriprep_container = scfg$compute_environment$fmriprep_container
+    fmriprep_container = scfg$compute_environment$fmriprep_container,
+    if (!is.null(ctmp_fsavg)) c(
+      container_tmp_directory = ctmp_fsavg$host_directory,
+      container_tmp_mount = ctmp_fsavg$mount_target
+    )
   )
   
   # get resource allocation request & scheduler arguments (merging defaults into configured record)
@@ -839,7 +854,8 @@ submit_fsaverage_setup <- function(scfg, sequence_id = NULL) {
   pf_issues <- c(
     check_write_target(scfg$metadata$log_directory, "log directory"),
     check_write_target(scfg$metadata$fmriprep_directory, "fmriprep directory"),
-    check_write_target(tracking_sqlite_db, "job tracking SQLite database")
+    check_write_target(tracking_sqlite_db, "job tracking SQLite database"),
+    if (!is.null(ctmp_fsavg)) check_write_target(ctmp_fsavg$host_directory, "container temporary directory")
   )
   if (length(pf_issues) > 0L) {
     stop("Preflight permission check failed for fsaverage_setup:\n",
@@ -1028,13 +1044,16 @@ find_container_runtime <- function() {
 
 run_prefetch_query_plan_command <- function(runtime, cmd_args, env) {
   tryCatch(
-    suppressWarnings(system2(runtime, cmd_args, stdout = TRUE, stderr = TRUE, env = env)),
+    suppressWarnings(system2(runtime, container_shell_words(cmd_args),
+                             stdout = TRUE, stderr = TRUE, env = container_command_env(env))),
     error = function(e) structure(character(0), status = 1L)
   )
 }
 
 resolve_prefetch_query_plan <- function(container_path, script_path, requested_spaces, templateflow_home,
-                                        include_cifti_defaults = FALSE) {
+                                        include_cifti_defaults = FALSE,
+                                        container_tmp_directory = NULL,
+                                        container_tmp_mount = NULL) {
   if (!checkmate::test_file_exists(container_path) || !checkmate::test_file_exists(script_path)) {
     return(NULL)
   }
@@ -1052,7 +1071,20 @@ resolve_prefetch_query_plan <- function(container_path, script_path, requested_s
     script_dir,
     normalizePath(summary_dir, winslash = "/", mustWork = TRUE)
   ))
-  bind_args <- unlist(lapply(bind_dirs, function(path) c("-B", paste0(path, ":", path))), use.names = FALSE)
+  check_container_host_path(bind_dirs)
+  ctmp <- prepare_r_container_tmp(
+    base_dir = container_tmp_directory,
+    mount_target = container_tmp_mount,
+    bind_paths = bind_dirs,
+    invocation_label = "prefetch_plan"
+  )
+  ctmp_status <- 1L
+  on.exit(finish_r_container_tmp(ctmp, exit_code = ctmp_status), add = TRUE)
+
+  bind_args <- c(
+    "-B", ctmp$bind_spec,
+    unlist(lapply(bind_dirs, function(path) c("-B", paste0(path, ":", path))), use.names = FALSE)
+  )
 
   cmd_args <- c(
     "exec", "--cleanenv", "--containall",
@@ -1068,13 +1100,17 @@ resolve_prefetch_query_plan <- function(container_path, script_path, requested_s
     cmd_args <- c(cmd_args, "--include-cifti-defaults")
   }
 
+  tf_norm <- normalizePath(templateflow_home, winslash = "/", mustWork = FALSE)
   env <- c(
-    TEMPLATEFLOW_HOME = normalizePath(templateflow_home, winslash = "/", mustWork = FALSE),
-    APPTAINERENV_TEMPLATEFLOW_HOME = normalizePath(templateflow_home, winslash = "/", mustWork = FALSE)
+    TEMPLATEFLOW_HOME = tf_norm,
+    APPTAINERENV_TEMPLATEFLOW_HOME = tf_norm,
+    SINGULARITYENV_TEMPLATEFLOW_HOME = tf_norm,
+    ctmp$env
   )
 
   out <- run_prefetch_query_plan_command(runtime, cmd_args, env)
   status <- attr(out, "status")
+  ctmp_status <- if (is.null(status)) 0L else as.integer(status)
   if (!is.null(status) && !identical(status, 0L)) return(NULL)
   if (!checkmate::test_file_exists(summary_file)) return(NULL)
 
@@ -1216,11 +1252,26 @@ submit_prefetch_templates <- function(scfg, steps, sequence_id = NULL) {
     return(NULL)
   }
 
+  ctmp_prefetch <- tryCatch(
+    resolve_container_tmp_config(
+      scfg,
+      bind_paths = c(tf_home, dirname(script_path), dirname(prefetch_state_file))
+    ),
+    error = function(e) {
+      if (checkmate::test_string(validate_char(scfg$compute_environment$container_tmp_directory, empty_value = NULL)) ||
+          checkmate::test_string(default_container_tmp_directory(scfg))) {
+        stop(e)
+      }
+      NULL
+    }
+  )
+
   # preflight permission checks for project-level paths
   pf_issues <- c(
     check_write_target(scfg$metadata$log_directory, "log directory"),
     check_write_target(tf_home, "templateflow_home directory"),
-    check_write_target(prefetch_state_file, "prefetch state file")
+    check_write_target(prefetch_state_file, "prefetch state file"),
+    if (!is.null(ctmp_prefetch)) check_write_target(ctmp_prefetch$host_directory, "container temporary directory")
   )
   if (length(pf_issues) > 0L) {
     stop("Preflight permission check failed for prefetch_templates:\n",
@@ -1238,7 +1289,9 @@ submit_prefetch_templates <- function(scfg, steps, sequence_id = NULL) {
     script_path = script_path,
     requested_spaces = fetch_spaces,
     templateflow_home = tf_home,
-    include_cifti_defaults = include_cifti_defaults
+    include_cifti_defaults = include_cifti_defaults,
+    container_tmp_directory = if (!is.null(ctmp_prefetch)) ctmp_prefetch$host_directory else NULL,
+    container_tmp_mount = if (!is.null(ctmp_prefetch)) ctmp_prefetch$mount_target else NULL
   )
   current_query_signature <- if (!is.null(prefetch_plan$query_signature)) {
     as.character(prefetch_plan$query_signature)
@@ -1310,7 +1363,11 @@ submit_prefetch_templates <- function(scfg, steps, sequence_id = NULL) {
     prefetch_include_cifti_defaults = if (isTRUE(include_cifti_defaults)) "TRUE" else "FALSE",
     templateflow_home = tf_home,
     prefetch_state_file = prefetch_state_file,
-    log_level = scfg$log_level
+    log_level = scfg$log_level,
+    if (!is.null(ctmp_prefetch)) c(
+      container_tmp_directory = ctmp_prefetch$host_directory,
+      container_tmp_mount = ctmp_prefetch$mount_target
+    )
   )
 
   tracking_args <- list(

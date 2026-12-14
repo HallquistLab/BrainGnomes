@@ -86,15 +86,15 @@ test_that("run_fsl_command accepts singularity FSLDIR that is host-invisible", {
       if (identical(command, "singularity") &&
           length(args) >= 4L &&
           identical(args[[1]], "exec") &&
-          identical(args[[3]], "printenv") &&
-          identical(args[[4]], "FSLDIR")) {
+          "printenv" %in% args &&
+          "FSLDIR" %in% args) {
         return("/opt/fsl-6.0.7.16")
       }
       if (identical(command, "singularity") &&
           length(args) >= 4L &&
           identical(args[[1]], "exec") &&
-          identical(args[[3]], "test") &&
-          identical(args[[4]], "-f")) {
+          "test" %in% args &&
+          "-f" %in% args) {
         return(0L)
       }
       character(0)

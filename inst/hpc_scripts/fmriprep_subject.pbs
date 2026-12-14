@@ -97,14 +97,18 @@ bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTE
 
 # export necessary environment variables for fmriprep in singularity
 rel $rel_flag $log_flag export APPTAINERENV_TEMPLATEFLOW_HOME="$templateflow_home" # set the environment variable for templateflow in the singularity container
+rel $rel_flag $log_flag export SINGULARITYENV_TEMPLATEFLOW_HOME="$templateflow_home"
 rel $rel_flag $log_flag export APPTAINERENV_FS_LICENSE="$fs_license_file" # set the environment variable for freesurfer license in the singularity container
+rel $rel_flag $log_flag export SINGULARITYENV_FS_LICENSE="$fs_license_file"
+
+bg_container_tmp_prepare "$bg_bids_bind" "$loc_scratch" "$loc_mrproc_root" "$templateflow_home" "$fs_dir"
 
 # to trap sigterm, we need to background the main compute and then wait (during which time signals are received)
 # disable ERR trap in the subshell so fmriprep's non-zero exit (even on success) does not write a fail file
 (
   set +eE
   trap - ERR
-  rel $rel_flag $log_flag singularity run --cleanenv --containall --net --network none -B "$bg_bids_bind" -B "$loc_scratch" \
+  rel $rel_flag $log_flag singularity run --cleanenv --containall --net --network none -B "$bg_ctmp_bind" -B "$bg_bids_bind" -B "$loc_scratch" \
     -B "$loc_mrproc_root" -B "$templateflow_home" -B "$fs_dir" "$fmriprep_container" \
     "$loc_bids_root" "$loc_mrproc_root/" participant \
     $cli_options # all options setup by submit_fmriprep()
@@ -114,6 +118,7 @@ run_bg_and_wait "$cmd_pid" cmd_status
 
 # fmriprep may exit non-zero even when it completes successfully.
 success=$(grep -q "fMRIPrep finished successfully!" "$stdout_log" && echo 0 || echo 1)
+bg_container_tmp_finish "$cmd_status" "" "$success"
 
 log_message DEBUG "Exit status of fmriprep is $cmd_status, success is $success"
 

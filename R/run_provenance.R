@@ -603,6 +603,14 @@ record_run_provenance <- function(scfg, run_id, execution, debug = FALSE,
         environment_defaults = as.list(env_redacted)
       )
     },
+    container_tmp = tryCatch(
+      resolve_container_tmp_config(scfg),
+      error = function(e) list(
+        configured_directory = NA_character_,
+        host_directory = NA_character_,
+        mount_target = default_container_tmp_mount()
+      )
+    ),
     artifacts = artifacts,
     files = list(
       provenance = normalizePath(

@@ -224,6 +224,16 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
   header <- leading_lines[grepl("^#(SBATCH|PBS)([[:space:]]|$)", leading_lines)]
   wrapper <- file.path(execution_dir, "worker.sh")
   sqlite_path <- if (!"sqlite_db" %in% names(env_variables) || is.na(env_variables[["sqlite_db"]])) "" else env_variables[["sqlite_db"]]
+  ctmp_root <- if ("container_tmp_directory" %in% names(env_variables) && !is.na(env_variables[["container_tmp_directory"]])) {
+    env_variables[["container_tmp_directory"]]
+  } else if ("BG_CONTAINER_TMP_ROOT" %in% names(env_variables) && !is.na(env_variables[["BG_CONTAINER_TMP_ROOT"]])) {
+    env_variables[["BG_CONTAINER_TMP_ROOT"]]
+  } else ""
+  ctmp_mount <- if ("container_tmp_mount" %in% names(env_variables) && !is.na(env_variables[["container_tmp_mount"]])) {
+    env_variables[["container_tmp_mount"]]
+  } else if ("BG_CONTAINER_TMP_MOUNT" %in% names(env_variables) && !is.na(env_variables[["BG_CONTAINER_TMP_MOUNT"]])) {
+    env_variables[["BG_CONTAINER_TMP_MOUNT"]]
+  } else default_container_tmp_mount()
   fallback_dir <- if (nzchar(sqlite_path)) worker_fallback_dir(sqlite_path) else file.path(contract$directory, "fallback")
   header_json <- jsonlite::toJSON(list(schema_version = "brain-gnomes-worker-status-v1",
     contract_id = contract$contract_id, stage = value_or_default(contract$stage, "-"),
@@ -244,9 +254,12 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     paste0("BG_RUNTIME_LIBRARY=", shQuote(runtime$library)),
     paste0("BG_RUNTIME_SOURCE=", shQuote(if (is.null(runtime$source)) "" else runtime$source)),
     paste0("BG_RUNTIME_LOADER=", shQuote(runtime$loader)),
+    paste0("export BG_WORKER_TMP_ROOT=", shQuote(value_or_default(contract$worker_tmp_root, ""))),
+    paste0("BG_CONTAINER_TMP_ROOT=", shQuote(ctmp_root)),
+    paste0("BG_CONTAINER_TMP_MOUNT=", shQuote(ctmp_mount)),
     paste0("pkg_dir=", shQuote(runtime$helpers)),
     paste0("R_LIBS_USER=", shQuote(env_variables[["R_LIBS_USER"]])),
-    "export BG_ATTEMPT_ID BG_JOB_MANIFEST BG_CONTRACT_DIRECTORY BG_RUNTIME_BUNDLE BG_RUNTIME_LIBRARY BG_RUNTIME_SOURCE BG_RUNTIME_LOADER pkg_dir R_LIBS_USER sqlite_db",
+    "export BG_ATTEMPT_ID BG_JOB_MANIFEST BG_CONTRACT_DIRECTORY BG_RUNTIME_BUNDLE BG_RUNTIME_LIBRARY BG_RUNTIME_SOURCE BG_RUNTIME_LOADER BG_CONTAINER_TMP_ROOT BG_CONTAINER_TMP_MOUNT pkg_dir R_LIBS_USER sqlite_db",
     # Every copied worker uses exactly these sealed helper paths, including
     # dynamic children submitted with an inherited environment.
     vapply(intersect(executable_names, names(env_variables)), function(name) {
@@ -306,7 +319,7 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     'export BG_EXECUTION="$(date -u +%s%N)-${BG_RESTART}-$$-${RANDOM}"',
     # Embed the emergency fallback reporter so even a damaged runtime can report bootstrap failure.
     readLines(file.path(runtime$directory, "worker_fallback.sh"), warn = FALSE),
-    'bg_phase=BOOTSTRAP', 'bg_child=', 'bg_signal_name=-',
+    'bg_worker_tmp=', 'bg_phase=BOOTSTRAP', 'bg_child=', 'bg_signal_name=-',
     'bg_exit() {',
     '  bg_code=$?; trap - EXIT',
     '  if [[ "$bg_phase" == BOOTSTRAP ]]; then',
@@ -314,6 +327,13 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     '  elif [[ -n "$sqlite_db" && "$BG_TASK_ID" == "allocation" ]]; then',
     paste('   ', shQuote(rscript), '--vanilla', shQuote(bridge),
           '"$bg_code" "$bg_signal_name" || bg_fallback_event EXIT "$bg_code"'),
+    '  fi',
+    '  if [[ -n "$bg_worker_tmp" ]]; then',
+    '    if [[ "$bg_code" == 0 && "$bg_signal_name" == - ]]; then',
+    '      rm -rf -- "$bg_worker_tmp" || echo "Cannot clean worker TMPDIR $bg_worker_tmp" >&2',
+    '    else',
+    '      echo "Retaining worker TMPDIR $bg_worker_tmp" >&2',
+    '    fi',
     '  fi',
     '  exit "$bg_code"',
     '}',
@@ -338,6 +358,13 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     paste0('[ "$(md5sum ', shQuote(execution_checksums), ' | cut -d " " -f 1)" = ',
            shQuote(expected_execution), ' ] || exit 1'),
     paste0("(cd ", shQuote(execution_dir), " && md5sum -c checksums.md5 >/dev/null) || exit 1"),
+    # Create scratch before the very first Rscript, including array tasks.
+    # A failed allocation must reach the fallback trap before R tries /tmp.
+    'if [[ -n "$BG_WORKER_TMP_ROOT" ]]; then',
+    '  mkdir -p -- "$BG_WORKER_TMP_ROOT" || exit 1',
+    '  bg_worker_tmp=$(mktemp -d "$BG_WORKER_TMP_ROOT/bg-worker-$BG_TASK_ID.XXXXXXXX") || exit 1',
+    '  export TMPDIR="$bg_worker_tmp"',
+    'fi',
     # Wait on a background bootstrap so TERM can interrupt a contended STARTED write.
     paste(shQuote(rscript), "--vanilla", shQuote(bridge), "&"), 'bg_child=$!',
     'wait "$bg_child" || exit $?', 'bg_child=',

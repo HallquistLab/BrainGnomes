@@ -28,6 +28,7 @@ allocate_job_contract <- function(tracking_sqlite_db, tracking_args) {
     contract_id = contract_id,
     stage = tracking_args$stage,
     unit_key = tracking_args$unit_key,
+    worker_tmp_root = tracking_args$worker_tmp_root,
     directory = contract_dir,
     manifest_path = file.path(contract_dir, "job-manifest.json"),
     receipt_path = file.path(contract_dir, "runtime-receipt.json")
@@ -284,6 +285,14 @@ write_job_manifest <- function(contract, script, scheduler, scheduler_executable
         rendered_command, env_variables
       ),
       environment = contract_environment_table(env_variables),
+      container_tmp = list(
+        host_directory = if (!is.null(env_variables) && "container_tmp_directory" %in% names(env_variables)) {
+          unname(env_variables[["container_tmp_directory"]])
+        } else NA_character_,
+        mount_target = if (!is.null(env_variables) && "container_tmp_mount" %in% names(env_variables)) {
+          unname(env_variables[["container_tmp_mount"]])
+        } else default_container_tmp_mount()
+      ),
       stdout_log = tracking_args$stdout_log,
       stderr_log = tracking_args$stderr_log
     ),
@@ -400,6 +409,12 @@ enrich_job_tracking_args <- function(scfg, tracking_args, stage,
   )
   tracking_args$stdout_log <- stdout_log
   tracking_args$stderr_log <- stderr_log
+  # R chooses its session directory during startup and rejects spaces in TMPDIR.
+  scratch <- scfg$metadata$scratch_directory
+  if (checkmate::test_string(scratch, min.chars = 1L) && is_absolute_project_path(scratch) &&
+      !grepl("[[:space:]]", scratch)) {
+    tracking_args$worker_tmp_root <- file.path(scratch, "worker_tmp")
+  }
   if (checkmate::test_string(run_id) &&
       checkmate::test_string(scfg$metadata$log_directory)) {
     run_dir <- file.path(scfg$metadata$log_directory, "runs", run_id)
@@ -433,12 +448,28 @@ job_runtime_details <- function() {
     "SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID",
     "PBS_JOBID", "PBS_ARRAYID", "PBS_O_HOST", "HOSTNAME"
   ), unset = NA_character_)
+  ctmp_configured <- Sys.getenv("container_tmp_directory", unset = "")
+  if (!nzchar(ctmp_configured)) ctmp_configured <- Sys.getenv("BG_CONTAINER_TMP_ROOT", unset = "")
+  ctmp_resolved <- if (nzchar(ctmp_configured)) {
+    tryCatch(normalize_project_path(ctmp_configured), error = function(e) ctmp_configured)
+  } else {
+    NA_character_
+  }
+  ctmp_mount <- Sys.getenv("container_tmp_mount", unset = "")
+  if (!nzchar(ctmp_mount)) ctmp_mount <- Sys.getenv("BG_CONTAINER_TMP_MOUNT", unset = "")
+  if (!nzchar(ctmp_mount)) ctmp_mount <- default_container_tmp_mount()
   list(
     system = as.list(Sys.info()),
     process_id = Sys.getpid(),
     working_directory = normalizePath(getwd(), winslash = "/", mustWork = TRUE),
     command = commandArgs(trailingOnly = FALSE),
-    scheduler_environment = as.list(scheduler_environment)
+    scheduler_environment = as.list(scheduler_environment),
+    worker_tmpdir = Sys.getenv("TMPDIR", unset = NA_character_),
+    container_tmp = list(
+      configured_directory = if (nzchar(ctmp_configured)) ctmp_configured else NA_character_,
+      resolved_directory = ctmp_resolved,
+      mount_target = ctmp_mount
+    )
   )
 }
 

@@ -81,6 +81,7 @@ log_message INFO Starting aroma for subject $sub_id with mem: $mem and cpus: $SL
 [ -f "${loc_mrproc_root}/sub-${sub_id}.html" ] && mv "${loc_mrproc_root}/sub-${sub_id}.html" "${loc_mrproc_root}/sub-${sub_id}_fmriprep.html"
 
 bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_container_tmp_prepare "$bg_bids_bind" "$loc_scratch" "$loc_mrproc_root"
 # at present, fmripost-aroma does not support an offline mode, so we have to tolerate the risk of a race condition.
 # rel $rel_flag $log_flag singularity run --cleanenv --containall --net --network none -B "$bg_bids_bind" -B "$loc_scratch" \
 
@@ -90,7 +91,7 @@ bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STA
 (
   set +eE
   trap - ERR
-  rel $rel_flag $log_flag singularity run --cleanenv --containall -B "$bg_bids_bind" -B "$loc_scratch" \
+  rel $rel_flag $log_flag singularity run --cleanenv --containall -B "$bg_ctmp_bind" -B "$bg_bids_bind" -B "$loc_scratch" \
     -B "$loc_mrproc_root" "$aroma_container" \
     "$loc_bids_root" "$loc_mrproc_root/" participant \
     $cli_options # all options setup by submit_aroma()
@@ -103,6 +104,7 @@ run_bg_and_wait "$cmd_pid" cmd_status
 # fmripost-aroma somehow decides to throw a non-zero exit status even when it completes successfully.
 # fall back to looking for success string in fmriprep log file
 success=$(grep -q "fMRIPost-AROMA finished successfully!" "$stdout_log" && echo 0 || echo 1)
+bg_container_tmp_finish "$cmd_status" "" "$success"
 
 log_message DEBUG "Exit status of fmripost-aroma is $cmd_status, success is $success"
 
