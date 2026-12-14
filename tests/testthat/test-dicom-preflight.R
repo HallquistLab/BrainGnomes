@@ -164,3 +164,14 @@ test_that("synthetic DICOM headers pass the real HeuDiConv image checks", {
     image, "python", "-B", "/fixtures/preflight_image.py", "/inspector/dicom_preflight.py")
   expect_equal(system2(runtime, container_shell_words(args)), 0L)
 })
+
+test_that("HeuDiConv preserves notop for curated BIDS metadata", {
+  for (flag in c("--bids notop", "-b notop", "--bids=notop")) {
+    cfg <- list(bids_conversion = list(cli_options = paste(flag, "-g all")))
+    expect_equal(heudiconv_options(cfg), paste(flag, "-g all"))
+    cfg$bids_conversion$overwrite <- TRUE
+    expect_equal(heudiconv_options(cfg), paste(flag, "-g all --overwrite"))
+  }
+  expect_equal(heudiconv_options(list()), "--bids")
+  expect_equal(heudiconv_options(list(bids_conversion = list(cli_options = NA_character_))), "--bids")
+})

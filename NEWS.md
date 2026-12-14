@@ -1,5 +1,8 @@
 # BrainGnomes (development version)
 
+* Preserve explicit HeuDiConv `--bids notop` and `-b notop` settings during
+  preflight and conversion so projects can manage their own root metadata.
+
 * Use `preflight_dicoms()` to identify conflicting HeuDiConv study sessions,
   possible repeat T1w scans and heuristic mapping failures before conversion.
   Set `bids_conversion.dicom_preflight` to `"sample"` or `"full"` to check

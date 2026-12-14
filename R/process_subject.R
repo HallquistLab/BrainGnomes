@@ -569,9 +569,17 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
 #' @return Single command-line option string.
 #' @noRd
 heudiconv_options <- function(scfg) {
-  forced_cli <- c("--bids")
-  if (isTRUE(scfg$bids_conversion$overwrite)) forced_cli <- c(forced_cli, "--overwrite")
-  set_cli_options(scfg$bids_conversion$cli_options, forced_cli, collapse = TRUE)
+  options <- scfg$bids_conversion$cli_options
+  if (!length(options) || all(is.na(options))) options <- character()
+  # A second bare --bids overrides --bids notop in HeuDiConv. Preserve an
+  # explicit BIDS option so workers can leave curated dataset metadata alone.
+  if (!any(grepl("(^|[[:space:]])(-b|--bids)([[:space:]=]|$)", options))) {
+    options <- c(options, "--bids")
+  }
+  if (isTRUE(scfg$bids_conversion$overwrite)) {
+    return(set_cli_options(options, "--overwrite", collapse = TRUE))
+  }
+  paste(options, collapse = " ")
 }
 
 submit_bids_conversion <- function(scfg, sub_dir = NULL, sub_id = NULL, ses_id = NULL, env_variables = NULL, sched_script = NULL, sched_args = NULL, parent_ids = NULL, lg = NULL, tracking_sqlite_db = NULL, tracking_args = NULL) {

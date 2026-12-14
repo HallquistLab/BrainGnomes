@@ -454,6 +454,15 @@ bids_conversion:
   cohort_publication: true
 ```
 
+For an existing dataset with curated top-level metadata, set
+`bids_conversion.cli_options` to `"--bids notop"` to keep HeuDiConv from
+generating competing root files in each participant's private directory.
+HeuDiConv also skips participant records in this mode. Supply the dataset
+description and maintain the participant table and shared metadata yourself.
+Check that per-run sidecars contain the required acquisition metadata. Without
+`notop`, the publisher rejects conflicting shared files, including task JSONs
+that differ between scanners or participants.
+
 Use the usual `run_project()` entry point. A run combining conversion with
 downstream work requires an executable `compute_environment.bids_validator`.
 The publisher waits for all selected conversions to settle and excludes a
