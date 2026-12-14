@@ -35,7 +35,23 @@ test_that("publication preserves sessions, freezes readers and quarantines faile
   expect_setequal(readLines(file.path(root, "participants.tsv")), c("participant_id\tage", "sub-A\t30", "sub-B\t23"))
   expect_true(file.exists(file.path(base, c("one_complete", "two_complete"))) |> all())
   expect_false(is.na(parse_complete_time(file.path(base, "one_complete"))))
-  writeLines("later writer", file.path(root, "sub-B", "old.nii"))
+  # Generation views use same-filesystem hard links (zero byte copies) and omit
+  # .heudiconv caches; completed swap backups are reclaimed once durable.
+  same_inode <- function(a, b) {
+    out <- system2("python3", c(
+      "-c", shQuote("import os, sys; sa, sb = os.stat(sys.argv[1]), os.stat(sys.argv[2]); print(int(sa.st_dev == sb.st_dev and sa.st_ino == sb.st_ino))"),
+      shQuote(a), shQuote(b)
+    ), stdout = TRUE)
+    identical(trimws(paste(out, collapse = "")), "1")
+  }
+  expect_true(same_inode(file.path(root, "sub-B", "old.nii"), file.path(report$dataset, "sub-B", "old.nii")))
+  expect_true(same_inode(file.path(root, "sub-A", "ses-one", "test.nii"), file.path(report$dataset, "sub-A", "ses-one", "test.nii")))
+  expect_false(dir.exists(file.path(report$work, "backup")))
+  # Cooperating replacement (unlink + replace, as used by publishers) leaves the
+  # frozen generation view untouched while sharing inodes for unchanged files.
+  replacement_tmp <- file.path(root, "sub-B", ".old.nii.tmp")
+  writeLines("later writer", replacement_tmp)
+  expect_true(file.rename(replacement_tmp, file.path(root, "sub-B", "old.nii")))
   expect_identical(readLines(file.path(report$dataset, "sub-B", "old.nii")), "old")
   expect_equal(system2("python3", c(tool, "publish", input)), 0)
   expect_identical(jsonlite::read_json(file.path(base, "publication.json"))$work, report$work)
@@ -168,6 +184,8 @@ test_that("publication merges sessions.tsv, replaces ses- caches, quarantines pe
   expect_identical(readLines(file.path(root, ".heudiconv", "A", "ses-one", "info", "dicominfo.tsv")), "new-cache-one")
   expect_setequal(readLines(file.path(root, "participants.tsv")), c("participant_id\tage", "sub-A\t30"))
   expect_true(file.exists(file.path(base, "logs", "sub-A", "one_complete")))
+  expect_false(dir.exists(file.path(report$dataset, ".heudiconv")))
+  expect_false(dir.exists(file.path(report$work, "backup")))
 
   # Staged conversion reuse must work immediately after ready(), before publish() ever runs.
   raw <- file.path(base, "raw")
@@ -191,6 +209,12 @@ test_that("publication merges sessions.tsv, replaces ses- caches, quarantines pe
   dir.create(file.path(second, "dataset"), recursive = TRUE)
   expect_equal(system2("python3", c(tool, "prepare", second, root, "A", "one")), 0)
   expect_true(file.exists(file.path(second, "reused.json")))
+  reused_same_inode <- system2("python3", c(
+    "-c", shQuote("import os, sys; sa, sb = os.stat(sys.argv[1]), os.stat(sys.argv[2]); print(int(sa.st_dev == sb.st_dev and sa.st_ino == sb.st_ino))"),
+    shQuote(file.path(first, "dataset", "sub-A", "ses-one", "img.nii")),
+    shQuote(file.path(second, "dataset", "sub-A", "ses-one", "img.nii"))
+  ), stdout = TRUE)
+  expect_identical(trimws(paste(reused_same_inode, collapse = "")), "1")
 })
 
 test_that("generation controller records scheduler metadata and batches pending conversion reconciliation", {
@@ -532,4 +556,24 @@ test_that("BIDS readers hold the canonical lock without flock and honor debug mo
   lock <- file.path(base, ".actual dataset.braingnomes", "lock")
   result <- system2("bash", shQuote(c(script, helper, alias, bin, lock)), stdout = TRUE, stderr = TRUE)
   expect_identical(result, "helper --job_id 456 --status STARTED")
+
+  # Immutable generation views bind read-only without creating a spurious
+  # .dataset.braingnomes/lock directory beside the view.
+  build_dir <- file.path(base, "build-test")
+  view_dir <- file.path(build_dir, "dataset")
+  dir.create(view_dir, recursive = TRUE)
+  evidence <- file.path(base, "bids-validated")
+  writeLines("gen-42", evidence)
+  view_script <- file.path(base, "view-reader.sh")
+  writeLines(c(
+    'set -eu',
+    'source "$1"',
+    'generation_id=gen-42',
+    'generation_evidence="$3"',
+    'bg_bids_reader "$2"',
+    'printf "%s\n" "$bg_bids_bind"'
+  ), view_script)
+  view_res <- system2("bash", shQuote(c(view_script, helper, view_dir, evidence)), stdout = TRUE, stderr = TRUE)
+  expect_identical(view_res, paste0(view_dir, ":", view_dir, ":ro"))
+  expect_false(dir.exists(file.path(build_dir, ".dataset.braingnomes")))
 })

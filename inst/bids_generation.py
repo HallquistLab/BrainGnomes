@@ -132,11 +132,11 @@ def prepare_from_root(stage, root, state, unit, subject, session):
         validate_scope(prior / "dataset", unit, subject, session)
     except (OSError, KeyError, TypeError, ValueError, csv.Error):
         return
-    # Replace the seed completely: the finished conversion may have removed
-    # files or migrated from a legacy cache layout to a modern one.
-    if private_cache.exists():
-        shutil.rmtree(private_cache)
-    shutil.copytree(prior / "dataset", stage / "dataset", dirs_exist_ok=True)
+    # Replace the seed completely using same-filesystem hard links (zero byte
+    # copies): the finished conversion may have removed files or migrated from
+    # a legacy cache layout to a modern one, and HeuDiConv will be skipped.
+    shutil.rmtree(stage / "dataset")
+    clone(prior / "dataset", stage / "dataset")
     put_json(stage / "reused.json", dict(attempt=previous["attempt"]))
 
 
@@ -194,21 +194,21 @@ def ready(stage, subject, session, attempt):
             put_json(index / inputs["key"], dict(stage=str(stage), attempt=attempt))
 
 
-def clone(src, dst, independent=False):
-    """Clone a complete entry. Its regular files are immutable between generations."""
+def clone(src, dst):
+    """Clone a complete entry via same-filesystem hard links (zero byte copies).
+
+    Cooperating publishers never modify canonical files in place (directories
+    are swapped by rename and TSVs are unlinked before rewriting), so hard
+    links isolate overlapping generations without duplicating imaging payloads.
+    """
     if src.is_symlink():
         raise ValueError(f"Cannot seal symbolic link {src}")
     if src.is_dir():
         dst.mkdir()
         for child in src.iterdir():
-            clone(child, dst / child.name, independent)
+            clone(child, dst / child.name)
     elif src.is_file():
-        if independent:
-            # A legacy HeuDiConv run or another cooperating writer can modify
-            # canonical files in place. Isolate the validated generation.
-            shutil.copy2(src, dst)
-        else:
-            os.link(src, dst)
+        os.link(src, dst)
     else:
         raise ValueError(f"Cannot seal special file {src}")
 
@@ -364,9 +364,11 @@ def finish(root, journal):
     """Replay an interrupted publication under the canonical root's exclusive lock."""
     record = json.loads(journal.read_text())
     work = Path(record["work"])
+    backup = work / "backup"
+    backup.mkdir(exist_ok=True)
     for name in record["changes"]:
         replacement = work / "publish" / name
-        old = work / "backup" / name
+        old = backup / name
         dest = root / name
         if replacement.exists():
             if dest.exists():
@@ -384,6 +386,10 @@ def finish(root, journal):
         path.with_name(path.name.removesuffix("_complete") + "_fail").unlink(missing_ok=True)
     put_json(work / "published.json", record)
     journal.unlink()
+    # Reclaim replaced backup trees once the swap is durable and the journal is
+    # cleared. Any earlier generation views retain their own hard links.
+    if backup.exists():
+        shutil.rmtree(backup)
 
 
 def publish(plan, run):
@@ -458,11 +464,17 @@ def publish(plan, run):
             eligible.append(subject)
             markers.extend(completed)
         # A conversion-only run still needs publication but has no dataset reader.
+        # Build the immutable generation view with same-filesystem hard links
+        # (zero byte copies) and omit .heudiconv caches and root validation markers
+        # that downstream BIDS readers never consume. External writers must
+        # coordinate on the canonical BIDS root or use a separate root.
+        skip_view = {".bids_validation_complete", ".bids_validation_fail", ".heudiconv"}
         for item in root.iterdir() if plan.get("gated", True) else ():
-            if item.name not in (".bids_validation_complete", ".bids_validation_fail") and not (changes / item.name).exists():
-                clone(item, view / item.name, independent=True)
+            if item.name not in skip_view and not (changes / item.name).exists():
+                clone(item, view / item.name)
         for item in changes.iterdir() if plan.get("gated", True) else ():
-            clone(item, view / item.name, independent=True)
+            if item.name not in skip_view:
+                clone(item, view / item.name)
         result = dict(work=str(work), dataset=str(view), eligible=eligible, rejected=rejected,
                       published_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                       generation=generation, markers=markers, changes=sorted(p.name for p in changes.iterdir()))

@@ -629,10 +629,13 @@ bg_bids_reader() {
     bg_bids_bind=$1
     return 0
   fi
+  if [[ -n "${generation_id:-}" ]]; then
+    # Generation views are immutable hard-linked snapshots mounted read-only;
+    # avoid creating a spurious .dataset.braingnomes/lock inside build-XXXX/.
+    [[ -d "$1" && -r "$generation_evidence" && "$(< "$generation_evidence")" == "$generation_id" ]] || return 1
+    bg_bids_bind="$1:$1:ro"
+    return 0
+  fi
   bg_bids_lock "$1" shared || return 1
   bg_bids_bind=$1
-  if [[ -n "${generation_id:-}" ]]; then
-    [[ -r "$generation_evidence" && "$(< "$generation_evidence")" == "$generation_id" ]] || return 1
-    bg_bids_bind="$1:$1:ro"
-  fi
 }
