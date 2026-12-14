@@ -261,6 +261,10 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
       to_log(lg, "debug", "Skipping {name} for {sub_id} because step is not requested.")
       return(job_id)
     }
+    if (name == "bids_conversion" && needs_dicom_preflight(scfg, name)) {
+      raw <- dicom_input_dirs(sub_cfg)[row_idx]
+      if (is.na(raw) || !nzchar(raw)) return(NULL)
+    }
     # A requeued release controller must reuse its earlier downstream dispatch.
     generation <- attr(scfg, "bids_generation", exact = TRUE)
     if (!is.null(generation)) {
@@ -560,6 +564,16 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
 }
 
 
+#' Build shared HeuDiConv CLI options for preflight and conversion
+#' @param scfg Project configuration.
+#' @return Single command-line option string.
+#' @noRd
+heudiconv_options <- function(scfg) {
+  forced_cli <- c("--bids")
+  if (isTRUE(scfg$bids_conversion$overwrite)) forced_cli <- c(forced_cli, "--overwrite")
+  set_cli_options(scfg$bids_conversion$cli_options, forced_cli, collapse = TRUE)
+}
+
 submit_bids_conversion <- function(scfg, sub_dir = NULL, sub_id = NULL, ses_id = NULL, env_variables = NULL, sched_script = NULL, sched_args = NULL, parent_ids = NULL, lg = NULL, tracking_sqlite_db = NULL, tracking_args = NULL) {
   # heudiconv  --files dicom/219/itbs/*/*.dcm -o Nifti -f Nifti/code/heuristic1.py -s 219 -ss itbs -c dcm2niix -b --minmeta --overwrite
 
@@ -578,9 +592,7 @@ submit_bids_conversion <- function(scfg, sub_dir = NULL, sub_id = NULL, ses_id =
     ses_id = ses_id
   )
 
-  forced_cli <- c("--bids")
-  if (isTRUE(scfg$bids_conversion$overwrite)) forced_cli <- c(forced_cli, "--overwrite")
-  cli_options <- set_cli_options(scfg$bids_conversion$cli_options, forced_cli, collapse = TRUE)
+  cli_options <- heudiconv_options(scfg)
 
   env_variables <- c(env_variables,
     cli_options = cli_options,
