@@ -590,3 +590,27 @@ test_that("BIDS readers hold the canonical lock without flock and honor debug mo
   expect_identical(view_res, paste0(view_dir, ":", view_dir, ":ro"))
   expect_false(dir.exists(file.path(build_dir, ".dataset.braingnomes")))
 })
+
+test_that("deferred submission drops only confirmed successful Slurm setup jobs", {
+  db <- tempfile()
+  create_tracking_db(db)
+  cfg <- list(metadata = list(sqlite_db = db), compute_environment = list(scheduler = "slurm"))
+  for (id in c("1", "2", "3", "4")) {
+    stage <- if (id == "1") "fsaverage_setup" else "prefetch_templates"
+    insert_tracked_job(db, id, list(job_name = stage, stage = stage,
+      sequence_id = if (id == "4") "other" else "run", scheduler = "slurm",
+      status = if (id == "3") "RUNNING" else "COMPLETED"))
+  }
+  states <- c("COMPLETED", "RUNNING", "COMPLETED")
+  local_mocked_bindings(scheduler_job_status = function(job_ids, scheduler) {
+    data.frame(job_id = job_ids, scheduler_status = states[as.integer(job_ids)])
+  })
+  expect_identical(pending_setup_dependencies(cfg, "run", c("1", "2", "3", "4")), c("2", "3", "4"))
+  expect_null(pending_setup_dependencies(cfg, "run", "1"))
+  states[1] <- "UNAVAILABLE"
+  expect_identical(pending_setup_dependencies(cfg, "run", "1"), "1")
+  states[1] <- "FAILED"
+  expect_error(pending_setup_dependencies(cfg, "run", "1"), "required setup job failed")
+  cfg$compute_environment$scheduler <- "torque"
+  expect_identical(pending_setup_dependencies(cfg, "run", "1"), "1")
+})

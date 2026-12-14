@@ -1,5 +1,8 @@
 # BrainGnomes (development version)
 
+* Deferred Slurm submissions recheck setup jobs in accounting and the project
+  database so expired successful jobs no longer block preprocessing.
+
 * Preserve explicit HeuDiConv `--bids notop` and `-b notop` settings during
   preflight and conversion so projects can manage their own root metadata.
 

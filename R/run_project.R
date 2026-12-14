@@ -547,6 +547,41 @@ run_project <- function(scfg = getwd(), steps = NULL, subject_filter = NULL, pos
   )))
 }
 
+#' Check shared setup jobs again after deferred submission
+#'
+#' Slurm can forget an allocation after MinJobAge even though sacct still
+#' records its outcome. Drop an afterok edge only when both the worker and
+#' Slurm confirmed success for this run. Leave uncertain edges to Slurm.
+#' @param scfg Project configuration.
+#' @param sequence_id Run owning the setup jobs.
+#' @param parent_ids Shared dependencies from the original submission.
+#' @return Remaining dependency IDs, or NULL if all have completed.
+#' @noRd
+pending_setup_dependencies <- function(scfg, sequence_id, parent_ids) {
+  if (!length(parent_ids) || is.null(sequence_id) ||
+      !isTRUE(scfg$compute_environment$scheduler %in% c("slurm", "sbatch"))) {
+    return(parent_ids)
+  }
+  con <- tracking_db_connect(scfg$metadata$sqlite_db)
+  on.exit(DBI::dbDisconnect(con), add = TRUE)
+  setup <- DBI::dbGetQuery(con, paste(
+    "SELECT job_id, status FROM job_tracking WHERE sequence_id = ?",
+    "AND stage IN ('fsaverage_setup', 'prefetch_templates')"
+  ), params = list(sequence_id))
+  ids <- intersect(as.character(parent_ids), setup$job_id)
+  if (!length(ids)) return(parent_ids)
+  accounting <- scheduler_job_status(ids, "slurm")
+  failed <- c("FAILED", "CANCELLED")
+  if (any(accounting$scheduler_status %in% failed) ||
+      any(setup$job_id %in% ids & setup$status %in% failed)) {
+    stop("A required setup job failed or was cancelled. Check fsaverage_setup and prefetch_templates.")
+  }
+  complete <- intersect(setup$job_id[setup$status == "COMPLETED"],
+    accounting$job_id[accounting$scheduler_status == "COMPLETED"])
+  remaining <- parent_ids[!parent_ids %in% complete]
+  if (length(remaining)) remaining else NULL
+}
+
 #' Schedule subject-level processing
 #' @param scfg A bg_project_cfg object
 #' @param steps Named logical vector of steps
@@ -652,6 +687,12 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
   if (isTRUE(steps["bids_conversion"]) && isTRUE(scfg$bids_conversion$cohort_publication)) {
     return(submit_bids_generation(scfg, subject_dirs, steps, sequence_id, parent_ids,
       postprocess_streams, extract_streams, permission_check_cache))
+  }
+
+  # Preflight, Flywheel sync or a cohort publication can take longer than
+  # the scheduler retains completed setup jobs. Check once for the cohort.
+  if (!preflight_checked || !is.null(attr(scfg, "bids_generation", exact = TRUE))) {
+    parent_ids <- pending_setup_dependencies(scfg, sequence_id, parent_ids)
   }
 
   # split data.frame by subject (some steps are subject-level, some are session-level)
