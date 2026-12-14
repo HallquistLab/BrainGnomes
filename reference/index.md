@@ -31,6 +31,9 @@ relevant submission blockers and report confirmed tracking repairs.
   : Run the project workflow
 - [`plan_project()`](https://hallquistlab.github.io/BrainGnomes/reference/plan_project.md)
   : Inspect or persist the resolved project execution model
+- [`preflight_dicoms()`](https://hallquistlab.github.io/BrainGnomes/reference/preflight_dicoms.md)
+  : Inspect raw DICOM identities and heuristic mappings before
+  conversion
 - [`write_project_plan()`](https://hallquistlab.github.io/BrainGnomes/reference/write_project_plan.md)
   : Save an execution plan to YAML
 - [`read_project_plan()`](https://hallquistlab.github.io/BrainGnomes/reference/read_project_plan.md)

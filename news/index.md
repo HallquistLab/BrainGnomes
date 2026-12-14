@@ -2,6 +2,15 @@
 
 ## BrainGnomes (development version)
 
+- Use
+  [`preflight_dicoms()`](https://hallquistlab.github.io/BrainGnomes/reference/preflight_dicoms.md)
+  to identify conflicting HeuDiConv study sessions, possible repeat T1w
+  scans and heuristic mapping failures before conversion. Set
+  `bids_conversion.dicom_preflight` to `"sample"` or `"full"` to check
+  pending conversions on a compute node, including after Flywheel sync.
+  Full checks withhold failed inputs and their dependents from
+  submission.
+
 - Dependent Slurm submissions now include `--kill-on-invalid-dep=yes` by
   default (unless explicitly overridden in `sched_args`) so Slurm
   automatically cancels jobs whose upstream dependencies can never be
