@@ -130,7 +130,7 @@ build_project_preview <- function(scfg, execution, jobs) {
       work[nrow(work) + 1L, ] <- list(
         stage, stream, sub_id, ses_id, action, reason, input,
         directory(output_root), log_directory, marker, job$depends_on,
-        job$ncores, job$memgb, job$nhours, as.character(unit_sched_args)
+        job$ncores, job$memgb, job$nhours, redact_scheduler_values(unit_sched_args)
       )
     }
   }
@@ -152,7 +152,7 @@ build_project_preview <- function(scfg, execution, jobs) {
       )
       auxiliary_jobs[nrow(auxiliary_jobs) + 1L, ] <- list(
         "postprocess_sentinel", st, res[["ncores"]], res[["memgb"]], res[["nhours"]],
-        as.character(sentinel_sched)
+        redact_scheduler_values(sentinel_sched)
       )
     }
   }

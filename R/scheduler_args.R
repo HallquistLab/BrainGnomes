@@ -281,7 +281,7 @@ tokenize_scheduler_args <- function(args, scheduler = "slurm") {
     }
 
     if (nzchar(quote_char)) {
-      stop("Unclosed quote in scheduler arguments: ", str, call. = FALSE)
+      stop("Unclosed quote in scheduler arguments.", call. = FALSE)
     }
     if (in_token) {
       tokens <- c(tokens, paste0(buf, collapse = ""))
@@ -364,6 +364,8 @@ slurm_option_table <- function() {
          conflict_group = NULL, controller_scope = "none", render_flag = "--time", render_style = "equals", order_rank = 30L),
     list(key = "mem", aliases = c("--mem"), takes_value = "required", repeatable = FALSE,
          conflict_group = "memory", controller_scope = "none", render_flag = "--mem", render_style = "equals", order_rank = 40L),
+    list(key = "mem-per-gpu", aliases = c("--mem-per-gpu"), takes_value = "required", repeatable = FALSE,
+         conflict_group = "memory", controller_scope = "none", render_flag = "--mem-per-gpu", render_style = "equals", order_rank = 40L),
     list(key = "mem-per-cpu", aliases = c("--mem-per-cpu"), takes_value = "required", repeatable = FALSE,
          conflict_group = "memory", controller_scope = "none", render_flag = "--mem-per-cpu", render_style = "equals", order_rank = 40L),
     list(key = "job-name", aliases = c("-J", "--job-name"), takes_value = "required", repeatable = FALSE,
@@ -436,10 +438,13 @@ slurm_option_table <- function() {
          conflict_group = NULL, controller_scope = "none", render_flag = "--overcommit", render_style = "flag", order_rank = 200L),
     list(key = "oversubscribe", aliases = c("-s", "--oversubscribe"), takes_value = "none", repeatable = FALSE,
          conflict_group = NULL, controller_scope = "none", render_flag = "--oversubscribe", render_style = "flag", order_rank = 200L),
+    # A submission must produce a real job ID for tracking and dependencies.
+    list(key = "test-only", aliases = c("--test-only"), takes_value = "none", repeatable = FALSE,
+         conflict_group = NULL, controller_scope = "always_forbidden", render_flag = "--test-only", render_style = "flag", order_rank = 200L),
     list(key = "quiet", aliases = c("-Q", "--quiet"), takes_value = "none", repeatable = FALSE,
-         conflict_group = NULL, controller_scope = "none", render_flag = "--quiet", render_style = "flag", order_rank = 200L),
+         conflict_group = NULL, controller_scope = "always_forbidden", render_flag = "--quiet", render_style = "flag", order_rank = 200L),
     list(key = "wait", aliases = c("-W", "--wait"), takes_value = "none", repeatable = FALSE,
-         conflict_group = NULL, controller_scope = "none", render_flag = "--wait", render_style = "flag", order_rank = 200L),
+         conflict_group = NULL, controller_scope = "always_forbidden", render_flag = "--wait", render_style = "flag", order_rank = 200L),
     list(key = "verbose", aliases = c("-v", "--verbose"), takes_value = "none", repeatable = TRUE,
          conflict_group = NULL, controller_scope = "none", render_flag = "--verbose", render_style = "flag", order_rank = 200L),
     list(key = "dependency", aliases = c("-d", "--dependency"), takes_value = "required", repeatable = FALSE,
@@ -549,6 +554,7 @@ slurm_env_option_map <- function() {
     SBATCH_DISTRIBUTION = list(key = "distribution", takes_value = "required"),
     SBATCH_ERROR = list(key = "error", takes_value = "required"),
     SBATCH_EXCLUSIVE = list(key = "exclusive", takes_value = "optional"),
+    SBATCH_DEPENDENCY = list(key = "dependency", takes_value = "required", controller_only = TRUE),
     SBATCH_EXPORT = list(key = "export", takes_value = "required", controller_only = TRUE),
     SBATCH_GET_USER_ENV = list(key = "get-user-env", takes_value = "optional"),
     SBATCH_GPUS = list(key = "gpus", takes_value = "required"),
@@ -563,7 +569,7 @@ slurm_env_option_map <- function() {
     SBATCH_MAIL_USER = list(key = "mail-user", takes_value = "required"),
     SBATCH_MEM_BIND = list(key = "mem-bind", takes_value = "required"),
     SBATCH_MEM_PER_CPU = list(key = "mem-per-cpu", takes_value = "required", conflict_group = "memory"),
-    SBATCH_MEM_PER_GPU = list(key = "mem-per-gpu", takes_value = "required"),
+    SBATCH_MEM_PER_GPU = list(key = "mem-per-gpu", takes_value = "required", conflict_group = "memory"),
     SBATCH_MEM_PER_NODE = list(key = "mem", takes_value = "required", conflict_group = "memory"),
     SBATCH_NETWORK = list(key = "network", takes_value = "required"),
     SBATCH_NICE = list(key = "nice", takes_value = "optional"),
@@ -582,7 +588,7 @@ slurm_env_option_map <- function() {
     SBATCH_TIMELIMIT = list(key = "time", takes_value = "required"),
     SBATCH_TIMELIMIT_MIN = list(key = "time-min", takes_value = "required"),
     SBATCH_TRES_PER_TASK = list(key = "tres-per-task", takes_value = "required"),
-    SBATCH_WAIT = list(key = "wait", takes_value = "none"),
+    SBATCH_WAIT = list(key = "wait", takes_value = "none", controller_only = TRUE),
     SBATCH_WAIT_ALL_NODES = list(key = "wait-all-nodes", takes_value = "required"),
     SBATCH_WCKEY = list(key = "wckey", takes_value = "required")
   )
@@ -721,6 +727,14 @@ parse_scheduler_tokens <- function(tokens, scheduler = "slurm",
     }
   }
 
+  # Reject a missing required value before it consumes another option.
+  # Attached values can start with a dash, as can negative numbers.
+  check_required_value <- function(flag, value, attached) {
+    if (!nzchar(trimws(value)) || (!attached && grepl("^-(?:-|[[:alpha:]])", value, perl = TRUE))) {
+      stop("Missing value for scheduler option '", flag, "' in ", source, ".", call. = FALSE)
+    }
+  }
+
   while (i <= n) {
     tok <- tokens[[i]]
     if (!startsWith(tok, "-") || identical(tok, "-") || identical(tok, "--")) {
@@ -787,6 +801,7 @@ parse_scheduler_tokens <- function(tokens, scheduler = "slurm",
             stop("Missing value for scheduler option '", flag, "' in ", source, ".", call. = FALSE)
           }
         }
+        if (identical(spec$takes_value, "required")) check_required_value(flag, val, has_eq)
         entries[[length(entries) + 1L]] <- list(
           key = spec$key,
           value = val,
@@ -858,6 +873,7 @@ parse_scheduler_tokens <- function(tokens, scheduler = "slurm",
           stop("Missing value for scheduler option '", flag, "' in ", source, ".", call. = FALSE)
         }
 
+        if (identical(spec$takes_value, "required")) check_required_value(flag, val, has_eq)
         if (identical(spec$key, "resource")) {
           entries <- c(entries, parse_torque_resource_entries(val, source))
         } else if (identical(spec$key, "W")) {
@@ -999,11 +1015,15 @@ merge_scheduler_entries <- function(layers) {
     if (length(layer) == 0L) next
     for (entry in layer) {
       if (isTRUE(entry$repeatable)) {
-        # Preserve distinct repeatable options; skip exact duplicates
+        # Environment defaults fill omissions only, even for repeatable flags.
+        if (is.null(entry$env_var)) {
+          merged <- Filter(function(old) is.null(old$env_var) || old$key != entry$key, merged)
+        }
+        # Each -v increases verbosity. Deduplicate identical resource requests.
         dup <- vapply(merged, function(existing) {
           identical(existing$key, entry$key) && identical(existing$value, entry$value)
         }, logical(1))
-        if (any(dup)) next
+        if (any(dup) && entry$key != "verbose") next
         merged[[length(merged) + 1L]] <- entry
       } else {
         # Remove any prior entry with the same canonical key or conflict group
@@ -1112,7 +1132,7 @@ resource_scheduler_entries <- function(scheduler, ncores = NULL, nhours = NULL,
       tokens <- c(tokens, "-l", "nodes=1")
     }
     if (has_num(nhours)) tokens <- c(tokens, "-l", paste0("walltime=", hours_to_dhms(nhours)))
-    if (has_num(memgb)) tokens <- c(tokens, "-l", paste0("mem=", memgb))
+    if (has_num(memgb)) tokens <- c(tokens, "-l", paste0("mem=", memgb, "gb"))
   }
 
   parse_scheduler_tokens(tokens, scheduler = scheduler, source = source, allow_job_controls = TRUE)
@@ -1585,29 +1605,13 @@ redact_scheduler_values <- function(values, env_variables = NULL) {
     }
   }
 
-  # Redact inline NAME=VALUE pairs where NAME matches a sensitive pattern
-  # (including values nested inside options such as --comment=API_KEY=secret)
-  redact_one <- function(s) {
-    if (is.na(s) || !nzchar(s)) return(s)
-    pattern <- paste0(
-      "(?<![A-Za-z0-9_])",
-      "((?:[A-Za-z0-9_]*_)?(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|KEY)(?:_[A-Za-z0-9_]*)?)",
-      "=('[^']*'|\"[^\"]*\"|[^[:space:],'\"]+)"
-    )
-    m <- gregexpr(pattern, s, perl = TRUE, ignore.case = TRUE)[[1L]]
-    if (length(m) == 1L && m[[1L]] == -1L) return(s)
-    matches <- regmatches(s, list(m))[[1L]]
-    replacements <- vapply(matches, function(tok) {
-      eq <- regexpr("=", tok, fixed = TRUE)[[1L]]
-      k <- substr(tok, 1L, eq - 1L)
-      v <- substring(tok, eq + 1L)
-      if (startsWith(v, "'") && endsWith(v, "'")) return(paste0(k, "='<redacted>'"))
-      if (startsWith(v, '"') && endsWith(v, '"')) return(paste0(k, '="<redacted>"'))
-      paste0(k, "=<redacted>")
-    }, character(1), USE.NAMES = FALSE)
-    regmatches(s, list(m)) <- list(replacements)
-    s
-  }
-
-  vapply(out, redact_one, character(1), USE.NAMES = FALSE)
+  # An argv value may contain unquoted spaces or commas. Once a sensitive
+  # assignment is found its boundary in a rendered string is ambiguous, so
+  # omit the remainder of that field. Explicit values masked above are safe.
+  pattern <- paste0(
+    "(?<![A-Za-z0-9_])",
+    "((?:[A-Za-z0-9_]*_)?(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|KEY)(?:_[A-Za-z0-9_]*)?)",
+    "=(?!['\"]?<redacted>['\"]?(?:[,[:space:]]|$))(?s:.*)"
+  )
+  sub(pattern, "\\1=<redacted>", out, perl = TRUE, ignore.case = TRUE)
 }

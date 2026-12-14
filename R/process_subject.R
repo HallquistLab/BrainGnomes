@@ -870,7 +870,7 @@ sched_script = NULL, sched_args = NULL, parent_ids = NULL, lg = NULL, pp_stream 
     )
 
     sentinel_env <- c(
-      env_variables,
+      env_variables[names(env_variables) != "sched_args"],
       postprocess_bids_desc = pp_cfg$bids_desc,
       parent_job_id = parent_jid
     )
@@ -996,7 +996,6 @@ submit_extract_rois <- function(
     extract_cli = extract_cli,
     extract_rscript = extract_rscript,
     extract_sched_script = extract_sched_script,
-    sched_args = sched_args, # pass through to child processes
     stream_name = ex_stream
   )
 

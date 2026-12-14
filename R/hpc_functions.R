@@ -221,6 +221,11 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
   }
   assert_absolute_scheduler_paths(env_variables, tracking_sqlite_db)
   contract_env_variables <- env_variables
+  # Sealed workers receive the exact parent options from worker.sh. Passing
+  # them through comma-delimited --export or -v would split option values.
+  if (!is.null(contract) && "sched_args" %in% names(env_variables) && !is.na(env_variables[["sched_args"]])) {
+    env_variables <- env_variables[names(env_variables) != "sched_args"]
+  }
   if (!is.null(env_variables)) {
     raw_env_pairs <- paste_raw_args(env_variables)
     env_variables <- paste_args(env_variables) #convert to appropriate name-value pairs
@@ -294,6 +299,10 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
     scheduler_arg_vector <- c(scheduler_arg_vector, script)
   }
 
+  display_cmd <- redact_job_contract_command(cmd, contract_env_variables)
+  tracking_args$scheduler_options <- redact_scheduler_values(
+    tracking_args$scheduler_options, contract_env_variables
+  )
   if (!is.null(contract)) {
     manifest <- write_job_manifest(
       contract = contract,
@@ -347,30 +356,26 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
   submission_error <- NULL
   tryCatch({
     if (length(conflicting_env_vars) > 0L) Sys.unsetenv(conflicting_env_vars)
-  if (scheduler == "sh") {
-    if (isTRUE(echo)) cat(cmd, "\n") # echo command to terminal
-    # submit the job script and return the jobid by forking to background and returning PID
-    jobres <- system(paste(cmd, ">", shQuote(sub_stdout), "2>", shQuote(sub_stderr), "& echo $! >", shQuote(sub_pid)), wait = FALSE)
-    Sys.sleep(.05) #sometimes the pid file is not in place when file.exists executes -- add a bit of time to ensure that it reads
-    jobid <- if (file.exists(sub_pid)) scan(file = sub_pid, what = "char", sep = "\n", quiet = TRUE) else ""
-  } else {
-    if (script_exists) {
-      if (isTRUE(echo)) cat(cmd, "\n")
-      jobres <- system2(scheduler, args = trimws(paste(sched_args, shQuote(script))), stdout = sub_stdout, stderr = sub_stderr)
-    } else if (scheduler == "sbatch") {
-      # one-liner command to sbatch using --wrap
-      if (isTRUE(echo)) cat(cmd, "\n")
-      jobres <- system2(scheduler, args = trimws(paste(sched_args, paste0("--wrap=", shQuote(script)))), stdout = sub_stdout, stderr = sub_stderr)
-    } else if (scheduler == "qsub") {
-      # one-liner command to qsub using echo <cmd> | qsub syntax
-      if (isTRUE(echo)) cat(cmd, "\n")
-      jobres <- system(paste(cmd, ">", sub_stdout, "2>", sub_stderr))
+    if (isTRUE(echo)) cat(display_cmd, "\n")
+    if (scheduler == "sh") {
+      # submit the job script and return the jobid by forking to background and returning PID
+      jobres <- system(paste(cmd, ">", shQuote(sub_stdout), "2>", shQuote(sub_stderr), "& echo $! >", shQuote(sub_pid)), wait = FALSE)
+      Sys.sleep(.05) #sometimes the pid file is not in place when file.exists executes -- add a bit of time to ensure that it reads
+      jobid <- if (file.exists(sub_pid)) scan(file = sub_pid, what = "char", sep = "\n", quiet = TRUE) else ""
     } else {
-      if (isTRUE(echo)) cat(cmd, "\n")
-      jobres <- system2(scheduler, args = trimws(paste(sched_args, script)), stdout = sub_stdout, stderr = sub_stderr)
+      if (script_exists) {
+        jobres <- system2(scheduler, args = trimws(paste(sched_args, shQuote(script))), stdout = sub_stdout, stderr = sub_stderr)
+      } else if (scheduler == "sbatch") {
+        # one-liner command to sbatch using --wrap
+        jobres <- system2(scheduler, args = trimws(paste(sched_args, paste0("--wrap=", shQuote(script)))), stdout = sub_stdout, stderr = sub_stderr)
+      } else if (scheduler == "qsub") {
+        # one-liner command to qsub using echo <cmd> | qsub syntax
+        jobres <- system(paste(cmd, ">", sub_stdout, "2>", sub_stderr))
+      } else {
+        jobres <- system2(scheduler, args = trimws(paste(sched_args, script)), stdout = sub_stdout, stderr = sub_stderr)
+      }
+      jobid <- if (file.exists(sub_stdout)) scan(file = sub_stdout, what = "char", sep = "\n", quiet = TRUE) else ""
     }
-    jobid <- if (file.exists(sub_stdout)) scan(file = sub_stdout, what = "char", sep = "\n", quiet = TRUE) else ""
-  }
   }, error = function(error) {
     submission_error <<- error
   }, finally = {
@@ -387,12 +392,13 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
   }
 
   jobid <- parse_job_submission_id(jobid, scheduler)
-  joberr <- if (file.exists(sub_stderr)) {
+  raw_joberr <- if (file.exists(sub_stderr)) {
     paste(readLines(sub_stderr, warn = FALSE), collapse = "\n")
   } else ""
+  joberr <- redact_job_contract_command(raw_joberr, contract_env_variables)
   if (!is.null(contract)) {
     outcome <- if (jobres == 0L && !is.null(jobid)) "ACCEPTED" else if (
-      is_confirmed_submission_rejection(scheduler, jobres, jobid, joberr)
+      is_confirmed_submission_rejection(scheduler, jobres, jobid, raw_joberr)
     ) "REJECTED" else "UNKNOWN"
     write_job_contract_once(list(schema_version = "brain-gnomes-submission-ack-v1",
                                  contract_id = contract$contract_id, recorded_at = job_contract_timestamp(),
@@ -442,7 +448,7 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
   }
   
   if (!is.null(contract) && !is.null(jobid)) attr(jobid, "contract_id") <- contract$contract_id
-  if (!is.null(jobid)) attr(jobid, "cmd") <- cmd # add the command executed as an attribute
+  if (!is.null(jobid)) attr(jobid, "cmd") <- display_cmd
 
   return(jobid)
 }

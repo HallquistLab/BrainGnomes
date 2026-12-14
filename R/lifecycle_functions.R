@@ -684,7 +684,7 @@ build_project_jobs <- function(scfg, execution) {
     jobs[nrow(jobs) + 1L, ] <<- list(
       stage, stream, scope, as.integer(n_jobs), depends_on,
       resource[["ncores"]], resource[["memgb"]], resource[["nhours"]],
-      as.character(sched_str)
+      redact_scheduler_values(sched_str)
     )
   }
   if ("flywheel_sync" %in% resolved_steps) {

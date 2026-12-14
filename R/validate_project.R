@@ -430,15 +430,12 @@ validate_project <- function(scfg = list(), quiet = FALSE, correct_problems = FA
     if (isTRUE(scfg$extract_rois$enable)) "extract_rois"
   )
   implicit_names <- names(implicit_stage_defaults())
-  implicit_targets <- if (!is.null(selection)) {
-    intersect(active_implicit_stages(scfg, selection$steps), implicit_names)
-  } else {
-    unique(c(
-      intersect(active_implicit_stages(scfg, enabled_steps), implicit_names),
-      intersect(implicit_names, names(scfg))
-    ))
+  implicit_targets <- active_implicit_stages(scfg, if (is.null(selection)) enabled_steps else selection$steps)
+  if (is.null(selection)) {
+    implicit_targets <- union(implicit_targets, intersect(implicit_names, names(scfg)))
   }
-
+  # Standalone validation already checked the explicitly enabled validator.
+  implicit_targets <- setdiff(implicit_targets, enabled_steps)
   for (imp_stage in implicit_targets) {
     imp_cfg <- scfg[[imp_stage]]
     if (is.null(imp_cfg)) next
@@ -518,10 +515,6 @@ validate_project <- function(scfg = list(), quiet = FALSE, correct_problems = FA
       }
       for (imp_stage in setdiff(implicit_targets, "postprocess_sentinel")) {
         check_stage_sched(imp_stage)
-      }
-      if ("bids_validation" %in% active_implicit_stages(scfg, if (!is.null(selection)) selection$steps else enabled_steps) &&
-          !("bids_validation" %in% enabled_steps)) {
-        check_stage_sched("bids_validation")
       }
       if ("postprocess_sentinel" %in% implicit_targets && !("postprocess" %in% enabled_steps)) {
         check_stage_sched("postprocess_sentinel")

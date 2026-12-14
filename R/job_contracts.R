@@ -91,6 +91,9 @@ contract_environment_table <- function(env_variables) {
   resolved <- values
   resolved[forwarded] <- Sys.getenv(names_[forwarded], unset = NA_character_)
   sensitive <- vapply(names_, is_sensitive_environment_name, logical(1))
+  # Parent options can themselves contain sensitive assignments.
+  sensitive <- sensitive | (names_ == "sched_args" & !is.na(resolved) &
+    resolved != redact_scheduler_values(resolved))
   resolved[sensitive & !is.na(resolved)] <- "<redacted>"
   data.frame(
     name = names_, value = resolved,

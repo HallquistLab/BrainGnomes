@@ -508,7 +508,21 @@ record_run_provenance <- function(scfg, run_id, execution, debug = FALSE,
   dir.create(run_dir, recursive = TRUE, showWarnings = FALSE)
   config_file <- file.path(run_dir, "project_config.yaml")
   subjects_file <- file.path(run_dir, "subjects.tsv")
-  write_yaml_atomic(unclass(scfg), config_file)
+  # Mask scheduler assignments in both saved representations, including
+  # options inside individual postprocessing and extraction streams.
+  redact_config <- function(config) {
+    if (!is.list(config)) return(config)
+    for (key in names(config)) {
+      if (key %in% c("sched_args", "scheduler_args") && is.character(config[[key]])) {
+        config[[key]] <- redact_scheduler_values(config[[key]])
+      } else if (is.list(config[[key]])) {
+        config[[key]] <- redact_config(config[[key]])
+      }
+    }
+    config
+  }
+  saved_config <- redact_config(unclass(scfg))
+  write_yaml_atomic(saved_config, config_file)
   write_table_atomic(execution$subjects, subjects_file)
   artifacts <- collect_run_artifacts(scfg, execution, config_file)
   config_row <- artifacts[artifacts$role == "project_config_snapshot", , drop = FALSE]
@@ -561,7 +575,7 @@ record_run_provenance <- function(scfg, run_id, execution, debug = FALSE,
       snapshot_checksum = if (nrow(config_row)) {
         config_row$checksum[[1L]]
       } else NA_character_,
-      values = unclass(scfg)
+      values = saved_config
     ),
     software = run_software_identity(),
     host = run_host_identity(),
@@ -576,6 +590,7 @@ record_run_provenance <- function(scfg, run_id, execution, debug = FALSE,
       } else {
         character()
       }
+      if ("SBATCH_EXPORT" %in% names(env_raw)) env_raw[["SBATCH_EXPORT"]] <- "<redacted>"
       env_redacted <- if (length(env_raw) > 0L) {
         stats::setNames(redact_scheduler_values(unname(env_raw)), names(env_raw))
       } else {

@@ -225,7 +225,7 @@ test_that("PBS/Torque resource arguments, -W attributes, and precedence merge cl
   expect_identical(sum(fp$args == "walltime=06:00:00"), 1L)
   expect_false("walltime=02:00:00" %in% fp$args)
   expect_identical(sum(fp$args == "mem=32gb"), 1L)
-  expect_false("mem=16" %in% fp$args)
+  expect_false("mem=16gb" %in% fp$args)
   expect_true("nodes=1:ppn=4" %in% fp$args)
   expect_true("feature=avx2" %in% fp$args)
   # Queue overridden once; reservation -W preserved; group_list updated
@@ -241,13 +241,13 @@ test_that("PBS/Torque resource arguments, -W attributes, and precedence merge cl
   expect_identical(mq$args[match("-q", mq$args) + 1L], "general")
   expect_true("x=FLAGS:ADVRES:bench" %in% mq$args)
   expect_true("nodes=1:ppn=2" %in% mq$args)
-  expect_true("mem=8" %in% mq$args)
+  expect_true("mem=8gb" %in% mq$args)
 
   # PBS pmem replaces mem in memory conflict group
   scfg$mriqc$sched_args <- "-l pmem=4gb"
   mq_pmem <- resolve_job_sched_args(scfg, "mriqc")
   expect_true("pmem=4gb" %in% mq_pmem$args)
-  expect_false("mem=8" %in% mq_pmem$args)
+  expect_false("mem=8gb" %in% mq_pmem$args)
 })
 
 test_that("controller-owned options raise explicit conflict errors in resolution and validation", {
@@ -373,6 +373,10 @@ test_that("implicit stages register in load, validation, preview, and merge defa
   cfg <- make_sched_test_cfg(root, scheduler = "slurm",
                              project_sched_args = c("-p general", "--reservation=bench"))
 
+  # This test exercises scheduler configuration on all platforms. Only the
+  # cohort worker runtime probe requires Python with POSIX fcntl.
+  local_mocked_bindings(check_cohort_python_runtime = function(...) invisible("3.9"))
+
   # Configure legacy `fsaverage` alias and explicit overrides on implicit stages
   cfg$fsaverage <- list(memgb = 12, sched_args = "--qos=short")
   cfg$prefetch_templates <- list(memgb = 24, nhours = 1)
@@ -417,6 +421,16 @@ test_that("implicit stages register in load, validation, preview, and merge defa
   expect_true("--time=00:15:00" %in% sent_res$args)
   expect_true("--qos=sentinel_qos" %in% sent_res$args)
 
+  # Scoped preflight must check overrides on the implicit cohort validator.
+  # Conversion alone does not consume those settings.
+  gated <- loaded
+  gated$bids_validation <- list(enable = FALSE, sched_args = "--export=ALL", memgb = -1)
+  selection <- resolve_project_selection(gated, c("bids_conversion", "fmriprep"))
+  issues <- attr(suppressMessages(validate_project(gated, quiet = TRUE, selection = selection)), "gaps")
+  expect_true(all(c("bids_validation/memgb", "bids_validation/sched_args") %in% issues))
+  conversion <- resolve_project_selection(gated, "bids_conversion")
+  expect_true(validate_project(gated, quiet = TRUE, selection = conversion))
+
   # Invalid implicit resource bounds fail validation
   loaded$prefetch_templates$memgb <- -10
   v_bad <- validate_project_config(loaded, quiet = TRUE, steps = "fmriprep")
@@ -437,6 +451,7 @@ test_that("dry-run preview, job contracts, provenance, and mocked live invocatio
   )
   # Stage overriding only partition
   cfg$fmriprep$sched_args <- "-p gpu_part"
+  cfg$postprocess$clean$sched_args <- "--mail-type=BEGIN,END"
   cfg$flywheel_sync$enable <- TRUE
   cfg$prefetch_templates <- list(memgb = 20)
   cfg$fsaverage_setup <- list(memgb = 10)
@@ -553,6 +568,12 @@ test_that("dry-run preview, job contracts, provenance, and mocked live invocatio
   # 4. Nested dynamic child submission through inst/submit_job.R
   pp_ctrl_row <- sub_tracked[sub_tracked$stage == "postprocess" & sub_tracked$job_role == "controller", , drop = FALSE]
   pp_manifest <- jsonlite::read_json(pp_ctrl_row$job_manifest_path[[1L]], simplifyVector = TRUE)
+  # Exercise the actual wrapper export, not a substitute value from SQLite.
+  argv <- pp_manifest$scheduler$argument_vector
+  expect_false(any(grepl("sched_args=", argv, fixed = TRUE)))
+  setup <- grep("^export sched_args=", readLines(pp_manifest$execution$script), value = TRUE)
+  expect_length(setup, 1L)
+  parent_options <- system2("bash", c("-c", shQuote(paste(setup, '&& echo "$sched_args"'))), stdout = TRUE)
   runtime <- pp_manifest$execution$runtime
   child_script <- file.path(root, "postprocess_image.sbatch")
   writeLines("#!/bin/bash\nexit 0", child_script)
@@ -572,7 +593,7 @@ test_that("dry-run preview, job contracts, provenance, and mocked live invocatio
       "--sqlite_db", shQuote(cfg$metadata$sqlite_db),
       "--sequence_id", shQuote(run_sub$run_id),
       "--contract_directory", shQuote(dirname(dirname(pp_ctrl_row$job_manifest_path[[1L]]))),
-      "--scheduler_options", shQuote(pp_ctrl_row$scheduler_options[[1L]]),
+      "--scheduler_options", shQuote(parent_options),
       "--array", "0-2%2",
       "--stage", "postprocess",
       "--stream", "clean",
@@ -597,6 +618,7 @@ test_that("dry-run preview, job contracts, provenance, and mocked live invocatio
   expect_equal(count_flag_occurrences(child_call, "^--reservation="), 1L)
   expect_true("--reservation=bench" %in% child_call)
   expect_true("--comment=cohort run 1" %in% child_call)
+  expect_true("--mail-type=BEGIN,END" %in% child_call)
   expect_equal(count_flag_occurrences(child_call, "^--job-name="), 1L)
   expect_true("--job-name=postprocess_clean_array" %in% child_call)
   expect_true("--array=0-2%2" %in% child_call)
@@ -611,7 +633,7 @@ test_that("provenance and job contracts redact sensitive values in argument_vect
 
   cfg <- make_sched_test_cfg(
     file.path(root, "proj"), scheduler = "slurm",
-    project_sched_args = c("-p general", "--comment='API_KEY=secret_comment_val'")
+    project_sched_args = c("-p general", "--comment='API_KEY=secret_comment_val private_tail,hidden_end'")
   )
   script <- file.path(root, "secret_job.sh")
   writeLines("#!/bin/sh\nexit 0", script)
@@ -620,17 +642,26 @@ test_that("provenance and job contracts redact sensitive values in argument_vect
     script,
     scheduler = "slurm",
     sched_args = get_job_sched_args(cfg, "fmriprep"),
-    env_variables = c(API_TOKEN = "super_secret_token_999", SAFE_VAR = "visible_value"),
+    env_variables = c(API_TOKEN = "super_secret_token_999", SAFE_VAR = "visible_value",
+                      sched_args = get_job_sched_args(cfg, "fmriprep")),
     echo = FALSE,
     tracking_sqlite_db = cfg$metadata$sqlite_db,
     tracking_args = list(
       job_name = "fmriprep_sub-01", sequence_id = "run-secret",
+      scheduler_options = get_job_sched_args(cfg, "fmriprep"),
       stage = "fmriprep", sub_id = "01", job_role = "subject"
     )
   )
   row <- get_tracked_job_status(jid, sqlite_db = cfg$metadata$sqlite_db)
   manifest <- jsonlite::read_json(row$job_manifest_path[[1L]], simplifyVector = TRUE)
 
+  execution <- resolve_project_execution(cfg, steps = "fmriprep")
+  provenance <- record_run_provenance(cfg, "run-secret", execution)
+  plan <- run_project(cfg, steps = "fmriprep", dry_run = TRUE)
+  recorded <- c(attr(jid, "cmd"), row$scheduler_options, readLines(row$job_manifest_path[[1L]]),
+                plan$jobs$scheduler_args, plan$preview$work$scheduler_args,
+                readLines(provenance), readLines(file.path(dirname(provenance), "project_config.yaml")))
+  expect_false(any(grepl("secret_comment_val|private_tail|hidden_end|super_secret_token_999", recorded)))
   arg_vec_txt <- paste(manifest$scheduler$argument_vector, collapse = " ")
   expect_false(grepl("super_secret_token_999", arg_vec_txt, fixed = TRUE))
   expect_false(grepl("secret_comment_val", arg_vec_txt, fixed = TRUE))
@@ -665,11 +696,11 @@ test_that("empty configuration resolves cleanly with defaults on Slurm and PBS/T
   cfg_pbs <- make_sched_test_cfg(file.path(root, "p"), scheduler = "torque", project_sched_args = "")
   expect_identical(
     get_job_sched_args(cfg_pbs, "fsaverage_setup"),
-    "-l nodes=1:ppn=1 -l walltime=00:09:00 -l mem=8 -N fsaverage_setup"
+    "-l nodes=1:ppn=1 -l walltime=00:09:00 -l mem=8gb -N fsaverage_setup"
   )
   expect_identical(
     get_job_sched_args(cfg_pbs, "fmriprep"),
-    "-l nodes=1:ppn=4 -l walltime=12:00:00 -l mem=32 -N fmriprep"
+    "-l nodes=1:ppn=4 -l walltime=12:00:00 -l mem=32gb -N fmriprep"
   )
 })
 
@@ -718,6 +749,12 @@ test_that("PBS/Torque mocked live submission, preview, contract, and nested chil
   # Nested child submission on PBS via inst/submit_job.R
   pp_ctrl <- tracked[tracked$stage == "postprocess" & tracked$job_role == "controller", , drop = FALSE]
   pp_manifest <- jsonlite::read_json(pp_ctrl$job_manifest_path[[1L]], simplifyVector = TRUE)
+  # Exercise the actual wrapper export, not a substitute value from SQLite.
+  argv <- pp_manifest$scheduler$argument_vector
+  expect_false(any(grepl("sched_args=", argv, fixed = TRUE)))
+  setup <- grep("^export sched_args=", readLines(pp_manifest$execution$script), value = TRUE)
+  expect_length(setup, 1L)
+  parent_options <- system2("bash", c("-c", shQuote(paste(setup, '&& echo "$sched_args"'))), stdout = TRUE)
   runtime <- pp_manifest$execution$runtime
   child_script <- file.path(root, "postprocess_image.pbs")
   writeLines("#!/bin/bash\nexit 0", child_script)
@@ -737,7 +774,7 @@ test_that("PBS/Torque mocked live submission, preview, contract, and nested chil
       "--sqlite_db", shQuote(cfg$metadata$sqlite_db),
       "--sequence_id", shQuote(run$run_id),
       "--contract_directory", shQuote(dirname(dirname(pp_ctrl$job_manifest_path[[1L]]))),
-      "--scheduler_options", shQuote(pp_ctrl$scheduler_options[[1L]]),
+      "--scheduler_options", shQuote(parent_options),
       "--array", "0-2%2",
       "--stage", "postprocess",
       "--stream", "clean",
@@ -761,4 +798,21 @@ test_that("PBS/Torque mocked live submission, preview, contract, and nested chil
   expect_equal(sum(child_call == "-N"), 1L)
   expect_identical(child_call[match("-N", child_call) + 1L], "postprocess_clean_array")
   expect_identical(child_call[match("-t", child_call) + 1L], "0-2%2")
+})
+
+test_that("scheduler options preserve repetitions, precedence and job acknowledgements", {
+  env <- c(SBATCH_GRES = "gpu:8", SBATCH_MEM_PER_GPU = "2g", SBATCH_DEPENDENCY = "afterok:1")
+  res <- normalize_submission_sched_args("-vv --gres=gpu:2 --mem=8g", "slurm", env = env)
+  expect_setequal(res$conflicting_env_vars, names(env))
+  expect_identical(sum(res$args == "--verbose"), 2L)
+  expect_setequal(res$args, c("--verbose", "--gres=gpu:2", "--mem=8g"))
+  gpu <- normalize_submission_sched_args("--mem=8g --mem-per-gpu=4g", "slurm", env = character())
+  expect_identical(gpu$args, "--mem-per-gpu=4g")
+  for (bad in c("-p --dependency=afterok:1", "--partition=", "--time ''")) {
+    expect_error(normalize_submission_sched_args(bad, "slurm"), "Missing value")
+  }
+  expect_error(normalize_submission_sched_args("-q -v X=1", "torque"), "Missing value")
+  for (bad in c("-Q", "--quiet", "--test-only", "--wait")) {
+    expect_error(normalize_submission_sched_args(bad, "slurm"), "controller-owned")
+  }
 })

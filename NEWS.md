@@ -13,7 +13,10 @@
   `-W depend=...`) raise explicit conflict errors, `SBATCH_*`/`PBS_ACCOUNT`
   environment defaults fill omissions without overriding explicit configuration,
   and resolved argument vectors and submission commands are recorded with
-  sensitive values redacted.
+  sensitive values redacted. PBS memory requests include explicit GB units.
+  Sealed workers preserve comma-separated options across child submissions.
+  Slurm flags that suppress acknowledgements, simulate submission, or wait
+  for completion conflict with asynchronous job tracking.
 * Workers update SQLite directly with a 250 ms lock timeout and randomized
   exponential backoff for up to 40 seconds per update. Signal handlers cap
   retries at five seconds. Inspection shows committed records and warns about
