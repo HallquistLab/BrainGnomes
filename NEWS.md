@@ -1,8 +1,11 @@
 # BrainGnomes (development version)
 
-* Scheduled workers update SQLite directly and retry lock contention with
-  randomized exponential backoff for up to 40 seconds. If delivery fails,
-  inspection previews the saved update and reconciliation imports it.
+* Scheduled workers update `job_tracking` directly in SQLite and retry lock
+  contention with bounded randomized exponential backoff (250 ms lock timeout,
+  up to 40 seconds total; 5 seconds on signal termination). Emergency fallback
+  files are created under `<sqlite_db>.fallback/` only when SQLite delivery or
+  bootstrap fails, previewed during inspection, and removed once imported by
+  reconciliation.
 * Set `bids_conversion.cohort_publication: true` for private HeuDiConv staging,
   journaled publication and a single validation gate for mixed cohort runs.
   The publisher merges participant and session tables by ID, preserves

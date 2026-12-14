@@ -5,23 +5,24 @@
 #' @noRd
 verified_worker_outputs <- function(con, contract_id) {
   evidence_fields <- c("stage", "job_manifest_path", "job_manifest_checksum", "failure_category", "contract_id")
+  table_fields <- DBI::dbListFields(con, "job_tracking")
   if (!checkmate::test_string(contract_id) ||
-      !all(evidence_fields %in% DBI::dbListFields(con, "job_tracking"))) return(NULL)
-  row <- DBI::dbGetQuery(con, paste("SELECT stage, job_manifest_path, job_manifest_checksum, failure_category",
-    "FROM job_tracking WHERE contract_id=?"), params = list(contract_id))
+      !all(evidence_fields %in% table_fields)) return(NULL)
+  exec_col <- if ("last_execution" %in% table_fields) ", last_execution" else ", NULL AS last_execution"
+  row <- DBI::dbGetQuery(con, paste0(
+    "SELECT stage, job_manifest_path, job_manifest_checksum, failure_category", exec_col,
+    " FROM job_tracking WHERE contract_id=?"
+  ), params = list(contract_id))
   if (!nrow(row) || !checkmate::test_file_exists(row$job_manifest_path) ||
-      row$failure_category %in% "RECEIPT_CONFLICT" || is.na(row$job_manifest_checksum) ||
+      row$failure_category %in% c("STATUS_CONFLICT", "RECEIPT_CONFLICT") || is.na(row$job_manifest_checksum) ||
       unname(tools::md5sum(row$job_manifest_path)) != row$job_manifest_checksum) return(NULL)
   manifest <- tryCatch(jsonlite::read_json(row$job_manifest_path, simplifyVector = TRUE), error = function(e) NULL)
   if (!is.list(manifest)) return(NULL)
   env <- as.list(setNames(manifest$execution$environment$value, manifest$execution$environment$name))
-  instance <- if (DBI::dbExistsTable(con, "worker_events")) {
-    DBI::dbGetQuery(con, paste("SELECT instance FROM worker_events WHERE contract=? AND task='allocation' AND kind!='ACK'",
-      "ORDER BY restart DESC, instance DESC LIMIT 1"), params = list(contract_id))$instance
-  }
+  instance <- value_or_default(row$last_execution[[1L]], character())
   if (!length(instance)) {
-    # An unwritable event spool can coexist with an intact runtime verification.
-    # Multiple executions without ordered event evidence require manual review.
+    # A missing status update can coexist with an intact runtime verification.
+    # Multiple executions without recorded execution identity require manual review.
     paths <- setdiff(list.files(dirname(row$job_manifest_path), pattern = "^runtime-.+[.]json$"), "runtime-receipt.json")
     if (length(paths) != 1L) return(NULL)
     instance <- sub("[.]json$", "", sub("^runtime-", "", paths))

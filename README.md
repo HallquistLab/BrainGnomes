@@ -306,23 +306,28 @@ and verifies those checksums. A missing or changed manifest or execution-driving
 file stops the job with a pointer to its receipt. These paths also appear in
 `inspect_project(scfg)$jobs` and the run provenance.
 
-Workers bind the scheduler ID and record `STARTED` in one SQLite transaction
-before launching the payload. Status updates and the final exit code commit
-directly to SQLite, so readers can see them without a running controller.
+Workers bind the scheduler ID and record `STARTED` directly in `job_tracking`
+in one SQLite transaction before launching the payload (after verifying runtime
+checksums outside the database lock). Status updates and the final exit code
+commit directly to SQLite, so readers can see them without a running controller.
 For a busy or locked database, each operation waits up to 250 ms for a lock.
 Between attempts the worker sleeps for a random duration from zero to 0.5
-seconds, doubling the upper bound to a maximum of four seconds. Each update
-has a retry budget of 40 seconds and at most 40 attempts. Set
-`BG_SQLITE_RETRY_SECONDS` to a smaller value to shorten the worker budget.
+seconds, doubling the upper bound to a maximum of four seconds (clamped to the
+remaining budget). Each update has a retry budget of 40 seconds and at most 40
+attempts (capped at 5 seconds during signal termination so fallbacks complete
+inside scheduler `KillWait` grace periods). Set `BG_SQLITE_RETRY_SECONDS` to a
+smaller value to shorten the worker budget.
 
-If delivery fails or the runtime cannot start, the wrapper attempts to save
-the event under the job's `receipts-v1/` directory. Keep these fallback files
-with the database. Tracking failures do not change the payload's exit code.
-`inspect_project()` previews pending updates. Operational preflight and
-`reconcile_project_jobs(scfg, dry_run = FALSE)` import them, including receipts
-from earlier workers. Conflicting terminal events appear as `RECEIPT_CONFLICT`.
-If the process is killed before reporting or both storage paths fail, SQLite
-can lag until scheduler and output checks establish the outcome.
+If delivery fails or the runtime cannot start, the wrapper saves a single
+emergency fallback file under `<sqlite_db>.fallback/`. Tracking failures do not
+change the payload's exit code. `inspect_project()` previews any pending
+fallback updates. Operational preflight and
+`reconcile_project_jobs(scfg, dry_run = FALSE)` import them into SQLite and
+remove the imported fallback files (retaining bootstrap failure records beside
+their contract manifest). Conflicting terminal updates for the same execution
+appear as `STATUS_CONFLICT`. If the process is killed before reporting or both
+storage paths fail, SQLite can lag until scheduler and output checks establish
+the outcome.
 
 ### Concurrent BIDS conversion and validation
 

@@ -81,10 +81,12 @@ retry_sqlite_busy <- function(action, timeout = 40) {
     }
     if (!grepl("database (table |schema )?is (locked|busy)|SQLITE_(BUSY|LOCKED)",
                conditionMessage(result), ignore.case = TRUE)) stop(result)
-    # Full jitter spreads simultaneous workers out. Each transaction has
-    # already released its connection and any locks before we sleep.
-    delay <- stats::runif(1L, 0, min(4, 0.5 * 2^(attempt - 1L)))
-    if (attempt == 40L || proc.time()[["elapsed"]] + delay >= deadline) break
+    remaining <- deadline - proc.time()[["elapsed"]]
+    if (attempt == 40L || remaining <= 0.02) break
+    # Full jitter spreads simultaneous workers out without overshooting the
+    # retry deadline. Connections and locks are released before sleeping.
+    max_delay <- min(4, 0.5 * 2^(attempt - 1L), max(0, remaining - 0.02))
+    delay <- stats::runif(1L, 0, max_delay)
     message(sprintf("SQLite busy on attempt %d, retrying in %.3f s", attempt, delay))
     Sys.sleep(delay)
     if (proc.time()[["elapsed"]] >= deadline) break
@@ -115,10 +117,11 @@ job_submission_transaction_once <- function(sqlite_db, action, busy_timeout) {
 
 #' Add the independent pre-submission attempt registry
 #' @param sqlite_db Existing tracking database path.
+#' @param busy_timeout SQLite lock wait in seconds per operation.
 #' @return NULL, invisibly; creates an additive table without changing job IDs.
 #' @noRd
-ensure_job_submission_schema <- function(sqlite_db) {
-  con <- job_submission_connect(sqlite_db)
+ensure_job_submission_schema <- function(sqlite_db, busy_timeout = 10) {
+  con <- job_submission_connect(sqlite_db, busy_timeout = busy_timeout)
   on.exit(DBI::dbDisconnect(con), add = TRUE)
   DBI::dbExecute(con, paste(
     "CREATE TABLE IF NOT EXISTS job_submission_attempts (",
@@ -139,23 +142,22 @@ ensure_job_submission_schema <- function(sqlite_db) {
     "CREATE INDEX IF NOT EXISTS job_submission_state_binding",
     "ON job_submission_attempts (submission_state, contract_id, scheduler_job_id)"
   ))
-  # Prepare event storage before dispatch so workers never need to migrate it.
-  prepare_worker_event_tables(con, FALSE)
   invisible(NULL)
 }
 
 #' Read registered attempts without migrating or writing the database
 #' @param sqlite_db Tracking database path.
-#' @param preview Include pending worker receipts in a read-only overlay.
+#' @param preview Include pending worker fallbacks in a read-only overlay.
+#' @param busy_timeout SQLite lock wait in seconds per operation.
 #' @return A data frame of pre-submission attempts, possibly empty.
 #' @noRd
-read_job_submission_attempts <- function(sqlite_db, preview = FALSE) {
+read_job_submission_attempts <- function(sqlite_db, preview = FALSE, busy_timeout = 10) {
   if (!checkmate::test_file_exists(sqlite_db)) return(data.frame())
   con <- DBI::dbConnect(RSQLite::SQLite(), sqlite_db, flags = RSQLite::SQLITE_RO, synchronous = NULL)
   on.exit(DBI::dbDisconnect(con), add = TRUE)
-  RSQLite::sqliteSetBusyHandler(con, 10000L)
+  RSQLite::sqliteSetBusyHandler(con, as.integer(busy_timeout * 1000))
   if (!DBI::dbExistsTable(con, "job_submission_attempts")) return(data.frame())
-  if (preview) reconcile_worker_receipts(sqlite_db, con)
+  if (preview) reconcile_worker_status(sqlite_db, con)
   DBI::dbGetQuery(con, "SELECT * FROM job_submission_attempts ORDER BY prepared_at, rowid")
 }
 
@@ -244,9 +246,9 @@ project_runs_with_submissions <- function(runs, submissions, jobs) {
 register_job_submission <- function(sqlite_db, contract, tracking_args) {
   if (is.null(sqlite_db)) return(invisible(NULL))
   if (!file.exists(sqlite_db)) create_tracking_db(sqlite_db)
-  retry_sqlite_busy(function() ensure_tracking_db_schema(sqlite_db))
-  retry_sqlite_busy(function() ensure_job_submission_schema(sqlite_db))
-  reconcile_worker_receipts(sqlite_db, unit_key = tracking_args$unit_key)
+  retry_sqlite_busy(function() ensure_tracking_db_schema(sqlite_db, busy_timeout = 0.25))
+  retry_sqlite_busy(function() ensure_job_submission_schema(sqlite_db, busy_timeout = 0.25))
+  reconcile_worker_status(sqlite_db, unit_key = tracking_args$unit_key)
   # Restrict the prepared record to scalar tracking metadata. In particular,
   # do not put arbitrary job objects, credentials, or data in provenance JSON.
   fields <- c("job_name", "sequence_id", "batch_directory", "batch_file",

@@ -127,7 +127,7 @@ submit_bids_generation <- function(scfg, subjects, steps, sequence_id, parent_id
   dir.create(run, recursive = TRUE, showWarnings = FALSE)
   path <- file.path(run, "bids-generation.rds")
   db <- scfg$metadata$sqlite_db
-  reconcile_worker_receipts(db)
+  reconcile_worker_status(db)
   if (file.exists(path)) {
     prior <- readRDS(path)
     if (!identical(prior$subjects, subjects) || !identical(prior$steps, steps) ||
@@ -210,7 +210,7 @@ run_generation_controller <- function(plan, phase) {
         debug = TRUE
       ), file.path(plan$run, "publication.json"))
     } else {
-      reconcile_worker_receipts(db)
+      reconcile_worker_status(db)
       con <- tracking_db_connect(db)
       on.exit(DBI::dbDisconnect(con))
       attempts <- vapply(plan$units, function(unit) value_or_default(unit$attempt, NA_character_), "")
@@ -223,11 +223,8 @@ run_generation_controller <- function(plan, phase) {
         ), params = list(plan$generation))
         pending <- rows[!is.na(rows$contract_id) & rows$contract_id %in% attempts & pending_tracked_job_rows(rows), , drop = FALSE]
         if (nrow(pending)) reconcile_tracked_jobs(db, dry_run = FALSE, jobs = pending)
-        instance_sql <- if (DBI::dbExistsTable(con, "worker_events")) {
-          paste("(SELECT instance FROM worker_events e WHERE e.target=j.job_id",
-            "AND e.contract=j.contract_id AND e.task='allocation' AND e.kind!='ACK'",
-            "ORDER BY restart DESC, instance DESC LIMIT 1)")
-        } else "NULL"
+        has_exec <- "last_execution" %in% DBI::dbListFields(con, "job_tracking")
+        instance_sql <- if (has_exec) "j.last_execution" else "NULL"
         completed <- DBI::dbGetQuery(con, paste(
           "SELECT j.contract_id,", instance_sql, "AS instance FROM job_tracking j",
           "WHERE j.sequence_id=? AND j.stage='bids_conversion' AND j.status='COMPLETED'"

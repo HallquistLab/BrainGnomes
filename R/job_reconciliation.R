@@ -45,7 +45,7 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
                         synchronous = NULL)
   on.exit(DBI::dbDisconnect(con), add = TRUE)
   RSQLite::sqliteSetBusyHandler(con, 10000L)
-  if (is.null(jobs)) reconcile_worker_receipts(sqlite_db, if (dry_run) con else NULL, unit_key)
+  if (is.null(jobs)) reconcile_worker_status(sqlite_db, if (dry_run) con else NULL, unit_key)
   if (!DBI::dbExistsTable(con, "job_tracking")) return(empty)
   fields <- DBI::dbListFields(con, "job_tracking")
   columns <- c("job_id", "contract_id", "unit_key", "job_role", "scheduler", "status")
@@ -96,11 +96,11 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
   jobs$action[jobs$scheduler_status %in% "COMPLETED"] <- "VERIFY_OUTPUTS"
   jobs$action[is.na(jobs$scheduler_status) | jobs$scheduler_status %in%
                 c("MISSING", "UNKNOWN", "UNAVAILABLE")] <- "CONFIRM_OUTCOME"
-  if ("failure_category" %in% fields && DBI::dbExistsTable(con, "worker_events")) {
-    conflicts <- DBI::dbGetQuery(con, "SELECT contract_id FROM job_tracking WHERE failure_category='RECEIPT_CONFLICT'")
-    jobs$action[jobs$contract_id %in% conflicts$contract_id] <- "REVIEW_RECEIPT_CONFLICT"
+  if ("failure_category" %in% fields) {
+    conflicts <- DBI::dbGetQuery(con, "SELECT contract_id FROM job_tracking WHERE failure_category IN ('STATUS_CONFLICT', 'RECEIPT_CONFLICT')")
+    jobs$action[jobs$contract_id %in% conflicts$contract_id] <- "REVIEW_STATUS_CONFLICT"
   }
-  for (i in which(jobs$action != "REVIEW_RECEIPT_CONFLICT" & jobs$scheduler_status %in% c("COMPLETED", "FAILED", "CANCELLED"))) {
+  for (i in which(jobs$action != "REVIEW_STATUS_CONFLICT" & jobs$scheduler_status %in% c("COMPLETED", "FAILED", "CANCELLED"))) {
     inventory <- verified_worker_outputs(con, jobs$contract_id[i])
     if (!is.null(inventory)) {
       jobs$action[i] <- "RECOVER_VERIFIED_OUTPUTS"
@@ -119,7 +119,7 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
 #' @noRd
 apply_tracked_job_repairs <- function(sqlite_db, jobs) {
   jobs$applied <- rep(FALSE, nrow(jobs))
-  failed <- jobs$scheduler_status %in% c("FAILED", "CANCELLED") & jobs$action != "REVIEW_RECEIPT_CONFLICT"
+  failed <- jobs$scheduler_status %in% c("FAILED", "CANCELLED") & jobs$action != "REVIEW_STATUS_CONFLICT"
   recovered <- jobs$action %in% "RECOVER_VERIFIED_OUTPUTS"
   if (!any(failed | recovered)) return(jobs)
   con <- job_submission_connect(sqlite_db)

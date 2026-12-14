@@ -205,7 +205,7 @@ test_that("bootstrap failure receipts are published even when R cannot execute",
   } else {
     expect_identical(attr(result, "status"), 127L)
   }
-  files <- list.files(execution$bootstrap_receipts, pattern = "[.]tsv$", full.names = TRUE)
+  files <- list.files(execution$fallback_dir, pattern = "[.]tsv$", full.names = TRUE)
   events <- lapply(files, function(path) strsplit(readLines(path), "\t", fixed = TRUE)[[1L]])
   failed <- Filter(function(event) event[[7L]] == "BOOTSTRAP", events)
   expect_length(failed, 1L)
@@ -354,7 +354,8 @@ test_that("bootstrap failure persists without loading the BrainGnomes namespace"
   expect_identical(row$status, "FAILED")
   expect_identical(row$failure_category, "BOOTSTRAP")
   expect_identical(row$exit_code, 1L)
-  reconcile_worker_receipts(fixture$db)
+  reconcile_worker_status(fixture$db)
+  expect_false(dir.exists(execution$fallback_dir))
   receipt <- read_job_submission_attempts(fixture$db)$bootstrap_failure_path
   expect_true(file.exists(receipt))
   expect_match(readLines(receipt), contract$contract_id, fixed = TRUE)
@@ -490,42 +491,57 @@ test_that("the child submission CLI retains options, ancestry, and the inherited
   expect_identical(read_job_submission_attempts(fixture$db)$runtime_directory, runtime$directory)
 })
 
-test_that("receipt replay preserves requeues, array ownership and conflicting evidence", {
+test_that("fallback replay preserves requeues, array ownership and conflicting evidence", {
   fixture <- make_submission_fixture()
   attempt <- register_submission_fixture(fixture)
-  directory <- file.path(attempt$contract$directory, "receipts-v1")
-  dir.create(directory)
-  # Emit an event for a particular scheduler execution and import it.
-  emit <- function(kind, id, code = "-", restart = 0L, task = "allocation") {
-    fields <- c("1", attempt$contract$contract_id, "123", task, paste0("instance-", restart),
-      restart, kind, code, "2026-12-12T09:00:00Z", "123", "-", "0", "-", id)
-    writeLines(paste(fields, collapse = "\t"), file.path(directory, paste0(id, ".tsv")))
-    reconcile_worker_receipts(fixture$db)
+  directory <- worker_fallback_dir(fixture$db)
+  # Emit an emergency fallback update for a particular scheduler execution and import it.
+  emit <- function(kind, code = NA_integer_, restart = 0L, task = "allocation") {
+    update <- list(
+      schema_version = "brain-gnomes-worker-status-v1",
+      contract_id = attempt$contract$contract_id,
+      job_id = "123",
+      target_job_id = "123",
+      task_id = task,
+      execution = paste0("instance-", restart),
+      restart = restart,
+      kind = kind,
+      exit_code = code,
+      signal = "-",
+      timestamp = "2026-12-12T09:00:00Z",
+      cascade = FALSE,
+      output_manifest = NA_character_,
+      runtime_info = NULL,
+      stage = fixture$tracking$stage,
+      unit_key = fixture$tracking$unit_key
+    )
+    write_worker_fallback_file(directory, update)
+    reconcile_worker_status(fixture$db)
   }
-  emit("BOOTSTRAP", "element-failure", "1", task = "0")
+  emit("BOOTSTRAP", 1L, task = "0")
   expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$status, "QUEUED")
-  emit("EXIT", "initial", "7")
-  emit("STARTED", "late")
+  emit("EXIT", 7L)
+  emit("STARTED")
   expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$status, "FAILED")
-  emit("STARTED", "requeue", restart = 1L)
+  emit("STARTED", restart = 1L)
   expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$status, "STARTED")
-  emit("EXIT", "new-exit", "0", restart = 1L)
-  file.copy(file.path(directory, "new-exit.tsv"), file.path(directory, "copied.tsv"))
-  reconcile_worker_receipts(fixture$db)
-  expect_identical(reconcile_worker_receipts(fixture$db), 0L)
+  emit("EXIT", 0L, restart = 1L)
+  expect_identical(reconcile_worker_status(fixture$db), 0L)
+  expect_false(dir.exists(directory))
   con <- tracking_db_connect(fixture$db)
   on.exit(DBI::dbDisconnect(con))
-  expect_identical(DBI::dbGetQuery(con, "SELECT count(*) AS n FROM worker_events")$n, 5L)
+  expect_false(DBI::dbExistsTable(con, "worker_events"))
   expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$status, "COMPLETED")
-  emit("FAILED", "contradictory", restart = 1L)
-  expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$failure_category, "RECEIPT_CONFLICT")
-  writeLines("bad receipt", file.path(directory, "malformed.tsv"))
-  expect_error(reconcile_worker_receipts(fixture$db), "Malformed worker receipt")
+  emit("FAILED", restart = 1L)
+  expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$failure_category, "STATUS_CONFLICT")
+  dir.create(directory, showWarnings = FALSE)
+  writeLines("bad fallback", file.path(directory, "malformed.tsv"))
+  expect_error(reconcile_worker_status(fixture$db), "Malformed worker fallback file")
   expect_true(file.exists(file.path(directory, "malformed.tsv")))
-  # Read-only preview warns instead of crashing inspection when a damaged receipt is present.
+  # Read-only preview warns instead of crashing inspection when a damaged fallback is present.
   expect_warning(
-    expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$failure_category, "RECEIPT_CONFLICT"),
-    "Malformed worker receipt"
+    expect_identical(get_tracked_job_status("123", sqlite_db = fixture$db)$failure_category, "STATUS_CONFLICT"),
+    "Malformed worker fallback file"
   )
 })
 
@@ -537,7 +553,7 @@ test_that("a worker preserves its payload exit if both SQLite and fallback fail"
   write_job_manifest(contract, execution$script, "sbatch", "/fake/sbatch", "",
     execution$environment, FALSE, NULL, "afterok", "sbatch", fixture$tracking)
   # No registration and a file blocking creation of the fallback directory.
-  file.create(execution$bootstrap_receipts)
+  file.create(execution$fallback_dir)
   log <- suppressWarnings(system2("bash", shQuote(execution$script), stdout = TRUE, stderr = TRUE))
   expect_identical(attr(log, "status"), 23L)
   expect_match(paste(log, collapse = "\n"), "worker status unavailable")
@@ -558,11 +574,16 @@ test_that("reconciliation recovers a killed worker from its exact marker and der
   tracking$job_manifest_checksum <- manifest$checksum
   register_job_submission(fixture$db, contract, tracking)
   bind_job_submission(fixture$db, contract$contract_id, "860")
-  directory <- file.path(contract$directory, "receipts-v1")
-  dir.create(directory)
-  writeLines(paste(c("1", contract$contract_id, "860", "allocation", "instance1", 0,
-    "STARTED", "-", "2026-12-12T10:00:00Z", "860", "-", 0, "-", "start"), collapse = "\t"),
-    file.path(directory, "start.tsv"))
+  directory <- worker_fallback_dir(fixture$db)
+  write_worker_fallback_file(directory, list(
+    schema_version = "brain-gnomes-worker-status-v1",
+    contract_id = contract$contract_id, job_id = "860", target_job_id = "860",
+    task_id = "allocation", execution = "instance1", restart = 0L,
+    kind = "STARTED", exit_code = NA_integer_, signal = "-",
+    timestamp = "2026-12-12T10:00:00Z", cascade = FALSE,
+    output_manifest = NA_character_, runtime_info = NULL,
+    stage = tracking$stage, unit_key = tracking$unit_key
+  ))
   local_mocked_bindings(scheduler_job_status = function(job_ids, scheduler) {
     data.frame(job_id = job_ids, scheduler_status = "CANCELLED")
   })
@@ -578,25 +599,37 @@ test_that("reconciliation recovers a killed worker from its exact marker and der
   expect_identical(row$status, "COMPLETED")
   expect_identical(row$scheduler_terminal_state, "CANCELLED")
   expect_true(verify_output_manifest(output, row$output_manifest)$verified)
-  # A late cancellation/failure receipt must not clobber verified RECOVERED completion.
-  writeLines(paste(c("1", contract$contract_id, "860", "allocation", "instance1", 0,
-    "EXIT", "143", "2026-12-12T10:05:00Z", "860", "-", 0, "TERM", "late-kill"), collapse = "\t"),
-    file.path(directory, "late-kill.tsv"))
-  reconcile_worker_receipts(fixture$db)
+  # A late cancellation/failure fallback must not clobber verified RECOVERED completion.
+  write_worker_fallback_file(directory, list(
+    schema_version = "brain-gnomes-worker-status-v1",
+    contract_id = contract$contract_id, job_id = "860", target_job_id = "860",
+    task_id = "allocation", execution = "instance1", restart = 0L,
+    kind = "EXIT", exit_code = 143L, signal = "TERM",
+    timestamp = "2026-12-12T10:05:00Z", cascade = FALSE,
+    output_manifest = NA_character_, runtime_info = NULL,
+    stage = tracking$stage, unit_key = tracking$unit_key
+  ))
+  reconcile_worker_status(fixture$db)
   row_after <- get_tracked_job_status("860", sqlite_db = fixture$db)
   expect_identical(row_after$status, "COMPLETED")
   expect_identical(row_after$failure_category, "RECOVERED")
   expect_true(verify_output_manifest(output, row_after$output_manifest)$verified)
-  writeLines(paste(c("1", contract$contract_id, "860", "allocation", "instance1", 0,
-    "COMPLETED", "-", "2026-12-12T10:04:00Z", "860", "-", 0, "-", "late-success"), collapse = "\t"),
-    file.path(directory, "late-success.tsv"))
-  reconcile_worker_receipts(fixture$db)
+  write_worker_fallback_file(directory, list(
+    schema_version = "brain-gnomes-worker-status-v1",
+    contract_id = contract$contract_id, job_id = "860", target_job_id = "860",
+    task_id = "allocation", execution = "instance1", restart = 0L,
+    kind = "COMPLETED", exit_code = NA_integer_, signal = "-",
+    timestamp = "2026-12-12T10:04:00Z", cascade = FALSE,
+    output_manifest = NA_character_, runtime_info = NULL,
+    stage = tracking$stage, unit_key = tracking$unit_key
+  ))
+  reconcile_worker_status(fixture$db)
   mixed <- get_tracked_job_status("860", sqlite_db = fixture$db)
   expect_identical(mixed$failure_category, "RECOVERED")
   expect_identical(mixed$output_manifest, row$output_manifest)
 })
 
-test_that("sentinel receipt updates preserve target start time, exit code and runtime receipt", {
+test_that("sentinel status updates preserve target start time, exit code and runtime receipt", {
   fixture <- make_submission_fixture()
   parent_tr <- fixture$tracking
   parent_tr$stage <- "postprocess"
@@ -609,17 +642,28 @@ test_that("sentinel receipt updates preserve target start time, exit code and ru
   parent_tr$job_manifest_checksum <- parent_m$checksum
   register_job_submission(fixture$db, parent_c, parent_tr)
   bind_job_submission(fixture$db, parent_c$contract_id, "901")
-  parent_dir <- file.path(parent_c$directory, "receipts-v1")
-  dir.create(parent_dir)
+  directory <- worker_fallback_dir(fixture$db)
   writeLines(jsonlite::toJSON(list(verification_status = "verified",
     runtime = list(system = list(nodename = "node-parent"))), auto_unbox = TRUE),
     file.path(parent_c$directory, "runtime-pinst1.json"))
-  writeLines(paste(c("1", parent_c$contract_id, "901", "allocation", "pinst1", 0,
-    "STARTED", "-", "2026-12-12T10:00:00Z", "901", "-", 0, "-", "p-start"), collapse = "\t"),
-    file.path(parent_dir, "p-start.tsv"))
-  writeLines(paste(c("1", parent_c$contract_id, "901", "allocation", "pinst1", 0,
-    "EXIT", "0", "2026-12-12T10:01:00Z", "901", "-", 0, "-", "p-exit"), collapse = "\t"),
-    file.path(parent_dir, "p-exit.tsv"))
+  write_worker_fallback_file(directory, list(
+    schema_version = "brain-gnomes-worker-status-v1",
+    contract_id = parent_c$contract_id, job_id = "901", target_job_id = "901",
+    task_id = "allocation", execution = "pinst1", restart = 0L,
+    kind = "STARTED", exit_code = NA_integer_, signal = "-",
+    timestamp = "2026-12-12T10:00:00Z", cascade = FALSE,
+    output_manifest = NA_character_, runtime_info = NULL,
+    stage = parent_tr$stage, unit_key = parent_tr$unit_key
+  ))
+  write_worker_fallback_file(directory, list(
+    schema_version = "brain-gnomes-worker-status-v1",
+    contract_id = parent_c$contract_id, job_id = "901", target_job_id = "901",
+    task_id = "allocation", execution = "pinst1", restart = 0L,
+    kind = "EXIT", exit_code = 0L, signal = "-",
+    timestamp = "2026-12-12T10:01:00Z", cascade = FALSE,
+    output_manifest = NA_character_, runtime_info = NULL,
+    stage = parent_tr$stage, unit_key = parent_tr$unit_key
+  ))
 
   sent_tr <- parent_tr
   sent_tr$job_role <- "sentinel"
@@ -630,13 +674,17 @@ test_that("sentinel receipt updates preserve target start time, exit code and ru
   sent_tr$job_manifest_checksum <- sent_m$checksum
   register_job_submission(fixture$db, sent_c, sent_tr)
   bind_job_submission(fixture$db, sent_c$contract_id, "902")
-  sent_dir <- file.path(sent_c$directory, "receipts-v1")
-  dir.create(sent_dir)
-  writeLines(paste(c("1", sent_c$contract_id, "902", "allocation", "sinst1", 0,
-    "FAILED", "-", "2026-12-12T10:05:00Z", "901", "-", 1, "-", "s-fail"), collapse = "\t"),
-    file.path(sent_dir, "s-fail.tsv"))
+  write_worker_fallback_file(directory, list(
+    schema_version = "brain-gnomes-worker-status-v1",
+    contract_id = sent_c$contract_id, job_id = "902", target_job_id = "901",
+    task_id = "allocation", execution = "sinst1", restart = 0L,
+    kind = "FAILED", exit_code = NA_integer_, signal = "-",
+    timestamp = "2026-12-12T10:05:00Z", cascade = TRUE,
+    output_manifest = NA_character_, runtime_info = NULL,
+    stage = sent_tr$stage, unit_key = sent_tr$unit_key
+  ))
 
-  reconcile_worker_receipts(fixture$db)
+  reconcile_worker_status(fixture$db)
   row <- get_tracked_job_status("901", sqlite_db = fixture$db)
   expect_identical(row$status, "FAILED")
   expect_identical(row$time_started, "2026-12-12T10:00:00Z")
@@ -738,13 +786,14 @@ test_that("PBS requeues increment BG_RESTART monotonically even under cross-node
   expect_true(is.null(attr(second, "status")) || identical(attr(second, "status"), 0L))
 
   # Read durable SQLite directly. No preview or importer should be required.
-  expect_false(dir.exists(execution$bootstrap_receipts))
+  expect_false(dir.exists(execution$fallback_dir))
   con <- tracking_db_connect(fixture$db)
   on.exit(DBI::dbDisconnect(con))
-  events <- DBI::dbGetQuery(con, "SELECT DISTINCT restart, instance FROM worker_events ORDER BY restart")
-  expect_identical(events$restart, 0:1)
-  expect_true(startsWith(events$instance[2], "0000000000-"))
-  expect_identical(DBI::dbGetQuery(con, "SELECT status FROM job_tracking")$status, "COMPLETED")
+  expect_false(DBI::dbExistsTable(con, "worker_events"))
+  direct <- DBI::dbGetQuery(con, "SELECT status, exit_code, last_restart, last_execution FROM job_tracking")
+  expect_identical(direct$last_restart, 1L)
+  expect_true(startsWith(direct$last_execution, "0000000000-"))
+  expect_identical(direct$status, "COMPLETED")
   row <- get_tracked_job_status("980.pbs", sqlite_db = fixture$db)
   expect_identical(row$status, "COMPLETED")
   expect_identical(row$exit_code, 0L)
@@ -756,25 +805,34 @@ test_that("damaged contracts roll back individually during preview and applied i
   other <- fixture$tracking
   other$unit_key <- "subject::02::::postprocess::default"
   good <- register_submission_fixture(fixture, other)$contract
+  directory <- worker_fallback_dir(fixture$db)
   for (contract in list(bad, good)) {
     set_job_submission_state(fixture$db, contract$contract_id, "SUBMITTING")
-    directory <- file.path(contract$directory, "receipts-v1")
-    dir.create(directory)
+    unit <- if (identical(contract, bad)) fixture$tracking$unit_key else other$unit_key
     job <- if (identical(contract, bad)) "910" else "911"
-    fields <- c("1", contract$contract_id, job, "allocation", "first", "0", "EXIT", "0",
-      "2026-12-12T10:00:00Z", job, "-", "0", "-", "event")
-    writeLines(paste(fields, collapse = "\t"), file.path(directory, "a.tsv"))
+    update <- list(
+      schema_version = "brain-gnomes-worker-status-v1",
+      contract_id = contract$contract_id, job_id = job, target_job_id = job,
+      task_id = "allocation", execution = "first", restart = 0L,
+      kind = "EXIT", exit_code = 0L, signal = "-",
+      timestamp = "2026-12-12T10:00:00Z", cascade = FALSE,
+      output_manifest = NA_character_, runtime_info = NULL,
+      stage = fixture$tracking$stage, unit_key = unit
+    )
+    write_worker_fallback_file(directory, update)
     if (identical(contract, bad)) {
-      fields[8] <- "7"
-      writeLines(paste(fields, collapse = "\t"), file.path(directory, "b.tsv"))
+      # Conflicting scheduler allocation for the same contract.
+      update$job_id <- "999"
+      update$target_job_id <- "999"
+      write_worker_fallback_file(directory, update)
     }
   }
   con <- tracking_db_connect(fixture$db)
   on.exit(DBI::dbDisconnect(con))
-  expect_warning(reconcile_worker_receipts(fixture$db, con), "Conflicting worker event identity")
+  expect_warning(reconcile_worker_status(fixture$db, con), "Conflicting scheduler allocations")
   expect_identical(DBI::dbGetQuery(con, "SELECT job_id FROM job_tracking")$job_id, "911")
   expect_identical(DBI::dbGetQuery(con, "SELECT count(*) AS n FROM main.job_tracking")$n, 0L)
-  expect_error(reconcile_worker_receipts(fixture$db), "Conflicting worker event identity")
+  expect_error(reconcile_worker_status(fixture$db), "Conflicting scheduler allocations")
   rows <- DBI::dbGetQuery(con, "SELECT job_id, status FROM main.job_tracking")
   expect_identical(rows$job_id, "911")
   expect_identical(rows$status, "COMPLETED")
@@ -783,18 +841,28 @@ test_that("damaged contracts roll back individually during preview and applied i
 test_that("requeues cannot inherit older execution evidence", {
   fixture <- make_submission_fixture()
   contract <- register_submission_fixture(fixture)$contract
-  directory <- file.path(contract$directory, "receipts-v1")
-  dir.create(directory)
-  writeLines("{}", file.path(directory, "previous.json"))
+  directory <- worker_fallback_dir(fixture$db)
   writeLines('{"verification_status":"verified"}', file.path(contract$directory, "runtime-first.json"))
-  writeLines(paste(c("1", contract$contract_id, "912", "allocation", "first", "0", "EXIT", "7",
-    "2026-12-12T10:00:00Z", "912", "previous.json", "0", "-", "first"), collapse = "\t"),
-    file.path(directory, "first.tsv"))
-  reconcile_worker_receipts(fixture$db)
-  writeLines(paste(c("1", contract$contract_id, "912", "allocation", "next", "1", "BIND", "-",
-    "2026-12-12T10:01:00Z", "912", "-", "0", "-", "next"), collapse = "\t"),
-    file.path(directory, "next.tsv"))
-  reconcile_worker_receipts(fixture$db)
+  write_worker_fallback_file(directory, list(
+    schema_version = "brain-gnomes-worker-status-v1",
+    contract_id = contract$contract_id, job_id = "912", target_job_id = "912",
+    task_id = "allocation", execution = "first", restart = 0L,
+    kind = "EXIT", exit_code = 7L, signal = "-",
+    timestamp = "2026-12-12T10:00:00Z", cascade = FALSE,
+    output_manifest = "{}", runtime_info = NULL,
+    stage = fixture$tracking$stage, unit_key = fixture$tracking$unit_key
+  ))
+  reconcile_worker_status(fixture$db)
+  write_worker_fallback_file(directory, list(
+    schema_version = "brain-gnomes-worker-status-v1",
+    contract_id = contract$contract_id, job_id = "912", target_job_id = "912",
+    task_id = "allocation", execution = "next", restart = 1L,
+    kind = "QUEUED", exit_code = NA_integer_, signal = "-",
+    timestamp = "2026-12-12T10:01:00Z", cascade = FALSE,
+    output_manifest = NA_character_, runtime_info = NULL,
+    stage = fixture$tracking$stage, unit_key = fixture$tracking$unit_key
+  ))
+  reconcile_worker_status(fixture$db)
   row <- get_tracked_job_status("912", sqlite_db = fixture$db)
   expect_identical(row$status, "QUEUED")
   expect_true(all(is.na(row[c("output_manifest", "exit_code", "runtime_receipt_path", "time_ended")])))
@@ -876,8 +944,8 @@ test_that("a delayed start fills in its timestamp without reversing a direct exi
   attempt <- register_submission_fixture(fixture)
   contract <- attempt$contract$contract_id
   set_job_submission_state(fixture$db, contract, "SUBMITTING")
-  directory <- file.path(dirname(attempt$tracking$job_manifest_path), "receipts-v1")
-  withr::local_envvar(c(sqlite_db = fixture$db, BG_RECEIPT_DIR = directory,
+  directory <- worker_fallback_dir(fixture$db)
+  withr::local_envvar(c(sqlite_db = fixture$db, BG_FALLBACK_DIR = directory,
     BG_WORKER_JOB_ID = "991", BG_ATTEMPT_ID = contract, BG_TASK_ID = "allocation",
     BG_EXECUTION = "123-0-1", BG_RESTART = "0", BG_SQLITE_RETRY_SECONDS = "0",
     BG_EVENT_STAGE = fixture$tracking$stage, BG_EVENT_UNIT = utils::URLencode(fixture$tracking$unit_key)))
@@ -892,12 +960,13 @@ test_that("a delayed start fills in its timestamp without reversing a direct exi
   direct <- DBI::dbGetQuery(holder, query)
   expect_identical(direct$status, "FAILED")
   expect_true(is.na(direct$time_started))
-  expect_identical(reconcile_worker_receipts(fixture$db), 1L)
+  expect_identical(reconcile_worker_status(fixture$db), 1L)
+  expect_false(dir.exists(directory))
   replayed <- DBI::dbGetQuery(holder, query)
   expect_false(is.na(replayed$time_started))
   expect_identical(replayed$status, "FAILED")
   expect_equal(replayed$exit_code, 7L)
-  expect_identical(reconcile_worker_receipts(fixture$db), 0L)
+  expect_identical(reconcile_worker_status(fixture$db), 0L)
 })
 
 test_that("sealed helpers persist manifests directly with an unusable inherited R_HOME", {
@@ -927,10 +996,93 @@ test_that("sealed helpers persist manifests directly with an unusable inherited 
   expect_null(attr(log, "status"), info = paste(log, collapse = "\n"))
   con <- tracking_db_connect(fixture$db)
   on.exit(DBI::dbDisconnect(con))
+  expect_false(DBI::dbExistsTable(con, "worker_events"))
   row <- DBI::dbGetQuery(con, "SELECT * FROM main.job_tracking WHERE job_id='992'")
   expect_identical(row$status, "COMPLETED")
   expect_equal(row$exit_code, 0L)
   expect_false(is.na(row$time_started))
   expect_match(row$output_manifest, "image.nii", fixed = TRUE)
-  expect_false(dir.exists(execution$bootstrap_receipts))
+  expect_false(dir.exists(execution$fallback_dir))
+})
+
+test_that("retry clamping, signal budget cap, normalized DB paths, corrupt runtime JSON, and empty manifests work cleanly", {
+  fixture <- make_submission_fixture()
+
+  # Clamped jitter retries within a short budget rather than aborting on attempt 1.
+  attempts <- 0L
+  suppressMessages(res <- retry_sqlite_busy(function() {
+    attempts <<- attempts + 1L
+    if (attempts == 1L) stop("database is locked")
+    "ok"
+  }, timeout = 0.2))
+  expect_identical(res, "ok")
+  expect_identical(attempts, 2L)
+
+  # Signal termination caps retry budget to <= 5s (well inside Slurm KillWait).
+  attempt <- register_submission_fixture(fixture)
+  contract <- attempt$contract$contract_id
+  set_job_submission_state(fixture$db, contract, "SUBMITTING")
+  seen_timeout <- NA_real_
+  withr::with_envvar(c(
+    sqlite_db = fixture$db, BG_FALLBACK_DIR = worker_fallback_dir(fixture$db),
+    BG_WORKER_JOB_ID = "993", BG_ATTEMPT_ID = contract, BG_TASK_ID = "allocation",
+    BG_EXECUTION = "sig-exec", BG_RESTART = "0", BG_SQLITE_RETRY_SECONDS = "40",
+    BG_EVENT_STAGE = fixture$tracking$stage, BG_EVENT_UNIT = utils::URLencode(fixture$tracking$unit_key)
+  ), {
+    with_mocked_bindings(job_submission_transaction = function(sqlite_db, action, timeout = 40) {
+      seen_timeout <<- timeout
+      stop("database is locked")
+    }, {
+      suppressMessages(write_worker_status("993", "EXIT", code = "143", signal = "TERM"))
+    })
+  })
+  expect_lte(seen_timeout, 5)
+  unlink(worker_fallback_dir(fixture$db), recursive = TRUE)
+
+  # Corrupt runtime JSON returns NULL outside any SQLite transaction without failing status updates.
+  bad_rt <- file.path(fixture$root, "runtime-corrupt.json")
+  writeLines("{truncated", bad_rt)
+  expect_null(read_runtime_receipt_info(bad_rt))
+
+  # Normalized/symlink DB paths and empty output_manifest route through direct worker status.
+  other_tr <- fixture$tracking
+  other_tr$unit_key <- "subject::09::::fmriprep::default"
+  attempt2 <- register_submission_fixture(fixture, other_tr)
+  set_job_submission_state(fixture$db, attempt2$contract$contract_id, "SUBMITTING")
+  db_alias <- file.path(dirname(fixture$db), ".", basename(fixture$db))
+  withr::local_envvar(c(
+    sqlite_db = fixture$db, BG_FALLBACK_DIR = worker_fallback_dir(fixture$db),
+    BG_WORKER_JOB_ID = "994", BG_ATTEMPT_ID = attempt2$contract$contract_id,
+    BG_TASK_ID = "allocation", BG_EXECUTION = "alias-exec", BG_RESTART = "0",
+    BG_SQLITE_RETRY_SECONDS = "5", BG_EVENT_STAGE = other_tr$stage,
+    BG_EVENT_UNIT = utils::URLencode(other_tr$unit_key)
+  ))
+  update_tracked_job_status(db_alias, "994", "COMPLETED", output_manifest = "", strict = TRUE)
+  row <- get_tracked_job_status("994", sqlite_db = fixture$db)
+  expect_identical(row$status, "COMPLETED")
+  expect_true(is.na(row$output_manifest))
+
+  # Array task STARTED updates do not thrash runtime_receipt_path once started.
+  arr_tr <- fixture$tracking
+  arr_tr$job_role <- "array"
+  arr_tr$unit_key <- "subject::10::::postprocess::clean"
+  attempt3 <- register_submission_fixture(fixture, arr_tr)
+  set_job_submission_state(fixture$db, attempt3$contract$contract_id, "SUBMITTING")
+  rt0 <- list(path = "/tmp/rt0.json", checksum = "aaa", host = "node0", contract_status = "VERIFIED")
+  rt1 <- list(path = "/tmp/rt1.json", checksum = "bbb", host = "node1", contract_status = "VERIFIED")
+  withr::with_envvar(c(
+    sqlite_db = fixture$db, BG_FALLBACK_DIR = worker_fallback_dir(fixture$db),
+    BG_WORKER_JOB_ID = "995", BG_ATTEMPT_ID = attempt3$contract$contract_id,
+    BG_TASK_ID = "0", BG_EXECUTION = "arr-0", BG_RESTART = "0",
+    BG_EVENT_STAGE = arr_tr$stage, BG_EVENT_UNIT = utils::URLencode(arr_tr$unit_key)
+  ), write_worker_status("995", "STARTED", runtime_info = rt0))
+  withr::with_envvar(c(
+    sqlite_db = fixture$db, BG_FALLBACK_DIR = worker_fallback_dir(fixture$db),
+    BG_WORKER_JOB_ID = "995", BG_ATTEMPT_ID = attempt3$contract$contract_id,
+    BG_TASK_ID = "1", BG_EXECUTION = "arr-1", BG_RESTART = "0",
+    BG_EVENT_STAGE = arr_tr$stage, BG_EVENT_UNIT = utils::URLencode(arr_tr$unit_key)
+  ), write_worker_status("995", "STARTED", runtime_info = rt1))
+  arr_row <- get_tracked_job_status("995", sqlite_db = fixture$db)
+  expect_identical(arr_row$status, "STARTED")
+  expect_identical(arr_row$runtime_receipt_path, "/tmp/rt0.json")
 })

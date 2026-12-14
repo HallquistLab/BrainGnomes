@@ -343,7 +343,7 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
       con <- tracking_db_connect(sqlite_db)
       on.exit(try(DBI::dbDisconnect(con)), add = TRUE)
       
-      reconcile_worker_receipts(sqlite_db, con, tracking_unit_key(step_name, value_or_default(pp_stream, ex_stream), sub_id, ses_id))
+      reconcile_worker_status(sqlite_db, con, tracking_unit_key(step_name, value_or_default(pp_stream, ex_stream), sub_id, ses_id))
       db_cols <- DBI::dbGetQuery(con, "PRAGMA table_info(job_tracking)")
       has_manifest <- "output_manifest" %in% db_cols$name
       fields <- if (has_manifest) {

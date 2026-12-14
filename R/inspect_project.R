@@ -21,6 +21,7 @@
     contract_status = character(), scheduler_terminal_state = character(),
     exit_code = integer(), failure_category = character(),
     stdout_log = character(), stderr_log = character(),
+    last_restart = integer(), last_execution = character(),
     stringsAsFactors = FALSE
   )
 }
@@ -34,7 +35,7 @@
   con <- DBI::dbConnect(RSQLite::SQLite(), db, synchronous = NULL)
   on.exit(DBI::dbDisconnect(con), add = TRUE)
   RSQLite::sqliteSetBusyHandler(con, 10000L)
-  reconcile_worker_receipts(db, con)
+  reconcile_worker_status(db, con)
   query <- "SELECT * FROM job_tracking WHERE sequence_id IS NOT NULL"
   params <- NULL
   if (!is.null(run_id)) {

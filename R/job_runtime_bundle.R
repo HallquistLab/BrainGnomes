@@ -105,7 +105,7 @@ prepare_job_runtime_bundle <- function(contract, env_variables) {
     stop("Runtime copy does not match its source fingerprints.", call. = FALSE)
   }
   copy_job_runtime_files(if (source) file.path(package_path, "inst") else package_path,
-                         staging, c("worker_bootstrap.R", "worker_runtime_load.R", "worker_events.sh"))
+                         staging, c("worker_bootstrap.R", "worker_runtime_load.R", "worker_fallback.sh"))
   # Package entrypoints need the pinned namespace even under --vanilla. Source
   # builds are supported for development without consulting mutable checkout R.
   entrypoints <- helpers[grepl("[.]R$", helpers)]
@@ -223,14 +223,15 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
   leading_lines <- if (length(first_command)) head(original_lines, first_command[[1L]] - 1L) else original_lines
   header <- leading_lines[grepl("^#(SBATCH|PBS)([[:space:]]|$)", leading_lines)]
   wrapper <- file.path(execution_dir, "worker.sh")
-  receipts <- file.path(contract$directory, "receipts-v1")
+  sqlite_path <- if (!"sqlite_db" %in% names(env_variables) || is.na(env_variables[["sqlite_db"]])) "" else env_variables[["sqlite_db"]]
+  fallback_dir <- if (nzchar(sqlite_path)) worker_fallback_dir(sqlite_path) else file.path(contract$directory, "fallback")
   setup <- c(
     paste0("BG_ATTEMPT_ID=", shQuote(contract$contract_id)),
     paste0("export BG_EVENT_STAGE=", shQuote(utils::URLencode(value_or_default(contract$stage, "-")))),
     paste0("export BG_EVENT_UNIT=", shQuote(utils::URLencode(value_or_default(contract$unit_key, "-")))),
     paste0("BG_JOB_MANIFEST=", shQuote(contract$manifest_path)),
     paste0("BG_CONTRACT_DIRECTORY=", shQuote(dirname(contract$directory))),
-    paste0("sqlite_db=", shQuote(if (!"sqlite_db" %in% names(env_variables)) "" else env_variables[["sqlite_db"]])),
+    paste0("sqlite_db=", shQuote(sqlite_path)),
     paste0("BG_RUNTIME_BUNDLE=", shQuote(runtime$directory)),
     paste0("BG_RUNTIME_LIBRARY=", shQuote(runtime$library)),
     paste0("BG_RUNTIME_SOURCE=", shQuote(if (is.null(runtime$source)) "" else runtime$source)),
@@ -276,7 +277,7 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     'BG_WORKER_JOB_ID="$bg_job_id"; export BG_WORKER_JOB_ID',
     task_id_line,
     'case "$bg_task_id" in *[!0-9a-zA-Z_-]*) bg_task_id=unknown;; esac',
-    paste0("export BG_RECEIPT_DIR=", shQuote(receipts)),
+    paste0("export BG_FALLBACK_DIR=", shQuote(fallback_dir)),
     'export BG_TASK_ID="$bg_task_id"',
     'export BG_RESTART=0',
     if (scheduler == "sbatch") 'BG_RESTART="${SLURM_RESTART_COUNT:-0}"',
@@ -295,21 +296,32 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
       'fi'
     ),
     'export BG_EXECUTION="$(date -u +%s%N)-${BG_RESTART}-$$-${RANDOM}"',
-    # Embed the reporter so even a damaged runtime can report bootstrap failure.
-    readLines(file.path(runtime$directory, "worker_events.sh"), warn = FALSE),
+    # Embed the emergency fallback reporter so even a damaged runtime can report bootstrap failure.
+    readLines(file.path(runtime$directory, "worker_fallback.sh"), warn = FALSE),
     'bg_phase=BOOTSTRAP', 'bg_child=', 'bg_signal_name=-',
     'bg_exit() {',
     '  bg_code=$?; trap - EXIT',
     '  if [[ "$bg_phase" == BOOTSTRAP ]]; then',
-    '    bg_event BOOTSTRAP "$bg_code"',
-    '  elif [[ -n "$sqlite_db" ]]; then',
+    '    bg_fallback_event BOOTSTRAP "$bg_code"',
+    '  elif [[ -n "$sqlite_db" && "$BG_TASK_ID" == "allocation" ]]; then',
     paste('   ', shQuote(rscript), '--vanilla', shQuote(bridge),
-          '"$bg_code" "$bg_signal_name" || bg_event EXIT "$bg_code"'),
+          '"$bg_code" "$bg_signal_name" || bg_fallback_event EXIT "$bg_code"'),
     '  fi',
     '  exit "$bg_code"',
     '}',
     'trap bg_exit EXIT',
-    'bg_signal() { bg_signal_name=$1; [ -z "$bg_child" ] || kill -"$1" "$bg_child" 2>/dev/null || :; exit "$2"; }',
+    'bg_signal() {',
+    '  bg_signal_name=$1',
+    '  if [ -n "$bg_child" ]; then',
+    '    kill -"$1" "$bg_child" 2>/dev/null || :',
+    '    bg_wait=0',
+    '    while kill -0 "$bg_child" 2>/dev/null && [ "$bg_wait" -lt 30 ]; do',
+    '      sleep 0.1 2>/dev/null || sleep 1',
+    '      bg_wait=$((bg_wait + 1))',
+    '    done',
+    '  fi',
+    '  exit "$2"',
+    '}',
     "trap 'bg_signal TERM 143' TERM", "trap 'bg_signal INT 130' INT", "trap 'bg_signal HUP 129' HUP",
     paste0('[ "$(md5sum ', shQuote(checksum_file), ' | cut -d " " -f 1)" = ',
            shQuote(expected_checksums), ' ] || exit 1'),
@@ -326,5 +338,5 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
   wrapper_mode <- bitwOr(as.integer(file.info(payload)$mode), as.integer(as.octmode("0100")))
   Sys.chmod(wrapper, as.octmode(wrapper_mode))
   list(script = wrapper, environment = env_variables, runtime = runtime,
-       payload = payload, bootstrap_receipts = receipts)
+       payload = payload, fallback_dir = fallback_dir)
 }

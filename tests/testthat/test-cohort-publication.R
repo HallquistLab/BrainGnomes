@@ -287,7 +287,7 @@ test_that("debug mode works end-to-end under cohort_publication without mutating
     "SLURM_JOB_CPUS_PER_NODE=1",
     "debug_pipeline=1",
     "sqlite_db=",
-    paste0("BG_RECEIPT_DIR=", run_dir)
+    paste0("BG_FALLBACK_DIR=", run_dir)
   )
   conv_res <- system2("bash", shQuote(conv_script), env = conv_env, stdout = TRUE, stderr = TRUE)
   expect_true(is.null(attr(conv_res, "status")) || identical(attr(conv_res, "status"), 0L))
@@ -321,7 +321,7 @@ test_that("debug mode works end-to-end under cohort_publication without mutating
     "SLURM_JOB_ID=102",
     "debug_pipeline=1",
     "sqlite_db=",
-    paste0("BG_RECEIPT_DIR=", run_dir)
+    paste0("BG_FALLBACK_DIR=", run_dir)
   )
   val_res <- system2("bash", shQuote(val_script), env = val_env, stdout = TRUE, stderr = TRUE)
   expect_true(is.null(attr(val_res, "status")) || identical(attr(val_res, "status"), 0L))
@@ -521,7 +521,7 @@ test_that("BIDS readers hold the canonical lock without flock and honor debug mo
     '    else:',
     '        raise AssertionError("reader released the lock too early")',
     'PY',
-    'BG_RECEIPT_DIR=spool BG_WORKER_JOB_ID=123 upd_job_status_path=helper RSCRIPT_BIN=echo',
+    'BG_FALLBACK_DIR=spool BG_WORKER_JOB_ID=123 upd_job_status_path=helper RSCRIPT_BIN=echo',
     'bg_report_status --status=started --job_id=123',
     'bg_report_status --job_id 456 --status STARTED'
   ), script)

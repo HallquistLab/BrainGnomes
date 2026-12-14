@@ -543,7 +543,7 @@ rm_cli_fields() {
 bg_report_status() {
   local rscript_bin="${RSCRIPT_BIN:-${R_HOME:+${R_HOME}/bin/Rscript}}"
   rscript_bin="${rscript_bin:-Rscript}"
-  if [[ -n "${BG_RECEIPT_DIR:-}" ]]; then
+  if [[ -n "${BG_ATTEMPT_ID:-${BG_FALLBACK_DIR:-}}" ]]; then
     local arg prev="" req_job_id="" req_status=""
     for arg in "$@"; do
       case "$prev" in
@@ -616,7 +616,7 @@ bg_complete_marker() {
   temp=$(mktemp "${marker}.XXXXXXXX") || return 1
   {
     date +"%Y-%m-%d %H:%M:%S"
-    if [[ -n "${BG_RECEIPT_DIR:-}" ]]; then
+    if [[ -n "${BG_ATTEMPT_ID:-${BG_FALLBACK_DIR:-}}" ]]; then
       printf '%s\t%s\t%s\n' "$BG_ATTEMPT_ID" "$BG_EXECUTION" "$directory"
     fi
   } > "$temp" && mv -- "$temp" "$marker"

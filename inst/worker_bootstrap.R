@@ -5,8 +5,9 @@ source(Sys.getenv("BG_RUNTIME_LOADER"))
 args <- commandArgs(trailingOnly = TRUE)
 job <- Sys.getenv("BG_WORKER_JOB_ID")
 if (!length(args)) {
-  BrainGnomes:::record_job_runtime_receipt("", job, Sys.getenv("BG_JOB_MANIFEST"))
-  BrainGnomes:::write_worker_status(job, "STARTED")
+  receipt <- BrainGnomes:::record_job_runtime_receipt("", job, Sys.getenv("BG_JOB_MANIFEST"))
+  runtime_info <- BrainGnomes:::read_runtime_receipt_info(attr(receipt, "path"))
+  BrainGnomes:::write_worker_status(job, "STARTED", runtime_info = runtime_info)
 } else {
   stopifnot(length(args) == 2L)
   BrainGnomes:::write_worker_status(job, "EXIT", code = args[1L], signal = args[2L])

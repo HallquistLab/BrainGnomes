@@ -353,7 +353,7 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
       bind_job_submission(tracking_sqlite_db, contract$contract_id, jobid)
       if (!is.null(tracking_args$job_obj)) insert_tracked_job(tracking_sqlite_db, jobid, tracking_args)
     } else {
-      if (outcome == "UNKNOWN") reconcile_worker_receipts(tracking_sqlite_db, unit_key = tracking_args$unit_key)
+      if (outcome == "UNKNOWN") reconcile_worker_status(tracking_sqlite_db, unit_key = tracking_args$unit_key)
       set_job_submission_state(tracking_sqlite_db, contract$contract_id, outcome, jobres,
         paste0(if (outcome == "REJECTED") "Scheduler explicitly rejected this request. " else {
           "No unique successful scheduler acknowledgement; confirm before resubmission. "
