@@ -69,7 +69,8 @@ edit_project <- function(input = getwd()) {
       "flywheel_temp_directory", "flywheel_sync_directory", "rois_directory"
     )),
     "Compute Environment" = list(setup_fn = setup_compute_environment, prefix = "compute_environment/", fields = c(
-      "scheduler", "fmriprep_container", "heudiconv_container", "bids_validator", "mriqc_container", "aroma_container", "fsl_container", "flywheel"
+      "scheduler", "container_tmp_directory", "container_tmp_mount",
+      "fmriprep_container", "heudiconv_container", "bids_validator", "mriqc_container", "aroma_container", "fsl_container", "flywheel"
     )),
     "Flywheel Sync" = list(setup_fn = setup_flywheel_sync, prefix = "flywheel_sync/", fields = c(
       "enable", "source_url", "save_audit_logs"

@@ -106,7 +106,7 @@ map_project_config_paths <- function(scfg, transform) {
   compute_fields <- c(
     "heudiconv_container", "bids_validator",
     "mriqc_container", "fmriprep_container", "aroma_container",
-    "fsl_container"
+    "fsl_container", "container_tmp_directory"
   )
   for (field in compute_fields) {
     value <- scfg$compute_environment[[field]]
@@ -278,7 +278,8 @@ assert_absolute_scheduler_paths <- function(env_variables = NULL,
     "aroma_container", "postprocess_rscript", "input_dir",
     "postprocess_image_sched_script", "out_dir", "loc_postproc_root",
     "prefetch_container", "prefetch_state_file", "BG_JOB_MANIFEST",
-    "BG_CONTRACT_DIRECTORY", "sqlite_db"
+    "BG_CONTRACT_DIRECTORY", "sqlite_db",
+    "container_tmp_directory", "BG_CONTAINER_TMP_ROOT"
   )
   values <- env_variables[intersect(names(env_variables), path_names)]
   if (checkmate::test_string(tracking_sqlite_db)) {

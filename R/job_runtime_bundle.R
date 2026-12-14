@@ -224,6 +224,16 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
   header <- leading_lines[grepl("^#(SBATCH|PBS)([[:space:]]|$)", leading_lines)]
   wrapper <- file.path(execution_dir, "worker.sh")
   sqlite_path <- if (!"sqlite_db" %in% names(env_variables) || is.na(env_variables[["sqlite_db"]])) "" else env_variables[["sqlite_db"]]
+  ctmp_root <- if ("container_tmp_directory" %in% names(env_variables) && !is.na(env_variables[["container_tmp_directory"]])) {
+    env_variables[["container_tmp_directory"]]
+  } else if ("BG_CONTAINER_TMP_ROOT" %in% names(env_variables) && !is.na(env_variables[["BG_CONTAINER_TMP_ROOT"]])) {
+    env_variables[["BG_CONTAINER_TMP_ROOT"]]
+  } else ""
+  ctmp_mount <- if ("container_tmp_mount" %in% names(env_variables) && !is.na(env_variables[["container_tmp_mount"]])) {
+    env_variables[["container_tmp_mount"]]
+  } else if ("BG_CONTAINER_TMP_MOUNT" %in% names(env_variables) && !is.na(env_variables[["BG_CONTAINER_TMP_MOUNT"]])) {
+    env_variables[["BG_CONTAINER_TMP_MOUNT"]]
+  } else default_container_tmp_mount()
   fallback_dir <- if (nzchar(sqlite_path)) worker_fallback_dir(sqlite_path) else file.path(contract$directory, "fallback")
   header_json <- jsonlite::toJSON(list(schema_version = "brain-gnomes-worker-status-v1",
     contract_id = contract$contract_id, stage = value_or_default(contract$stage, "-"),
@@ -240,9 +250,11 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     paste0("BG_RUNTIME_LIBRARY=", shQuote(runtime$library)),
     paste0("BG_RUNTIME_SOURCE=", shQuote(if (is.null(runtime$source)) "" else runtime$source)),
     paste0("BG_RUNTIME_LOADER=", shQuote(runtime$loader)),
+    paste0("BG_CONTAINER_TMP_ROOT=", shQuote(ctmp_root)),
+    paste0("BG_CONTAINER_TMP_MOUNT=", shQuote(ctmp_mount)),
     paste0("pkg_dir=", shQuote(runtime$helpers)),
     paste0("R_LIBS_USER=", shQuote(env_variables[["R_LIBS_USER"]])),
-    "export BG_ATTEMPT_ID BG_JOB_MANIFEST BG_CONTRACT_DIRECTORY BG_RUNTIME_BUNDLE BG_RUNTIME_LIBRARY BG_RUNTIME_SOURCE BG_RUNTIME_LOADER pkg_dir R_LIBS_USER sqlite_db",
+    "export BG_ATTEMPT_ID BG_JOB_MANIFEST BG_CONTRACT_DIRECTORY BG_RUNTIME_BUNDLE BG_RUNTIME_LIBRARY BG_RUNTIME_SOURCE BG_RUNTIME_LOADER BG_CONTAINER_TMP_ROOT BG_CONTAINER_TMP_MOUNT pkg_dir R_LIBS_USER sqlite_db",
     # Every copied worker uses exactly these sealed helper paths, including
     # dynamic children submitted with an inherited environment.
     vapply(intersect(executable_names, names(env_variables)), function(name) {

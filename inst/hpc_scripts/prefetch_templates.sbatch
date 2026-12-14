@@ -59,15 +59,6 @@ prefetch_script=$(abspath "$prefetch_script")
 templateflow_home=$(abspath "$templateflow_home")
 prefetch_script_dir=$(dirname "$prefetch_script")
 
-# Create temp files for summary/manifest OUTSIDE templateflow_home to avoid
-# poisoning the TemplateFlow cache.  When templateflow_home is empty, any file
-# (including hidden dot-files) causes templateflow's _init_cache() to skip
-# skeleton extraction, which makes api.get() return empty results.
-prefetch_tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/braingnomes_prefetch_${SLURM_JOB_ID}_XXXX")
-prefetch_summary_file="$prefetch_tmpdir/.braingnomes_prefetch_summary_${SLURM_JOB_ID}.json"
-prefetch_manifest_file="$prefetch_tmpdir/.braingnomes_prefetch_manifest_${SLURM_JOB_ID}.json"
-touch "$prefetch_summary_file" "$prefetch_manifest_file"
-
 # Resolve bind paths: templateflow_home, script dir, prefetch temp dir,
 # and (if set) the prefetch state file's parent directory so the Python
 # script running inside --containall can write the state file.
@@ -77,7 +68,17 @@ if [ -n "$prefetch_state_file" ]; then
   [ ! -d "$prefetch_state_dir" ] && mkdir -p "$prefetch_state_dir"
 fi
 
-bind_args=()
+bg_container_tmp_prepare "$templateflow_home" "$prefetch_script_dir" "$prefetch_state_dir"
+
+# Create temp files for summary/manifest OUTSIDE templateflow_home to avoid
+# poisoning the TemplateFlow cache. Placing prefetch_tmpdir under the private
+# container temp directory also keeps node /tmp clean.
+prefetch_tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/braingnomes_prefetch_${SLURM_JOB_ID}_XXXX")
+prefetch_summary_file="$prefetch_tmpdir/.braingnomes_prefetch_summary_${SLURM_JOB_ID}.json"
+prefetch_manifest_file="$prefetch_tmpdir/.braingnomes_prefetch_manifest_${SLURM_JOB_ID}.json"
+touch "$prefetch_summary_file" "$prefetch_manifest_file"
+
+bind_args=("-B" "$bg_ctmp_bind")
 bind_paths=("$templateflow_home" "$prefetch_script_dir" "$prefetch_tmpdir" "$prefetch_state_dir")
 for path in "${bind_paths[@]}"; do
   [ -z "$path" ] && continue
@@ -140,6 +141,7 @@ bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STA
 # export necessary environment variables for the container
 rel $rel_flag $log_flag export TEMPLATEFLOW_HOME="$templateflow_home"
 rel $rel_flag $log_flag export APPTAINERENV_TEMPLATEFLOW_HOME="$templateflow_home"
+rel $rel_flag $log_flag export SINGULARITYENV_TEMPLATEFLOW_HOME="$templateflow_home"
 
 # run the TemplateFlow prefetch helper inside the fMRIPrep container
 prefetch_extra_args=()
@@ -171,7 +173,10 @@ else
   log_message ERROR "TemplateFlow prefetch failed (exit code $cmd_status)"
 fi
 
-rm -f "$prefetch_summary_file" "$prefetch_manifest_file"
-[ -n "$prefetch_tmpdir" ] && rm -rf "$prefetch_tmpdir"
+if [[ $cmd_status -eq 0 ]]; then
+  rm -f "$prefetch_summary_file" "$prefetch_manifest_file"
+  [ -n "$prefetch_tmpdir" ] && rm -rf "$prefetch_tmpdir"
+fi
+bg_container_tmp_finish "$cmd_status"
 
 exit $cmd_status

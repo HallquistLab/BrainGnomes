@@ -124,6 +124,22 @@ collect_submit_permission_issues <- function(scfg, step_name, sub_id, ses_id = N
     issue <- check_write_target_cached(scfg$metadata$scratch_directory, "scratch directory", check_cache)
     if (!is.null(issue)) issues <- c(issues, issue)
   }
+  if (step_name %in% c("bids_conversion", "fmriprep", "mriqc", "aroma", "postprocess")) {
+    has_ctmp_base <- checkmate::test_string(validate_char(scfg$compute_environment$container_tmp_directory, empty_value = NULL)) ||
+      checkmate::test_string(default_container_tmp_directory(scfg))
+    if (has_ctmp_base) {
+      ctmp_res <- tryCatch(
+        resolve_container_tmp_config(scfg),
+        error = function(e) structure(list(error = conditionMessage(e)), class = "ctmp_error")
+      )
+      if (inherits(ctmp_res, "ctmp_error")) {
+        issues <- c(issues, ctmp_res$error)
+      } else {
+        issue <- check_write_target_cached(ctmp_res$host_directory, "container temporary directory", check_cache)
+        if (!is.null(issue)) issues <- c(issues, issue)
+      }
+    }
+  }
   if (step_name %in% c("fmriprep", "mriqc")) {
     issue <- check_write_target_cached(scfg$metadata$templateflow_home, "templateflow_home directory", check_cache)
     if (!is.null(issue)) issues <- c(issues, issue)
@@ -296,6 +312,13 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
       add_parent_path = system.file("add_parent.R", package = "BrainGnomes"),
       log_level = log_level_value
     )
+    if (name %in% c("bids_conversion", "fmriprep", "mriqc", "aroma", "postprocess")) {
+      ctmp_cfg <- tryCatch(resolve_container_tmp_config(scfg), error = function(e) NULL)
+      if (!is.null(ctmp_cfg)) {
+        env_variables["container_tmp_directory"] <- ctmp_cfg$host_directory
+        env_variables["container_tmp_mount"] <- ctmp_cfg$mount_target
+      }
+    }
 
     preflight_issues <- collect_submit_permission_issues(
       scfg = scfg,
@@ -550,6 +573,7 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
 submit_bids_conversion <- function(scfg, sub_dir = NULL, sub_id = NULL, ses_id = NULL, env_variables = NULL, sched_script = NULL, sched_args = NULL, parent_ids = NULL, lg = NULL, tracking_sqlite_db = NULL, tracking_args = NULL) {
   # heudiconv  --files dicom/219/itbs/*/*.dcm -o Nifti -f Nifti/code/heuristic1.py -s 219 -ss itbs -c dcm2niix -b --minmeta --overwrite
 
+  env_variables <- ensure_container_tmp_env(scfg, env_variables)
   env_variables <- c(
     env_variables,
     conversion_stage = attr(scfg, "conversion_stage", exact = TRUE),
@@ -669,6 +693,7 @@ submit_fmriprep <- function(scfg, sub_dir = NULL, sub_id = NULL, ses_id = NULL, 
     dir.create(scfg$metadata$templateflow_home, showWarnings = FALSE, recursive = TRUE)
   }
 
+  env_variables <- ensure_container_tmp_env(scfg, env_variables)
   env_variables <- c(
     env_variables,
     fmriprep_container = scfg$compute_environment$fmriprep_container,
@@ -716,6 +741,7 @@ submit_mriqc <- function(scfg, sub_dir = NULL, sub_id = NULL, ses_id = NULL, env
     dir.create(scfg$metadata$templateflow_home, showWarnings = FALSE, recursive = TRUE)
   }
 
+  env_variables <- ensure_container_tmp_env(scfg, env_variables)
   env_variables <- c(
     env_variables,
     mriqc_container = scfg$compute_environment$mriqc_container,
@@ -774,6 +800,7 @@ submit_aroma <- function(scfg, sub_dir = NULL, sub_id = NULL, ses_id = NULL, env
     cleanup <- FALSE
   }
 
+  env_variables <- ensure_container_tmp_env(scfg, env_variables)
   env_variables <- c(
     env_variables,
     aroma_container = scfg$compute_environment$aroma_container,
@@ -834,6 +861,7 @@ sched_script = NULL, sched_args = NULL, parent_ids = NULL, lg = NULL, pp_stream 
   pp_cfg$nhours <- pp_cfg$ncores <- pp_cfg$cli_options <- pp_cfg$sched_args <- pp_cfg$sched_args <- NULL
   postprocess_cli <- nested_list_to_args(pp_cfg, collapse = TRUE) # create command line for calling postprocessing R script
 
+  env_variables <- ensure_container_tmp_env(scfg, env_variables)
   env_variables <- c(
     env_variables,
     sub_id = sub_id,

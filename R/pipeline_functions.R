@@ -690,10 +690,19 @@ run_fsl_command <- function(args, fsldir=NULL, echo=TRUE, run=TRUE, intern=FALSE
   # paste into single string if multiple character arguments are passed
   if (length(args) > 1L) args <- paste(args, collapse=" ")
 
+  ctmp <- NULL
+  ctmp_status <- 1L
   if (!is.null(fsl_img)) {
     # if we are using a singularity container, always look inside the container for FSLDIR
     checkmate::assert_file_exists(fsl_img, access = "r")
-    fsldir <- suppressWarnings(system2("singularity", c("exec", fsl_img, "printenv", "FSLDIR"), stdout = TRUE, stderr = FALSE))
+    all_binds <- unique(c(bind_paths, getwd(), tempdir()))
+    ctmp <- prepare_r_container_tmp(bind_paths = all_binds, invocation_label = "fsl")
+    on.exit(finish_r_container_tmp(ctmp, exit_code = ctmp_status), add = TRUE)
+    fsldir <- suppressWarnings(system2(
+      "singularity",
+      c("exec", "--cleanenv", "--containall", "-B", ctmp$bind_spec, fsl_img, "printenv", "FSLDIR"),
+      stdout = TRUE, stderr = FALSE, env = ctmp$env_strings
+    ))
     fsldir <- if (length(fsldir) > 0L) trimws(fsldir[1L]) else ""
     if (!nzchar(fsldir)) stop("Cannot find FSLDIR inside singularity container")
   } else if (is.null(fsldir)) {
@@ -733,9 +742,10 @@ run_fsl_command <- function(args, fsldir=NULL, echo=TRUE, run=TRUE, intern=FALSE
     # In container mode, FSLDIR usually refers to a path that only exists inside the image.
     fslconf_status <- suppressWarnings(system2(
       "singularity",
-      c("exec", fsl_img, "test", "-f", fslconf_path),
+      c("exec", "--cleanenv", "--containall", "-B", ctmp$bind_spec, fsl_img, "test", "-f", fslconf_path),
       stdout = FALSE,
-      stderr = FALSE
+      stderr = FALSE,
+      env = ctmp$env_strings
     ))
     if (!identical(as.integer(fslconf_status), 0L)) {
       stop("Resolved FSLDIR is invalid (missing etc/fslconf/fsl.sh): ", fsldir)
@@ -754,12 +764,20 @@ run_fsl_command <- function(args, fsldir=NULL, echo=TRUE, run=TRUE, intern=FALSE
   if (!is.null(fsl_img)) {
     # Get absolute working directory and always make this available to singularity
     bind_paths <- unique(c(bind_paths, getwd(), tempdir()))
-    bind_str <- paste(sapply(bind_paths, function(x) paste0("-B ", normalizePath(x))), collapse = " ")
-    
+    bind_str <- paste(c(
+      paste0("-B ", shQuote(ctmp$bind_spec, type = "sh")),
+      sapply(bind_paths, function(x) paste0("-B ", shQuote(normalizePath(x), type = "sh")))
+    ), collapse = " ")
+    env_prefix <- paste(
+      sprintf("%s=%s", names(ctmp$env), vapply(ctmp$env, shQuote, character(1), type = "sh")),
+      collapse = " "
+    )
+
     singularity_cmd <- paste(
-      "singularity exec",
+      env_prefix,
+      "singularity exec --cleanenv --containall",
       bind_str,
-      fsl_img,
+      shQuote(fsl_img, type = "sh"),
       "bash -c",
       shQuote(base_cmd)
     )
@@ -783,6 +801,7 @@ run_fsl_command <- function(args, fsldir=NULL, echo=TRUE, run=TRUE, intern=FALSE
   if (isTRUE(echo) && !use_lgr) cat(args, "\n")
 
   retcode <- if (isTRUE(run)) system(full_cmd) else 0 # return 0 if not run
+  ctmp_status <- as.integer(retcode)
 
   if (file.exists(efile)) {
     stderr <- readLines(efile, warn = FALSE)

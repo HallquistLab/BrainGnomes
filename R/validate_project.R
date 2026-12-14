@@ -335,6 +335,47 @@ validate_project <- function(scfg = list(), quiet = FALSE, correct_problems = FA
     scfg$compute_environment$scheduler <- NULL
   }
 
+  # Validate container temporary directory and short mount target
+  ctmp_mount_err <- tryCatch({
+    validate_container_tmp_mount(
+      scfg$compute_environment$container_tmp_mount,
+      bind_paths = project_container_bind_paths(scfg)
+    )
+    NULL
+  }, error = function(e) conditionMessage(e))
+  if (!is.null(ctmp_mount_err)) {
+    message("Invalid container_tmp_mount setting: ", ctmp_mount_err)
+    gaps <- c(gaps, "compute_environment/container_tmp_mount")
+    scfg$compute_environment$container_tmp_mount <- NULL
+  }
+
+  ctmp_dir_raw <- validate_char(scfg$compute_environment$container_tmp_directory, empty_value = NULL)
+  if (!is.null(ctmp_dir_raw)) {
+    ctmp_dir_norm <- tryCatch(normalize_project_path(ctmp_dir_raw), error = function(e) NULL)
+    if (!checkmate::test_string(ctmp_dir_norm) || !is_absolute_project_path(ctmp_dir_norm)) {
+      message("Invalid compute_environment/container_tmp_directory: must resolve to an absolute path.")
+      gaps <- c(gaps, "compute_environment/container_tmp_directory")
+      scfg$compute_environment$container_tmp_directory <- NULL
+    } else if (file.exists(ctmp_dir_norm) && !dir.exists(ctmp_dir_norm)) {
+      message("Invalid compute_environment/container_tmp_directory: path exists and is not a directory (", ctmp_dir_norm, ").")
+      gaps <- c(gaps, "compute_environment/container_tmp_directory")
+      scfg$compute_environment$container_tmp_directory <- NULL
+    } else if (dir.exists(ctmp_dir_norm) && !checkmate::test_directory_exists(ctmp_dir_norm, access = "rwx")) {
+      message("Container temporary directory lacks read/write/execute access: ", ctmp_dir_norm)
+      gaps <- c(gaps, "compute_environment/container_tmp_directory")
+      scfg$compute_environment$container_tmp_directory <- NULL
+    } else if (!dir.exists(ctmp_dir_norm)) {
+      # Walk to nearest existing ancestor and require it to be writable
+      anc <- dirname(ctmp_dir_norm)
+      while (!dir.exists(anc) && !identical(anc, dirname(anc))) anc <- dirname(anc)
+      if (!dir.exists(anc) || !checkmate::test_directory_exists(anc, access = "rwx")) {
+        message("Container temporary directory parent lacks write access: ", anc)
+        gaps <- c(gaps, "compute_environment/container_tmp_directory")
+        scfg$compute_environment$container_tmp_directory <- NULL
+      }
+    }
+  }
+
   if (isTRUE(scfg$aroma$enable) && !checkmate::test_file_exists(scfg$compute_environment$aroma_container)) {
     message("AROMA is enabled but aroma_container is missing. You will be asked for this.")
     gaps <- c(gaps, "compute_environment/aroma_container")

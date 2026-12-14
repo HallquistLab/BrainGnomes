@@ -187,7 +187,7 @@ mark_failed_in_tracking_db() {
 
   rscript_bin="${RSCRIPT_BIN:-${R_HOME:+${R_HOME}/bin/Rscript}}"
 
-  if [[ -z "$resolved_job_id" || -z "$upd_job_status_path" || -z "$sqlite_db" || -z "$rscript_bin" ]]; then
+  if [[ -z "$resolved_job_id" || -z "${upd_job_status_path:-}" || -z "${sqlite_db:-}" || -z "$rscript_bin" ]]; then
     log_message WARN "Skipping SQLite FAILED update for ${step} (${reason}): missing job metadata."
     return 0
   fi
@@ -233,7 +233,7 @@ function trap_job_failure() {
   local now
   now=$(date +"%Y-%m-%d %H:%M:%S")
   local fail_file=".${step}_fail"
-  [ -n "$complete_file" ] && fail_file="${complete_file%_complete}_fail"
+  [ -n "${complete_file:-}" ] && fail_file="${complete_file%_complete}_fail"
 
   # "unknown" if SLURM variables are unset
   local resolved_job_id="${SLURM_JOB_ID:-${PBS_JOBID:-}}"
@@ -255,6 +255,9 @@ function trap_job_failure() {
   log_message ERROR "  Job ID     : $job_id"
   log_message ERROR "  Job Name   : $job_name"
   log_message ERROR "  Working Dir: $(pwd)"
+  if [[ -n "${bg_ctmp_host_dir:-}" ]]; then
+    bg_container_tmp_finish 1 "$signal"
+  fi
   # Apply the same short retry budget to the child and the wrapper on TERM.
   BG_REPORT_SIGNAL="$signal" mark_failed_in_tracking_db "$step" "signal:${signal}" "$resolved_job_id"
 
@@ -302,6 +305,9 @@ function traperror () {
     local dotfile=".${step}_fail"
     [ -n "$complete_file" ] && dotfile="${complete_file%_complete}_fail" # prefer complete file
 
+    if [[ -n "${bg_ctmp_host_dir:-}" ]]; then
+      bg_container_tmp_finish "$err" "ERR"
+    fi
     archive_file "$dotfile" #move any existing crash file out of the way
     {
       echo "$(date) $(hostname) $0: ERROR '$command' failed at line $line; exited with status: $err"
@@ -381,7 +387,7 @@ function log_message() {
 
   # Output to screen and/or log file
   echo "$log_line"
-  if [[ -n "$log_file" ]]; then
+  if [[ -n "${log_file:-}" ]]; then
     echo "$log_line" >> "$log_file"
   fi
 }
@@ -635,4 +641,338 @@ bg_bids_reader() {
     [[ -r "$generation_evidence" && "$(< "$generation_evidence")" == "$generation_id" ]] || return 1
     bg_bids_bind="$1:$1:ro"
   fi
+}
+
+# ---------------------------------------------------------------------------
+# Shared short private container temporary directory helper (Slurm and PBS)
+# ---------------------------------------------------------------------------
+
+bg_ctmp_sanitize_token() {
+  local raw="$1" default_tok="${2:-none}" max_len="${3:-16}" cleaned
+  cleaned=$(printf '%s' "$raw" | tr -cd 'A-Za-z0-9_-')
+  if [[ -z "$cleaned" ]]; then
+    printf '%s' "$default_tok"
+  else
+    printf '%s' "${cleaned:0:$max_len}"
+  fi
+}
+
+bg_ctmp_json_string() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '"%s"' "$s"
+}
+
+bg_ctmp_extract_bind_dest() {
+  local spec="$1" first second rest dst
+  if [[ "$spec" == *:* ]]; then
+    first="${spec%%:*}"
+    rest="${spec#*:}"
+    second="${rest%%:*}"
+    if [[ -n "$second" ]]; then
+      dst="$second"
+    else
+      dst="$first"
+    fi
+  else
+    dst="$spec"
+  fi
+  while [[ "$dst" == *"//"* ]]; do dst="${dst//\/\//\/}"; done
+  while [[ "$dst" == */ && "$dst" != "/" ]]; do dst="${dst%/}"; done
+  printf '%s' "$dst"
+}
+
+# Validate container_tmp_mount against unsafe system roots and required binds.
+bg_container_tmp_validate_mount() {
+  local mount="$1"
+  shift
+  if [[ -z "$mount" ]]; then
+    log_message ERROR "container_tmp_mount is empty."
+    return 1
+  fi
+  if [[ "$mount" != /* ]]; then
+    log_message ERROR "container_tmp_mount must be an absolute POSIX path: $mount"
+    return 1
+  fi
+  if [[ "$mount" =~ [[:space:]:\'\"\\] ]]; then
+    log_message ERROR "container_tmp_mount contains unsafe characters: $mount"
+    return 1
+  fi
+  while [[ "$mount" == *"//"* ]]; do mount="${mount//\/\//\/}"; done
+  while [[ "$mount" == */ && "$mount" != "/" ]]; do mount="${mount%/}"; done
+  if [[ "$mount" == "/" ]]; then
+    log_message ERROR "container_tmp_mount cannot be '/'."
+    return 1
+  fi
+  if [[ "/$mount/" == *"/./"* || "/$mount/" == *"/../"* ]]; then
+    log_message ERROR "container_tmp_mount cannot contain '.' or '..' traversal segments: $mount"
+    return 1
+  fi
+  if [[ ${#mount} -gt 32 ]]; then
+    log_message ERROR "container_tmp_mount is too long (${#mount} chars; max 32) for AF_UNIX sockets: $mount"
+    return 1
+  fi
+
+  local unsafe_roots=(/bin /sbin /lib /lib64 /usr /etc /dev /proc /sys /run /boot /root /home /opt /var /tmp /srv /media /mnt)
+  local u
+  for u in "${unsafe_roots[@]}"; do
+    if [[ "$mount" == "$u" || "$mount" == "$u"/* ]]; then
+      log_message ERROR "container_tmp_mount '$mount' targets unsafe system path '$u'."
+      return 1
+    fi
+  done
+
+  local spec dst dst_phys
+  for spec in "$@"; do
+    [[ -z "$spec" ]] && continue
+    dst=$(bg_ctmp_extract_bind_dest "$spec")
+    [[ -z "$dst" || "$dst" != /* ]] && continue
+    if [[ "$mount" == "$dst" || "$mount" == "$dst"/* || "$dst" == "$mount"/* ]]; then
+      log_message ERROR "container_tmp_mount '$mount' collides with required bind path '$dst'."
+      return 1
+    fi
+    # If the bind spec has no explicit destination and resolves through a symlink
+    # alias on the compute node, check collisions against the physical path too.
+    if [[ "$spec" != *:* && -d "$dst" ]]; then
+      dst_phys=$(CDPATH= cd -P -- "$dst" 2>/dev/null && pwd -P) || dst_phys=""
+      if [[ -n "$dst_phys" && "$dst_phys" != "$dst" ]]; then
+        if [[ "$mount" == "$dst_phys" || "$mount" == "$dst_phys"/* || "$dst_phys" == "$mount"/* ]]; then
+          log_message ERROR "container_tmp_mount '$mount' collides with resolved bind path '$dst_phys' (alias '$dst')."
+          return 1
+        fi
+      fi
+    fi
+  done
+  return 0
+}
+
+bg_ctmp_write_receipt() {
+  local action="$1" exit_code="${2:-}" sig="${3:-}" err_msg="${4:-}"
+  [[ -n "${bg_ctmp_receipt_path:-}" ]] || return 0
+  local rdir tmp_file ts code_json sig_json err_json
+  rdir=$(dirname -- "$bg_ctmp_receipt_path")
+  [[ -d "$rdir" && -w "$rdir" ]] || return 0
+  ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "")
+  if [[ -n "$exit_code" && "$exit_code" =~ ^-?[0-9]+$ ]]; then
+    code_json="$exit_code"
+  else
+    code_json="null"
+  fi
+  if [[ -n "$sig" ]]; then
+    sig_json=$(bg_ctmp_json_string "$sig")
+  else
+    sig_json="null"
+  fi
+  if [[ -n "$err_msg" ]]; then
+    err_json=$(bg_ctmp_json_string "$err_msg")
+  else
+    err_json="null"
+  fi
+  tmp_file=$(mktemp "${bg_ctmp_receipt_path}.XXXXXX" 2>/dev/null) || return 0
+  {
+    printf '{\n'
+    printf '  "schema_version": "brain-gnomes-container-tmp-receipt-v1",\n'
+    printf '  "recorded_at": %s,\n' "$(bg_ctmp_json_string "$ts")"
+    printf '  "run_id": %s,\n' "$(bg_ctmp_json_string "${bg_ctmp_run_id:-}")"
+    printf '  "attempt_id": %s,\n' "$(bg_ctmp_json_string "${bg_ctmp_attempt_id:-}")"
+    printf '  "job_id": %s,\n' "$(bg_ctmp_json_string "${bg_ctmp_job_id:-}")"
+    printf '  "task_id": %s,\n' "$(bg_ctmp_json_string "${bg_ctmp_task_id:-}")"
+    printf '  "execution": %s,\n' "$(bg_ctmp_json_string "${bg_ctmp_execution:-}")"
+    printf '  "invocation_id": %s,\n' "$(bg_ctmp_json_string "${bg_ctmp_inv_id:-}")"
+    printf '  "configured_base_directory": %s,\n' "$(bg_ctmp_json_string "${bg_ctmp_configured_base:-}")"
+    printf '  "resolved_base_directory": %s,\n' "$(bg_ctmp_json_string "${bg_ctmp_resolved_base:-}")"
+    printf '  "host_directory": %s,\n' "$(bg_ctmp_json_string "${bg_ctmp_host_dir:-}")"
+    printf '  "container_mount": %s,\n' "$(bg_ctmp_json_string "${bg_ctmp_mount:-}")"
+    printf '  "container_tmpdir": %s,\n' "$(bg_ctmp_json_string "${bg_ctmp_mount:-}")"
+    printf '  "payload_exit_code": %s,\n' "$code_json"
+    printf '  "signal": %s,\n' "$sig_json"
+    printf '  "cleanup_action": %s,\n' "$(bg_ctmp_json_string "$action")"
+    printf '  "cleanup_error": %s\n' "$err_json"
+    printf '}\n'
+  } > "$tmp_file" && mv -f -- "$tmp_file" "$bg_ctmp_receipt_path" || rm -f -- "$tmp_file"
+  return 0
+}
+
+# Create a private per-(run, attempt, job, array_task, invocation) host temp dir,
+# validate writability and mount collisions on the compute node, export host and
+# container TMPDIR variables for both Apptainer and Singularity, and record the
+# resolved paths in an invocation receipt.
+#
+# Usage: bg_container_tmp_prepare [required_bind ...]
+# Sets:  bg_ctmp_host_dir, bg_ctmp_mount, bg_ctmp_bind, bg_ctmp_receipt_path
+bg_container_tmp_prepare() {
+  local base="${container_tmp_directory:-${BG_CONTAINER_TMP_ROOT:-}}"
+  if [[ -z "$base" && -n "${loc_scratch:-}" ]]; then
+    base="${loc_scratch%/}/container_tmp"
+  fi
+  if [[ -z "$base" ]]; then
+    if [[ "${debug_pipeline:-0}" == 1 ]]; then
+      base="${TMPDIR:-/tmp}/container_tmp"
+    else
+      log_message ERROR "container_tmp_directory is not set and loc_scratch is unavailable."
+      return 1
+    fi
+  fi
+  if [[ "$base" != /* ]]; then
+    log_message ERROR "container_tmp_directory must be an absolute path: $base"
+    return 1
+  fi
+
+  local mount="${container_tmp_mount:-${BG_CONTAINER_TMP_MOUNT:-/ctmp}}"
+  while [[ "$mount" == *"//"* ]]; do mount="${mount//\/\//\/}"; done
+  while [[ "$mount" == */ && "$mount" != "/" ]]; do mount="${mount%/}"; done
+
+  bg_container_tmp_validate_mount "$mount" "$@" || return 1
+
+  bg_ctmp_configured_base="$base"
+  bg_ctmp_mount="$mount"
+  bg_ctmp_receipt_path=""
+
+  if [[ "${debug_pipeline:-0}" == 1 ]]; then
+    bg_ctmp_resolved_base="$base"
+    bg_ctmp_host_dir="${base%/}/debug-preview"
+    bg_ctmp_bind="${bg_ctmp_host_dir}:${bg_ctmp_mount}"
+    export TMPDIR="$bg_ctmp_host_dir"
+    export APPTAINER_TMPDIR="$bg_ctmp_host_dir"
+    export SINGULARITY_TMPDIR="$bg_ctmp_host_dir"
+    export APPTAINERENV_TMPDIR="$bg_ctmp_mount"
+    export SINGULARITYENV_TMPDIR="$bg_ctmp_mount"
+    export BG_ACTIVE_CONTAINER_TMP_HOST="$bg_ctmp_host_dir"
+    export BG_ACTIVE_CONTAINER_TMP_MOUNT="$bg_ctmp_mount"
+    return 0
+  fi
+
+  if ! mkdir -p -- "$base" 2>/dev/null; then
+    log_message ERROR "Cannot create container_tmp_directory on compute node: $base"
+    return 1
+  fi
+  if [[ ! -d "$base" || ! -w "$base" ]]; then
+    log_message ERROR "container_tmp_directory is not a writable directory on compute node: $base"
+    return 1
+  fi
+
+  local resolved_base
+  resolved_base=$(CDPATH= cd -P -- "$base" && pwd -P) || {
+    log_message ERROR "Cannot resolve physical path for container_tmp_directory: $base"
+    return 1
+  }
+  bg_ctmp_resolved_base="$resolved_base"
+
+  # Re-check collisions against the compute-node resolved host path if someone
+  # ever configured a mount colliding with the resolved base.
+  bg_ctmp_inv_seq=$(( ${bg_ctmp_inv_seq:-0} + 1 ))
+  bg_ctmp_run_id="${BG_RUN_ID:-}"
+  bg_ctmp_attempt_id="${BG_ATTEMPT_ID:-}"
+  bg_ctmp_job_id="${BG_WORKER_JOB_ID:-${SLURM_ARRAY_JOB_ID:-${SLURM_JOB_ID:-${PBS_JOBID:-$$}}}}"
+  bg_ctmp_task_id="${BG_TASK_ID:-${SLURM_ARRAY_TASK_ID:-${PBS_ARRAYID:-${PBS_ARRAY_INDEX:-allocation}}}}"
+  bg_ctmp_execution="${BG_EXECUTION:-sh-$$}"
+
+  local run_tok att_tok job_tok task_tok
+  run_tok=$(bg_ctmp_sanitize_token "$bg_ctmp_run_id" "norun" 8)
+  att_tok=$(bg_ctmp_sanitize_token "$bg_ctmp_attempt_id" "noatt" 8)
+  job_tok=$(bg_ctmp_sanitize_token "$bg_ctmp_job_id" "nojob" 12)
+  task_tok=$(bg_ctmp_sanitize_token "$bg_ctmp_task_id" "alloc" 12)
+  bg_ctmp_inv_id="inv${bg_ctmp_inv_seq}-$$"
+
+  local host_dir
+  host_dir=$(mktemp -d "${resolved_base}/bg-${run_tok}-${att_tok}-${job_tok}-${task_tok}-${bg_ctmp_inv_id}-XXXXXX") || {
+    log_message ERROR "Cannot create private container temp directory under: $resolved_base"
+    return 1
+  }
+  chmod 700 "$host_dir" 2>/dev/null || :
+
+  local probe
+  probe=$(mktemp "${host_dir}/.probe.XXXXXX" 2>/dev/null) || {
+    log_message ERROR "Private container temp directory is not writable on compute node: $host_dir"
+    return 1
+  }
+  rm -f -- "$probe" 2>/dev/null || :
+
+  bg_ctmp_host_dir="$host_dir"
+  bg_ctmp_bind="${bg_ctmp_host_dir}:${bg_ctmp_mount}"
+
+  export TMPDIR="$bg_ctmp_host_dir"
+  export APPTAINER_TMPDIR="$bg_ctmp_host_dir"
+  export SINGULARITY_TMPDIR="$bg_ctmp_host_dir"
+  export APPTAINERENV_TMPDIR="$bg_ctmp_mount"
+  export SINGULARITYENV_TMPDIR="$bg_ctmp_mount"
+  export BG_ACTIVE_CONTAINER_TMP_HOST="$bg_ctmp_host_dir"
+  export BG_ACTIVE_CONTAINER_TMP_MOUNT="$bg_ctmp_mount"
+
+  local receipt_dir="${BG_CONTAINER_TMP_RECEIPT_DIR:-}"
+  if [[ -z "$receipt_dir" && -n "${BG_JOB_MANIFEST:-}" ]]; then
+    receipt_dir=$(dirname -- "$BG_JOB_MANIFEST")
+  fi
+  if [[ -n "$receipt_dir" ]]; then
+    local exec_tok
+    exec_tok=$(bg_ctmp_sanitize_token "$bg_ctmp_execution" "exec" 32)
+    bg_ctmp_receipt_path="${receipt_dir}/container-tmp-${exec_tok}-${bg_ctmp_inv_id}.json"
+    bg_ctmp_write_receipt "active" "" "" ""
+  fi
+
+  log_message DEBUG "Prepared container temp bind ${bg_ctmp_bind} (configured base: ${bg_ctmp_configured_base})"
+  return 0
+}
+
+# Clean ONLY the owned private directory on payload success (status 0, unsignalled);
+# retain it on failure or interruption; report cleanup errors separately without
+# altering the payload exit status.
+bg_container_tmp_finish() {
+  local payload_status="${1:-1}"
+  local signal_name="${2:-}"
+
+  if [[ "${debug_pipeline:-0}" == 1 || -z "${bg_ctmp_host_dir:-}" ]]; then
+    bg_ctmp_host_dir=""
+    return 0
+  fi
+
+  local saved_err_trap="" had_errexit=0 had_errtrace=0
+  saved_err_trap="$(trap -p ERR || true)"
+  if [[ $- == *e* ]]; then had_errexit=1; fi
+  if [[ $- == *E* ]]; then had_errtrace=1; fi
+  trap - ERR
+  set +eE
+
+  local target="$bg_ctmp_host_dir"
+  local expected_parent="${bg_ctmp_resolved_base:-}"
+  local target_parent target_base
+  target_parent=$(dirname -- "$target")
+  target_base=$(basename -- "$target")
+
+  if [[ "$payload_status" == "0" && -z "$signal_name" ]]; then
+    if [[ -n "$expected_parent" && "$target_parent" == "$expected_parent" && "$target_base" == bg-* && "$target" != "/" ]]; then
+      local rm_err=""
+      rm_err=$(rm -rf -- "$target" 2>&1)
+      local rm_rc=$?
+      if [[ $rm_rc -ne 0 || -e "$target" ]]; then
+        [[ -z "$rm_err" ]] && rm_err="directory remained after rm -rf: $target"
+        log_message ERROR "Container temporary directory cleanup failed (payload status 0 preserved): $rm_err"
+        bg_ctmp_write_receipt "cleanup_failed" "$payload_status" "" "$rm_err"
+      else
+        bg_ctmp_write_receipt "removed" "$payload_status" "" ""
+      fi
+    else
+      local own_err="Refused to remove unowned container temporary directory: $target"
+      log_message ERROR "Container temporary directory cleanup failed (payload status 0 preserved): $own_err"
+      bg_ctmp_write_receipt "cleanup_failed" "$payload_status" "" "$own_err"
+    fi
+  else
+    log_message INFO "Retaining container temporary directory after failure/interruption: $target"
+    bg_ctmp_write_receipt "retained" "$payload_status" "$signal_name" ""
+  fi
+
+  bg_ctmp_host_dir=""
+
+  if [[ $had_errexit -eq 1 ]]; then set -e; else set +e; fi
+  if [[ $had_errtrace -eq 1 ]]; then set -E; else set +E; fi
+  if [[ -n "$saved_err_trap" ]]; then
+    eval "$saved_err_trap"
+  else
+    trap - ERR
+  fi
+  return 0
 }

@@ -271,6 +271,14 @@ write_job_manifest <- function(contract, script, scheduler, scheduler_executable
         rendered_command, env_variables
       ),
       environment = contract_environment_table(env_variables),
+      container_tmp = list(
+        host_directory = if (!is.null(env_variables) && "container_tmp_directory" %in% names(env_variables)) {
+          unname(env_variables[["container_tmp_directory"]])
+        } else NA_character_,
+        mount_target = if (!is.null(env_variables) && "container_tmp_mount" %in% names(env_variables)) {
+          unname(env_variables[["container_tmp_mount"]])
+        } else default_container_tmp_mount()
+      ),
       stdout_log = tracking_args$stdout_log,
       stderr_log = tracking_args$stderr_log
     ),
@@ -420,12 +428,27 @@ job_runtime_details <- function() {
     "SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID",
     "PBS_JOBID", "PBS_ARRAYID", "PBS_O_HOST", "HOSTNAME"
   ), unset = NA_character_)
+  ctmp_configured <- Sys.getenv("container_tmp_directory", unset = "")
+  if (!nzchar(ctmp_configured)) ctmp_configured <- Sys.getenv("BG_CONTAINER_TMP_ROOT", unset = "")
+  ctmp_resolved <- if (nzchar(ctmp_configured)) {
+    tryCatch(normalize_project_path(ctmp_configured), error = function(e) ctmp_configured)
+  } else {
+    NA_character_
+  }
+  ctmp_mount <- Sys.getenv("container_tmp_mount", unset = "")
+  if (!nzchar(ctmp_mount)) ctmp_mount <- Sys.getenv("BG_CONTAINER_TMP_MOUNT", unset = "")
+  if (!nzchar(ctmp_mount)) ctmp_mount <- default_container_tmp_mount()
   list(
     system = as.list(Sys.info()),
     process_id = Sys.getpid(),
     working_directory = normalizePath(getwd(), winslash = "/", mustWork = TRUE),
     command = commandArgs(trailingOnly = FALSE),
-    scheduler_environment = as.list(scheduler_environment)
+    scheduler_environment = as.list(scheduler_environment),
+    container_tmp = list(
+      configured_directory = if (nzchar(ctmp_configured)) ctmp_configured else NA_character_,
+      resolved_directory = ctmp_resolved,
+      mount_target = ctmp_mount
+    )
   )
 }
 
