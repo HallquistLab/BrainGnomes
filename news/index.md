@@ -42,9 +42,15 @@
 - Set `bids_conversion.cohort_publication: true` for private HeuDiConv
   staging, journaled publication and a single validation gate for mixed
   cohort runs. The publisher merges participant and session tables by
-  ID, preserves unrelated HeuDiConv caches, and records excluded
-  participants in the run’s publication report. Cohort publication
-  requires POSIX locking and Python 3.9 or later.
+  ID, preserves unrelated HeuDiConv caches, records excluded
+  participants in the run’s publication report, builds immutable
+  generation views and reuses staged conversions via same-filesystem
+  hard links (avoiding bulk copies of canonical imaging data), omits
+  `.heudiconv` caches from reader views, and reclaims completed swap
+  backups automatically. Cohort publication requires POSIX locking and
+  Python 3.9 or later. Legacy conversion first copies shared files
+  before editing them. External writers must replace files by rename
+  under the canonical lock or use a separate root.
 
 - Download DICOMs with the new Flywheel CLI (`flyw export run`) on Slurm
   and PBS. Projects configured with legacy `fw`, including 23.0.0,

@@ -431,15 +431,20 @@ continues to validate the configured dataset.
 
 The hidden sibling directory `.<bids-directory-name>.braingnomes/` must
 be shared and on the same filesystem as the canonical BIDS directory.
-Budget space for private conversions, replacement trees, and an
-independent copy of the dataset per validated generation. Retain them
-through consumption and recovery. A restarted publisher replays an
-interrupted swap before opening a new generation. Conflicting metadata
-and symbolic links require review. External dataset writers must take an
-exclusive `flock` on the sibling directory’s `lock` file and respect an
-outstanding `publication.json` journal, or write to a separate BIDS
-root. For multi-user datasets, provision the coordination directory and
-lock with group access before submission.
+Budget space for private conversions, changed files and directory
+entries. Reader views and reusable stages share unchanged files through
+hard links. Keep them through consumption and recovery. Switching back
+to legacy conversion requires Python 3.9 or later and enough space to
+copy shared files once before HeuDiConv can edit them in place. A
+restarted publisher replays an interrupted swap before opening a new
+generation. Conflicting metadata and symbolic links require review.
+
+External dataset writers must take an exclusive `flock` on the sibling
+directory’s `lock` file, respect an outstanding `publication.json`
+journal and replace files by rename. In-place edits change active views
+even under the lock. Use a separate root for such writers. For
+multi-user datasets, provision the coordination directory and lock with
+group access before submission.
 
 For a Flywheel run, the initial plan and run record mark subject scope
 as deferred. After synchronization succeeds, BrainGnomes saves
