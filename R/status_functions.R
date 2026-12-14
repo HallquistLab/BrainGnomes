@@ -10,6 +10,12 @@ parse_complete_time <- function(file) {
   if (is.null(tm) || length(tm) == 0L) {
     return(as.POSIXct(NA))
   }
+  # A cohort marker is a JSON document. Never parse digits from a UUID as a date.
+  if (startsWith(trimws(tm[[1L]]), "{")) {
+    stamp <- tryCatch(jsonlite::read_json(file)$published_at, error = function(e) NULL)
+    if (!checkmate::test_string(stamp)) return(as.POSIXct(NA))
+    return(as.POSIXct(stamp, format = "%Y-%m-%d %H:%M:%S", tz = "UTC"))
+  }
   parsed <- suppressWarnings(lubridate::parse_date_time(tm[1L], orders = c("y-m-d H:M:S", "mdy@HM", "mdy@HMS", "ymd HMS", "ymd HM", "mdy HM", "mdy HMS")))
   if (length(parsed) == 0L || is.na(parsed[1L])) return(as.POSIXct(NA))
   as.POSIXct(parsed)

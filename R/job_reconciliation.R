@@ -102,8 +102,11 @@ reconcile_tracked_jobs <- function(sqlite_db, unit_key = NULL, job_role = NULL,
   jobs$action[jobs$scheduler_status %in% "COMPLETED"] <- "VERIFY_OUTPUTS"
   jobs$action[is.na(jobs$scheduler_status) | jobs$scheduler_status %in%
                 c("MISSING", "UNKNOWN", "UNAVAILABLE")] <- "CONFIRM_OUTCOME"
-  if ("failure_category" %in% fields) {
-    conflicts <- DBI::dbGetQuery(con, "SELECT contract_id FROM job_tracking WHERE failure_category IN ('STATUS_CONFLICT', 'RECEIPT_CONFLICT')")
+  if (all(c("failure_category", "contract_id") %in% fields)) {
+    # Use the pending index here too, avoiding a scan of completed history.
+    conflicts <- DBI::dbGetQuery(con, paste("SELECT contract_id FROM job_tracking WHERE",
+      pending_tracked_job_clause(fields), "AND contract_id IS NOT NULL",
+      "AND failure_category IN ('STATUS_CONFLICT', 'RECEIPT_CONFLICT')"))
     jobs$action[jobs$contract_id %in% conflicts$contract_id] <- "REVIEW_STATUS_CONFLICT"
   }
   for (i in which(jobs$action != "REVIEW_STATUS_CONFLICT" & jobs$scheduler_status %in% c("COMPLETED", "FAILED", "CANCELLED"))) {

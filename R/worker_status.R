@@ -567,7 +567,7 @@ pending_worker_fallbacks <- function(con, sqlite_db, unit_key = NULL, scope = NU
   updates
 }
 
-#' Order updates within one contract so startup precedes exit and requeues ascend
+#' Replay the newest allocation first, with startup before exit within an execution
 #' @param group List of updates belonging to one contract.
 #' @return Ordered list of updates.
 #' @noRd
@@ -582,6 +582,12 @@ order_worker_fallback_group <- function(group) {
   restarts <- vapply(group, function(u) as.integer(u$restart), integer(1L))
   execs <- vapply(group, function(u) as.character(u$execution), character(1L))
   stamps <- vapply(group, function(u) as.character(u$timestamp), character(1L))
+  # Applying an old failure first can block descendants even if this batch
+  # also contains a successful restart. Let the execution guard reject it.
+  # Array tasks have independent clocks and supply only aggregate provenance.
+  if (all(vapply(group, function(u) u$task_id == "allocation", logical(1L)))) {
+    return(group[order(priority != 0L, -restarts, -xtfrm(execs), priority, stamps)])
+  }
   group[order(restarts, execs, priority, stamps)]
 }
 

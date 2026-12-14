@@ -266,7 +266,7 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
                              verify_manifest = TRUE) {
   checkmate::assert_choice(step_name,
     c("bids_conversion", "mriqc", "fmriprep", "aroma", "postprocess", "extract_rois"))
-  if (is.null(ses_id) || is.na(ses_id)) ses_id <- NULL
+  if (is.null(ses_id) || is.na(ses_id) || !nzchar(ses_id)) ses_id <- NULL
 
   session_level <- step_name %in% c("bids_conversion", "postprocess", "extract_rois")
   name_tag <- pipeline_step_name_tag(step_name, pp_stream, ex_stream)
@@ -364,7 +364,7 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
         "SELECT {fields} ",
         "FROM job_tracking ",
         "WHERE job_name = ? ",
-        "ORDER BY time_submitted DESC ",
+        "ORDER BY time_submitted DESC, rowid DESC ",
         "LIMIT 1"
       )
       DBI::dbGetQuery(con, query, params = list(job_name_pattern))
@@ -398,9 +398,10 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
     }
     if (step_name == "bids_conversion" && checkmate::test_string(db_record$contract_id, min.chars = 1L)) {
       # A private conversion is not published until its exact execution is
-      # visible at the root. Older contracts lack the scalar route flag.
-      staged <- db_record$requires_publication
-      if (!length(staged) || is.na(staged)) {
+      # visible at the root. Early builds also wrote zero for private jobs,
+      # so only a positive flag is conclusive without the sealed manifest.
+      staged <- isTRUE(as.logical(db_record$requires_publication))
+      if (!staged) {
         job <- tryCatch({
           path <- db_record$job_manifest_path
           if (checkmate::test_file_exists(path) &&
@@ -408,9 +409,10 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
             jsonlite::read_json(path, simplifyVector = TRUE)
           }
         }, error = function(e) NULL)
-        staged <- !is.list(job) || "conversion_stage" %in% job$execution$environment$name
+        staged <- !is.list(job) || !identical(job$contract_id, db_record$contract_id) ||
+          "conversion_stage" %in% job$execution$environment$name
       }
-      if (as.logical(staged)) {
+      if (staged) {
         if (result$db_status %in% c("FAILED", "FAILED_BY_EXT")) {
           result$verification_source <- "db_status_failed"
           return(result)

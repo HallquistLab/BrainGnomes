@@ -34,6 +34,7 @@ test_that("publication preserves sessions, freezes readers and quarantines faile
     c("ses-old", "ses-one", "ses-two"))
   expect_setequal(readLines(file.path(root, "participants.tsv")), c("participant_id\tage", "sub-A\t30", "sub-B\t23"))
   expect_true(file.exists(file.path(base, c("one_complete", "two_complete"))) |> all())
+  expect_false(is.na(parse_complete_time(file.path(base, "one_complete"))))
   writeLines("later writer", file.path(root, "sub-B", "old.nii"))
   expect_identical(readLines(file.path(report$dataset, "sub-B", "old.nii")), "old")
   expect_equal(system2("python3", c(tool, "publish", input)), 0)
@@ -464,7 +465,7 @@ test_that("a broken stage or unselected metadata cannot affect another participa
   for (name in c("one", "ses-old")) {
     dir.create(file.path(root, ".heudiconv", "A", name), recursive = TRUE)
   }
-  units <- lapply(c("A", "B", "C", "D"), function(subject) {
+  units <- lapply(c("A", "B", "C", "D", "E"), function(subject) {
     stage <- file.path(base, subject)
     tree <- file.path(stage, "dataset")
     participant <- file.path(tree, paste0("sub-", subject))
@@ -476,6 +477,7 @@ test_that("a broken stage or unselected metadata cannot affect another participa
     expect_equal(system2("python3", shQuote(c(tool, "ready", stage, subject, "one", subject))), 0L)
     if (subject == "D") writeLines("{}", file.path(stage, "ready.json"))
     list(sub_id = subject, ses_id = "one", stage = stage, attempt = subject,
+      execution = if (subject == "E") "another-restart" else subject,
       marker = file.path(base, paste0(subject, "_complete")), successful = TRUE, route = "conversion")
   })
   input <- file.path(base, "publish.json")
@@ -484,7 +486,8 @@ test_that("a broken stage or unselected metadata cannot affect another participa
   expect_equal(system2("python3", shQuote(c(tool, "publish", input))), 0L)
   report <- jsonlite::read_json(file.path(base, "publication.json"), simplifyVector = TRUE)
   expect_identical(report$eligible, "A")
-  expect_setequal(names(report$rejected), c("B", "C", "D"))
+  expect_setequal(names(report$rejected), c("B", "C", "D", "E"))
+  expect_match(report$rejected$E, "execution")
   expect_false(file.exists(file.path(root, "participants.tsv")))
   expect_setequal(list.files(file.path(root, ".heudiconv", "A")), c("ses-old", "ses-one"))
 })

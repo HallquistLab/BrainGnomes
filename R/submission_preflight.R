@@ -238,7 +238,9 @@ prepare_project_submission <- function(scfg, execution, dry_run = FALSE, current
     # and newly pending submissions without another accounting query.
     report <- assess_project_submission(scfg, execution, current_run_id = current_run_id,
                                         observations = applied)
-    report$repairs <- applied[applied$applied, , drop = FALSE]
+    # The verified inventory belongs in SQLite. Keep path lists out of the
+    # controller report and run provenance, which only need the repair decision.
+    report$repairs <- applied[applied$applied, setdiff(names(applied), "verified_manifest"), drop = FALSE]
   }
   report$observations <- NULL
   report <- save_submission_preflight(scfg, current_run_id, report)

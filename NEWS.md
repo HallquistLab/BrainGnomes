@@ -9,6 +9,9 @@
 * Scheduler repairs and postprocessing sentinels check execution identity so
   delayed reports cannot finalize a newer restart. Staged BIDS conversions
   require an exact publication marker before the pipeline can reuse them.
+  Dry runs use the same check, and status reports include the publication time.
+  Replaying an older failed execution alongside its successful restart no
+  longer blocks dependent jobs.
 * Set `bids_conversion.cohort_publication: true` for private HeuDiConv staging,
   journaled publication and a single validation gate for mixed cohort runs.
   The publisher merges participant and session tables by ID, preserves

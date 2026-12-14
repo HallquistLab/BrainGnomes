@@ -236,11 +236,9 @@ run_generation_controller <- function(plan, phase) {
         for (i in which(!is.na(attempts) & !is.na(matched))) {
           unit <- plan$units[[i]]
           instance <- completed$instance[matched[i]]
-          if (is.na(instance)) {
-            executions <- list.dirs(file.path(plan$stage, unit$attempt), recursive = FALSE, full.names = FALSE)
-            if (length(executions) != 1L) next
-            instance <- executions
-          }
+          # An orphaned directory may belong to an earlier restart. Only
+          # a committed worker update or verified recovery selects a stage.
+          if (!checkmate::test_string(instance, min.chars = 1L)) next
           plan$units[[i]]$execution <- instance
           plan$units[[i]]$successful <- TRUE
           plan$units[[i]]$stage <- file.path(plan$stage, unit$attempt, instance)

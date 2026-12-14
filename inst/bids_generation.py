@@ -2,6 +2,7 @@
 import csv
 import fcntl
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -181,7 +182,7 @@ def ready(stage, subject, session, attempt):
                if p.name.endswith((".nii", ".nii.gz"))):
         raise ValueError(f"No converted NIfTI found in {unit}")
     inputs_file = stage / "inputs.json"
-    sealed = dict(attempt=attempt, files=inventory(tree))
+    sealed = dict(attempt=attempt, execution=stage.name, files=inventory(tree))
     if inputs_file.is_file():
         sealed["inputs_digest"] = digest(inputs_file)
     put_json(stage / "ready.json", sealed)
@@ -311,6 +312,11 @@ def verified_stage(row, root, overwrite):
     if stage.stat().st_dev != root.stat().st_dev or tree.stat().st_dev != root.stat().st_dev:
         raise ValueError("Staged conversion is on a different filesystem from BIDS root")
     sealed = json.loads((stage / "ready.json").read_text())
+    if not isinstance(sealed, dict):
+        raise ValueError("Invalid staged manifest")
+    if row.get("execution") and (stage.is_symlink() or stage.name != row["execution"]
+                                 or sealed.get("execution") != row["execution"]):
+        raise ValueError("Staged manifest does not match selected execution")
     if sealed["attempt"] != row["attempt"] or sealed["files"] != inventory(tree, same_device=True):
         raise ValueError("Staged manifest does not match selected attempt")
     validate_scope(tree, unit, row["sub_id"], row.get("ses_id"))
@@ -374,7 +380,7 @@ def finish(root, journal):
         path = Path(marker["path"])
         path.parent.mkdir(parents=True, exist_ok=True)
         put_json(path, {"generation": record["generation"], "attempt": marker["attempt"],
-                        "execution": marker.get("execution")})
+                        "execution": marker.get("execution"), "published_at": record.get("published_at")})
         path.with_name(path.name.removesuffix("_complete") + "_fail").unlink(missing_ok=True)
     put_json(work / "published.json", record)
     journal.unlink()
@@ -458,6 +464,7 @@ def publish(plan, run):
         for item in changes.iterdir() if plan.get("gated", True) else ():
             clone(item, view / item.name, independent=True)
         result = dict(work=str(work), dataset=str(view), eligible=eligible, rejected=rejected,
+                      published_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                       generation=generation, markers=markers, changes=sorted(p.name for p in changes.iterdir()))
         put_json(current, result)
         put_json(journal, result)

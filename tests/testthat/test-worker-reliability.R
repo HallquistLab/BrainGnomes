@@ -16,11 +16,12 @@ race_allocation <- function(db, id, role = "subject", stage = "postprocess", key
 
 # Deliver a worker transition immediately or leave one pending file.
 race_update <- function(job, kind, restart = 0L, target = job$id, code = NA_integer_,
-                        task = "allocation", pending = FALSE, manifest = NA_character_, rt = NULL) {
+                        task = "allocation", pending = FALSE, manifest = NA_character_, rt = NULL,
+                        cascade = FALSE) {
   update <- list(schema_version = "brain-gnomes-worker-status-v1",
     contract_id = job$contract_id, job_id = job$id, target_job_id = target,
     task_id = task, execution = paste0("exec", restart), restart = restart, kind = kind,
-    exit_code = code, timestamp = "2026-12-12T10:00:00Z", cascade = FALSE, signal = "-",
+    exit_code = code, timestamp = "2026-12-12T10:00:00Z", cascade = cascade, signal = "-",
     output_manifest = manifest, runtime_info = rt, stage = job$stage, unit_key = job$unit_key)
   if (pending) return(write_worker_fallback_file(worker_fallback_dir(job$db), update))
   job_submission_transaction(job$db, function(con) apply_worker_status_update(con, update))
@@ -293,4 +294,90 @@ test_that("sentinel first failure clears stale target manifests and bootstrap si
   expect_identical(reconcile_worker_status(db), 1L)
   expect_identical(get_tracked_job_status(root_job$id, sqlite_db = db)$status, "FAILED")
   expect_identical(get_tracked_job_status(child$id, sqlite_db = db)$status, "FAILED_BY_EXT")
+})
+
+test_that("scheduler submission distinguishes a private conversion from an in-place conversion", {
+  skip_on_os("windows")
+  root <- withr::local_tempdir()
+  db <- file.path(root, "tracking.sqlite")
+  scfg <- list(metadata = list(sqlite_db = db, log_directory = root, bids_directory = root))
+  dir.create(file.path(root, "sub-01"))
+  marker <- file.path(root, "sub-01", ".bids_conversion_sub-01_complete")
+  writeLines("2026-12-01 00:00:00", marker)
+  scheduler <- file.path(root, "sbatch")
+  withr::local_envvar(PATH = paste(root, Sys.getenv("PATH"), sep = .Platform$path.sep))
+  for (staged in c(FALSE, TRUE)) {
+    id <- if (staged) "726" else "725"
+    writeLines(c("#!/bin/sh", paste("echo Submitted batch job", id)), scheduler)
+    Sys.chmod(scheduler, "0755")
+    env <- c(complete_file = marker, conversion_stage = if (staged) file.path(root, "private"))
+    tr <- list(stage = "bids_conversion", job_name = "bids_conversion_sub-01",
+      sub_id = "01", job_role = "subject", sequence_id = paste0("run-", id))
+    cluster_job_submit("true", scheduler = "slurm", env_variables = env, echo = FALSE,
+      tracking_sqlite_db = db, tracking_args = tr)
+    row <- get_tracked_job_status(id, sqlite_db = db)
+    expect_equal(row$requires_publication, as.integer(staged))
+    job <- list(db = db, id = id, contract_id = row$contract_id)
+    race_update(job, "EXIT", code = 0L)
+    expect_identical(is_step_complete(scfg, "01", step_name = "bids_conversion")$complete, !staged)
+  }
+  # Earlier development builds recorded zero even for staged jobs.
+  job_submission_transaction(db, function(con) {
+    DBI::dbExecute(con, "UPDATE job_tracking SET requires_publication=0 WHERE job_id='726'")
+  })
+  expect_identical(is_step_complete(scfg, "01", step_name = "bids_conversion")$verification_source,
+    "awaiting_publication")
+  scfg$bids_conversion <- list(cohort_publication = TRUE)
+  execution <- list(scope_deferred = FALSE, force = FALSE,
+    subjects = data.frame(sub_id = "01", ses_id = NA_character_, dicom_sub_dir = root))
+  jobs <- data.frame(stage = "bids_conversion", scope = "session", stream = NA_character_,
+    depends_on = "", ncores = 1L, memgb = 1, nhours = 1)
+  expect_identical(build_project_preview(scfg, execution, jobs)$work$action, "would_submit")
+})
+
+test_that("replaying a superseded failure cannot block children of the successful restart", {
+  db <- file.path(withr::local_tempdir(), "tracking.sqlite")
+  parent <- race_allocation(db, "727", key = "parent")
+  child <- race_allocation(db, "728", key = "child")
+  add_tracked_job_parent(db, child$id, parent$id, 1L)
+  race_update(parent, "FAILED", pending = TRUE, cascade = TRUE)
+  race_update(parent, "STARTED", restart = 1L, pending = TRUE)
+  race_update(parent, "EXIT", restart = 1L, code = 0L, pending = TRUE)
+  expect_identical(reconcile_worker_status(db), 3L)
+  expect_identical(get_tracked_job_status(parent$id, sqlite_db = db)$status, "COMPLETED")
+  expect_identical(get_tracked_job_status(child$id, sqlite_db = db)$status, "QUEUED")
+})
+
+test_that("a single orphaned directory is insufficient to establish a successful conversion", {
+  root <- withr::local_tempdir()
+  db <- file.path(root, "tracking.sqlite")
+  job <- race_allocation(db, "729", stage = "bids_conversion", staged = 1L)
+  update_tracked_job_status(db, job$id, "COMPLETED")
+  plan <- list(scfg = list(metadata = list(sqlite_db = db)), root = root, run = root, stage = root,
+    generation = "run", gated = FALSE, units = list(list(sub_id = "01", route = "conversion",
+      attempt = job$contract_id)))
+  dir.create(file.path(root, job$contract_id, "old"), recursive = TRUE)
+  local_mocked_bindings(system2 = function(...) 1L, .package = "base")
+  expect_error(run_generation_controller(plan, "bids_publication"), "BIDS publication failed")
+  input <- jsonlite::read_json(file.path(root, "publish-input.json"))
+  expect_null(input$units[[1L]]$stage)
+  expect_false(isTRUE(input$units[[1L]]$successful))
+})
+
+test_that("scheduler recovery cannot borrow another participant's outputs", {
+  root <- withr::local_tempdir()
+  db <- file.path(root, "tracking.sqlite")
+  marker <- file.path(root, "complete")
+  job <- race_allocation(db, "730", stage = "fmriprep",
+    env = c(complete_file = marker, loc_mrproc_root = root, sub_id = "01"))
+  race_update(job, "STARTED")
+  con <- tracking_db_connect(db)
+  on.exit(DBI::dbDisconnect(con))
+  for (subject in c("01", "02")) {
+    output <- file.path(root, paste0("sub-", subject))
+    dir.create(output)
+    writeLines("image", file.path(output, paste0("sub-", subject, "_desc-preproc_T1w.nii")))
+    writeLines(c("timestamp", paste(job$contract_id, "exec0", output, sep = "\t")), marker)
+    expect_identical(is.null(verified_worker_outputs(con, job$contract_id)), subject == "02")
+  }
 })

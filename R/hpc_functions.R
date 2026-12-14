@@ -282,7 +282,8 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
     tracking_args$job_manifest_path <- manifest$path
     tracking_args$job_manifest_checksum <- manifest$checksum
     if (identical(tracking_args$stage, "bids_conversion")) {
-      tracking_args$requires_publication <- as.integer("conversion_stage" %in% names(env_variables))
+      # env_variables has already been rendered as scheduler arguments.
+      tracking_args$requires_publication <- as.integer("conversion_stage" %in% names(contract_env_variables))
     }
     tracking_args$dependency_condition <- wait_signal
     register_job_submission(tracking_sqlite_db, contract, tracking_args)
