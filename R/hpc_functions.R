@@ -89,6 +89,7 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
                            tracking_sqlite_db=NULL, tracking_args=list()) {
 
   checkmate::assert_string(script)
+  if (!length(wait_jobs)) wait_jobs <- NULL
   script_exists <- file.exists(script)
   checkmate::assert_string(scheduler)
   checkmate::assert_choice(scheduler, c("qsub", "torque", "sbatch", "slurm", "sh", "local"))
@@ -256,8 +257,18 @@ cluster_job_submit <- function(script, scheduler="slurm", sched_args=NULL,
       scheduler_arg_vector <- c(scheduler_arg_vector, "-W", paste0("depend=", wait_signal, ":", jcomb))
     } else if (scheduler == "sbatch") {
       dep_flag <- paste0("--dependency=", wait_signal, ":", jcomb)
-      sched_args <- trimws(paste(c(if (checkmate::test_string(sched_args, min.chars = 1L)) sched_args, dep_flag), collapse = " "))
-      scheduler_arg_vector <- c(scheduler_arg_vector, dep_flag)
+      extra_flags <- dep_flag
+      # Auto-cancel dependent Slurm jobs whose dependency can never be satisfied
+      # unless the caller explicitly configured --kill-on-invalid-dep.
+      policy <- Filter(function(entry) identical(entry$key, "kill-on-invalid-dep"), norm_sched$entries)
+      if (!length(policy)) {
+        extra_flags <- c(extra_flags, "--kill-on-invalid-dep=yes")
+      } else {
+        # Retain explicit opt-outs across later preflight and recovery calls.
+        tracking_args$kill_on_invalid_dep <- policy[[1L]]$value
+      }
+      sched_args <- trimws(paste(c(if (checkmate::test_string(sched_args, min.chars = 1L)) sched_args, extra_flags), collapse = " "))
+      scheduler_arg_vector <- c(scheduler_arg_vector, extra_flags)
     }
   }
 
@@ -506,7 +517,8 @@ scheduler_job_status <- function(job_ids, scheduler = "local", user = NULL) {
     data.frame(
       job_id = character(), scheduler = character(),
       scheduler_status = character(), scheduler_raw_status = character(),
-      query_detail = character(), stringsAsFactors = FALSE
+      scheduler_reason = character(), query_detail = character(),
+      stringsAsFactors = FALSE
     )
   }
   unavailable_result <- function(detail) {
@@ -514,6 +526,7 @@ scheduler_job_status <- function(job_ids, scheduler = "local", user = NULL) {
       job_id = job_ids, scheduler = scheduler,
       scheduler_status = rep("UNAVAILABLE", length(job_ids)),
       scheduler_raw_status = rep(NA_character_, length(job_ids)),
+      scheduler_reason = rep(NA_character_, length(job_ids)),
       query_detail = rep(detail, length(job_ids)), stringsAsFactors = FALSE
     )
   }
@@ -558,6 +571,11 @@ scheduler_job_status <- function(job_ids, scheduler = "local", user = NULL) {
     job_id = job_ids, scheduler = scheduler,
     scheduler_status = normalize_scheduler_job_status(raw_status, scheduler),
     scheduler_raw_status = raw_status,
+    scheduler_reason = if ("Reason" %in% names(result)) {
+      as.character(result$Reason[keep])[match_index]
+    } else {
+      rep(NA_character_, length(job_ids))
+    },
     query_detail = if ("QueryDetail" %in% names(result)) {
       as.character(result$QueryDetail[keep])[match_index]
     } else {
@@ -759,6 +777,71 @@ aggregate_slurm_job_status <- function(records, job_ids) {
   result
 }
 
+#' Read dependency evidence from Slurm's live controller
+#'
+#' @param job_ids Exact allocation or array-task identifiers.
+#' @param query_timeout Maximum seconds for the batch query.
+#' @param accounting Optional expanded sacct rows. Require coverage of every task.
+#' @return One row per fully observed pending or cancelled job. Command is used
+#'   only for local identity checks and must not be copied into diagnostics.
+#' @noRd
+slurm_pending_job_reasons <- function(job_ids, query_timeout = 15L, accounting = NULL) {
+  empty <- data.frame(JobID = character(), State = character(), Reason = character(),
+                      Dependency = character(), Command = character())
+  job_ids <- unique(as.character(job_ids))
+  job_ids <- job_ids[grepl("^[0-9]+(_[0-9]+)?$", job_ids)]
+  if (!length(job_ids) || !nzchar(Sys.which("squeue"))) return(empty)
+
+  # --array avoids folding unlike tasks into one row. Recently auto-cancelled
+  # jobs can still carry a controller reason even when sacct reports None.
+  args <- c("--array", "--states=all", "-h", "-j", shQuote(paste(job_ids, collapse = ",")),
+            "-o", shQuote("%i|%T|%r|%E|%o"))
+  res <- tryCatch(
+    suppressWarnings(system2("squeue", args, stdout = TRUE, stderr = FALSE, timeout = query_timeout)),
+    error = function(e) NULL
+  )
+  if (!length(res) || !isTRUE(value_or_default(attr(res, "status"), 0L) == 0L)) return(empty)
+  parts <- strsplit(res, "|", fixed = TRUE)
+  if (any(lengths(parts) < 3L)) return(empty)
+  # Extract one controller field per line, retaining missing values.
+  field <- function(i) trimws(vapply(parts, "[", character(1), i))
+  id <- field(1L)
+  if (anyDuplicated(id) || any(!grepl("^[0-9]+(_[0-9]+)?$", id))) return(empty)
+  state <- field(2L)
+  reason <- sub("^\\((.*)\\)$", "\\1", field(3L))
+  dependency <- field(4L)
+  command <- field(5L)
+  command[lengths(parts) != 5L] <- NA_character_
+  if (!is.null(accounting)) {
+    accounting <- accounting[!grepl("[.]", accounting$JobID), , drop = FALSE]
+  }
+
+  rows <- lapply(job_ids, function(jid) {
+    index <- which(id == jid | sub("_[0-9]+$", "", id) == jid)
+    if (!length(index) || (length(index) > 1L && jid %in% id[index])) return(NULL)
+    observed <- unique(state[index])
+    if (length(observed) != 1L || !observed %in% c("PENDING", "CANCELLED")) return(NULL)
+    if (!is.null(accounting)) {
+      task <- accounting$JobID == jid | sub("_[0-9]+$", "", accounting$JobID) == jid
+      expected <- accounting$JobID[task]
+      if (anyDuplicated(expected) || !setequal(expected, id[index]) ||
+          !all(normalize_scheduler_job_status(accounting$State[task], "slurm") %in%
+               normalize_scheduler_job_status(observed, "slurm"))) return(NULL)
+    }
+    # A missing task reason cannot corroborate an impossible dependency.
+    reasons <- unique(reason[index])
+    if (length(reasons) != 1L || tolower(reasons) %in% c("", "none", "(null)")) return(NULL)
+    deps <- unique(dependency[index])
+    deps <- deps[!is.na(deps) & !tolower(deps) %in% c("", "none", "(null)", "n/a")]
+    commands <- unique(command[index])
+    data.frame(JobID = jid, State = observed, Reason = reasons,
+               Dependency = if (length(deps)) paste(deps, collapse = ", ") else NA_character_,
+               Command = if (length(commands) == 1L) commands else NA_character_)
+  })
+  out <- do.call(rbind, rows)
+  if (is.null(out)) empty else out
+}
+
 #' Query Slurm accounting, expanding arrays before aggregating task states
 #'
 #' @param job_ids Requested job identifiers, or NULL to list observed allocations.
@@ -771,7 +854,7 @@ slurm_job_status <- function(job_ids = NULL, user = NULL,
                              sacct_format = "jobid%100,submit,timelimit,start,end,state%40",
                              query_timeout = 15L) {
   if (!is.null(job_ids) && !length(job_ids)) {
-    return(data.frame(JobID = character(), State = character(), QueryDetail = character()))
+    return(data.frame(JobID = character(), State = character(), Reason = character(), QueryDetail = character()))
   }
   args <- c("--array", "-X", "-P", "-o", shQuote(sacct_format))
   if (!is.null(job_ids)) args <- c(args, "-j", shQuote(paste(job_ids, collapse = ",")))
@@ -797,7 +880,20 @@ slurm_job_status <- function(job_ids = NULL, user = NULL,
     stop("Missing JobID or State columns in sacct output.", call. = FALSE)
   }
   if (is.null(job_ids)) job_ids <- unique(sub("_[0-9]+$", "", out$JobID[!grepl("[.]", out$JobID)]))
-  aggregate_slurm_job_status(out, job_ids)
+  aggregated <- aggregate_slurm_job_status(out, job_ids)
+  aggregated$Reason <- rep(NA_character_, nrow(aggregated))
+  candidates <- normalize_scheduler_job_status(aggregated$State, "slurm") %in% c("QUEUED", "CANCELLED")
+  if (any(candidates)) {
+    reasons <- slurm_pending_job_reasons(aggregated$JobID[candidates], query_timeout, out)
+    matched <- match(aggregated$JobID, reasons$JobID)
+    aggregated$Reason <- reasons$Reason[matched]
+    for (i in which(aggregated$Reason %in% "DependencyNeverSatisfied")) {
+      dep <- reasons$Dependency[matched[i]]
+      note <- paste("DependencyNeverSatisfied", if (!is.na(dep)) dep else "")
+      aggregated$QueryDetail[i] <- trimws(paste(value_or_default(aggregated$QueryDetail[i], ""), note))
+    }
+  }
+  aggregated
 }
 
 #' Query TORQUE without treating expired records as successful jobs

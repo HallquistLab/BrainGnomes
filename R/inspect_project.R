@@ -494,7 +494,7 @@
     overview$overall_status <- "ACTIVE_PRIOR_ATTEMPTS"
   }
   overview$n_active_attention <- sum(active_health$active$health %in% c(
-    "STALE_DATABASE", "DATABASE_LAG", "SUSPENDED", "OVERDUE", "UNCONFIRMED"
+    "STALE_DATABASE", "IMPOSSIBLE_DEPENDENCY", "DATABASE_LAG", "SUSPENDED", "OVERDUE", "UNCONFIRMED"
   ))
   overview$n_active_overdue <- sum(active_health$active$overdue)
   overview$n_active_stale <- sum(active_health$active$stale)

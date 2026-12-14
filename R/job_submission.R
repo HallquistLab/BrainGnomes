@@ -256,7 +256,7 @@ register_job_submission <- function(sqlite_db, contract, tracking_args) {
               "mem_per_cpu", "mem_total", "scheduler", "scheduler_options",
               "stage", "stream", "sub_id", "ses_id", "job_role", "unit_key",
               "attempt", "requires_publication", "cohort_subjects", "job_manifest_path", "job_manifest_checksum",
-              "stdout_log", "stderr_log", "parent_job_id", "child_level", "dependency_condition")
+              "stdout_log", "stderr_log", "parent_job_id", "child_level", "dependency_condition", "kill_on_invalid_dep")
   metadata <- tracking_args[intersect(fields, names(tracking_args))]
   assert_provenance_metadata(metadata, "Submission attempt metadata")
   encoded <- as.character(jsonlite::toJSON(metadata, auto_unbox = TRUE, null = "null", na = "null"))

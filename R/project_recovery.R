@@ -8,7 +8,12 @@
 #' with action `VERIFY_OUTPUTS` and remain unchanged.
 #'
 #' The recorded end time for a recovered failure is the reconciliation time when
-#' no worker end time exists. This function submits and cancels no jobs.
+#' no worker end time exists. With `dry_run = FALSE`, a Slurm job stuck in
+#' `DependencyNeverSatisfied` can be cancelled via `scancel` after matching the
+#' pending allocation to its tracked worker. An explicit `--kill-on-invalid-dep=no`
+#' recorded at submission prevents automatic cancellation. Live submission
+#' preflight applies the same checks within the requested scope.
+#' A cancellation request alone never authorizes a duplicate submission.
 #' Unbound uncertain submissions require [resolve_project_submission()].
 #'
 #' Unlike a [run_project()] preflight, this explicit operation reviews all active
@@ -38,10 +43,16 @@
 #' @param dry_run Preview changes without updating SQLite. Defaults to `TRUE`.
 #' @return A data frame with database and scheduler states, proposed actions,
 #'   and an `applied` flag for each active tracked job. `UPDATE_TERMINAL_FAILURE`
-#'   proposes a confirmed failure/cancellation repair; `CONFIRM_OUTCOME` and
-#'   `VERIFY_OUTPUTS` require further investigation and leave records unchanged.
-#'   `RECOVER_VERIFIED_OUTPUTS` identifies an exact worker marker with verified outputs.
-#'   Other records have action `UNCHANGED`.
+#'   proposes a confirmed failure/cancellation repair; `CANCEL_IMPOSSIBLE_DEPENDENCY`
+#'   identifies a queued Slurm allocation with `DependencyNeverSatisfied` (which
+#'   transitions to `FAILED_BY_EXT` on `dry_run = FALSE` once `scancel` is
+#'   confirmed terminal, or `CANCELLATION_PENDING` while awaiting confirmation).
+#'   `REVIEW_IMPOSSIBLE_DEPENDENCY` indicates a policy override or insufficient
+#'   evidence for safe cancellation. `CANCELLATION_FAILED` indicates a failed
+#'   request without terminal confirmation. `CONFIRM_OUTCOME` and `VERIFY_OUTPUTS` require further
+#'   investigation and leave records unchanged. `RECOVER_VERIFIED_OUTPUTS`
+#'   identifies an exact worker marker with verified outputs. Other records have
+#'   action `UNCHANGED`.
 #' @examples
 #' \dontrun{
 #' scfg <- load_project("/project/my_study")

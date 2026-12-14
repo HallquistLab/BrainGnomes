@@ -426,6 +426,8 @@ slurm_option_table <- function() {
          conflict_group = NULL, controller_scope = "none", render_flag = "--exclusive", render_style = "equals", order_rank = 200L),
     list(key = "no-kill", aliases = c("-k", "--no-kill"), takes_value = "optional", repeatable = FALSE,
          conflict_group = NULL, controller_scope = "none", render_flag = "--no-kill", render_style = "equals", order_rank = 200L),
+    list(key = "kill-on-invalid-dep", aliases = c("--kill-on-invalid-dep"), takes_value = "required", repeatable = FALSE,
+         conflict_group = NULL, controller_scope = "none", render_flag = "--kill-on-invalid-dep", render_style = "equals", order_rank = 200L),
     list(key = "get-user-env", aliases = c("--get-user-env"), takes_value = "optional", repeatable = FALSE,
          conflict_group = NULL, controller_scope = "none", render_flag = "--get-user-env", render_style = "equals", order_rank = 200L),
     list(key = "requeue", aliases = c("--requeue"), takes_value = "none", repeatable = FALSE,

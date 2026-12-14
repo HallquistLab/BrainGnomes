@@ -117,6 +117,7 @@ test_that("the affected ten-task Slurm array is completed, not missing", {
 test_that("explicit Slurm job queries include shared-project owners", {
   captured <- NULL
   local_mocked_bindings(system2 = function(command, args, ...) {
+    if (command == "squeue") return(character())
     captured <<- args
     c("JobID|State", "123|CANCELLED")
   }, .package = "base")
