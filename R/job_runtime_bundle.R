@@ -239,6 +239,10 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     contract_id = contract$contract_id, stage = value_or_default(contract$stage, "-"),
     unit_key = value_or_default(contract$unit_key, "-")), auto_unbox = TRUE)
   setup <- c(
+    # Preserve commas, spaces and quoting across nested scheduler submissions.
+    if ("sched_args" %in% names(env_variables) && !is.na(env_variables[["sched_args"]])) {
+      paste0("export sched_args=", shQuote(env_variables[["sched_args"]], type = "sh"))
+    },
     paste0("bg_fallback_header=", shQuote(sub("}$", "", header_json))),
     paste0("BG_ATTEMPT_ID=", shQuote(contract$contract_id)),
     paste0("export BG_EVENT_STAGE=", shQuote(utils::URLencode(value_or_default(contract$stage, "-")))),

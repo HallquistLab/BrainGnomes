@@ -91,6 +91,7 @@ test_that("ten participants traverse conversion, publication, validation and gat
   expect_setequal(list.dirs(dirs[5], recursive = FALSE, full.names = FALSE), paste0("sub-", ids[-3]))
   report <- jsonlite::read_json(file.path(dirs[2], "runs/cohort/publication.json"), simplifyVector = TRUE)
   expect_setequal(report$eligible, ids[-3])
+  expect_false(dir.exists(file.path(report$work, ".dataset.braingnomes")))
   expect_named(report$rejected, "03")
   expect_true(is_step_complete(cfg, "01", step_name = "bids_conversion")$complete)
   unlink(file.path(dirs[2], "sub-01", ".bids_conversion_sub-01_complete"))

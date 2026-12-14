@@ -1,5 +1,22 @@
 # BrainGnomes (development version)
 
+* Centralize scheduler argument resolution in `get_job_sched_args()` across
+  configuration validation, dry-run previews, job contracts, provenance, and
+  Slurm/PBS submissions. Project-wide `compute_environment.scheduler_args`
+  defaults are inherited by explicit stages, implicit stages (`fsaverage_setup`,
+  `prefetch_templates`, `submit_subjects`, `bids_publication`, `bids_validation`,
+  `bids_release`), postprocessing sentinels, and dynamic child arrays, with
+  resource defaults merged into user-configured records rather than overwriting
+  them. Equivalent short/long options and PBS `-l`/`-W` attributes are
+  normalized and deduplicated, quoted values and repeatable options are
+  preserved, controller-owned options (such as `--dependency`/`--export`/`-v`/
+  `-W depend=...`) raise explicit conflict errors, `SBATCH_*`/`PBS_ACCOUNT`
+  environment defaults fill omissions without overriding explicit configuration,
+  and resolved argument vectors and submission commands are recorded with
+  sensitive values redacted. PBS memory requests include explicit GB units.
+  Sealed workers preserve comma-separated options across child submissions.
+  Slurm flags that suppress acknowledgements, simulate submission, or wait
+  for completion conflict with asynchronous job tracking.
 * Every Singularity/Apptainer container invocation (HeuDiConv, fMRIPrep, MRIQC,
   AROMA, fsaverage setup, TemplateFlow prefetch/query planning, and FSL
   commands) now binds a private per-invocation host temporary directory under
@@ -29,9 +46,14 @@
 * Set `bids_conversion.cohort_publication: true` for private HeuDiConv staging,
   journaled publication and a single validation gate for mixed cohort runs.
   The publisher merges participant and session tables by ID, preserves
-  unrelated HeuDiConv caches, and records excluded participants in the
-  run's publication report. Cohort publication requires POSIX locking and
-  Python 3.9 or later.
+  unrelated HeuDiConv caches, records excluded participants in the run's
+  publication report, builds immutable generation views and reuses staged
+  conversions via same-filesystem hard links (avoiding bulk copies of canonical
+  imaging data), omits `.heudiconv` caches from reader views, and reclaims
+  completed swap backups automatically. Cohort publication requires POSIX
+  locking and Python 3.9 or later. Legacy conversion first copies shared
+  files before editing them. External writers must replace files by rename
+  under the canonical lock or use a separate root.
 
 * Download DICOMs with the new Flywheel CLI (`flyw export run`) on Slurm and
   PBS. Projects configured with legacy `fw`, including 23.0.0, continue to

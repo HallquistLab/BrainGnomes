@@ -91,6 +91,9 @@ contract_environment_table <- function(env_variables) {
   resolved <- values
   resolved[forwarded] <- Sys.getenv(names_[forwarded], unset = NA_character_)
   sensitive <- vapply(names_, is_sensitive_environment_name, logical(1))
+  # Parent options can themselves contain sensitive assignments.
+  sensitive <- sensitive | (names_ == "sched_args" & !is.na(resolved) &
+    resolved != redact_scheduler_values(resolved))
   resolved[sensitive & !is.na(resolved)] <- "<redacted>"
   data.frame(
     name = names_, value = resolved,
@@ -100,16 +103,8 @@ contract_environment_table <- function(env_variables) {
 }
 
 redact_job_contract_command <- function(command, env_variables) {
-  if (!checkmate::test_string(command) || is.null(env_variables)) return(command)
-  names_ <- names(env_variables)
-  if (is.null(names_)) return(command)
-  sensitive <- vapply(names_, is_sensitive_environment_name, logical(1))
-  values <- as.character(env_variables[sensitive])
-  values <- values[!is.na(values) & nzchar(values)]
-  for (value in unique(values)) {
-    command <- gsub(value, "<redacted>", command, fixed = TRUE)
-  }
-  command
+  if (!checkmate::test_string(command)) return(command)
+  redact_scheduler_values(command, env_variables = env_variables)[[1L]]
 }
 
 default_job_contract_environment_artifacts <- function() {
@@ -226,11 +221,28 @@ write_job_contract_once <- function(value, file, label) {
 write_job_manifest <- function(contract, script, scheduler, scheduler_executable,
                                scheduler_args, env_variables, export_all,
                                wait_jobs, wait_signal, rendered_command,
-                               tracking_args) {
+                               tracking_args, scheduler_arg_vector = NULL) {
   checkmate::assert_list(contract)
   artifacts <- job_contract_artifacts(
     script, env_variables, tracking_args, contract$directory
   )
+  resolved_arg_vector <- if (!is.null(scheduler_arg_vector)) {
+    as.character(scheduler_arg_vector)
+  } else if (checkmate::test_string(scheduler_args, min.chars = 1L) &&
+             scheduler %in% c("sbatch", "slurm", "qsub", "torque")) {
+    tryCatch(
+      tokenize_scheduler_args(scheduler_args, scheduler = normalize_scheduler_family(scheduler)),
+      error = function(e) as.character(scheduler_args)
+    )
+  } else {
+    character()
+  }
+  redacted_arg_vector <- redact_scheduler_values(resolved_arg_vector, env_variables = env_variables)
+  redacted_args <- if (checkmate::test_string(scheduler_args)) {
+    redact_scheduler_values(scheduler_args, env_variables = env_variables)[[1L]]
+  } else {
+    scheduler_args
+  }
   manifest <- list(
     schema_version = "brain-gnomes-job-manifest-v1",
     contract_id = contract$contract_id,
@@ -249,7 +261,8 @@ write_job_manifest <- function(contract, script, scheduler, scheduler_executable
     scheduler = list(
       configured = scheduler,
       executable = scheduler_executable,
-      arguments = scheduler_args,
+      arguments = redacted_args,
+      argument_vector = I(as.character(redacted_arg_vector)),
       dependencies = as.character(wait_jobs),
       dependency_condition = wait_signal,
       export_all = isTRUE(export_all),

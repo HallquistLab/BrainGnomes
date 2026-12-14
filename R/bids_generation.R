@@ -85,8 +85,7 @@ submit_generation_controller <- function(plan, phase, parents) {
   scfg <- plan$scfg
   existing <- generation_allocation(scfg$metadata$sqlite_db, plan$generation, phase)
   if (!is.null(existing)) return(existing)
-  scfg[[phase]] <- utils::modifyList(list(ncores = 1, memgb = 4, nhours = 2,
-    sched_args = scfg$compute_environment$scheduler_args), if (is.null(scfg[[phase]])) list() else scfg[[phase]])
+  phase_cfg <- resolve_stage_job_config(scfg, phase)$merged
   stdout <- file.path(plan$run, paste0(phase, "-%j.out"))
   stderr <- file.path(plan$run, paste0(phase, "-%j.err"))
   args <- get_job_sched_args(scfg, phase, stdout_log = stdout, stderr_log = stderr)
@@ -95,9 +94,9 @@ submit_generation_controller <- function(plan, phase, parents) {
     job_name = paste(phase, plan$generation, sep = "_"),
     cohort_subjects = paste(unique(plan$subjects$sub_id), collapse = ","),
     n_nodes = 1L,
-    n_cpus = scfg[[phase]]$ncores,
-    wall_time = hours_to_dhms(scfg[[phase]]$nhours),
-    mem_total = scfg[[phase]]$memgb,
+    n_cpus = phase_cfg$ncores,
+    wall_time = hours_to_dhms(phase_cfg$nhours),
+    mem_total = phase_cfg$memgb,
     scheduler = scfg$compute_environment$scheduler,
     scheduler_options = args
   ), phase, job_role = "controller", stdout_log = stdout, stderr_log = stderr)
@@ -109,6 +108,11 @@ submit_generation_controller <- function(plan, phase, parents) {
 }
 
 #' Submit selected raw conversions and freeze the evidence needed by the publisher
+#'
+#' @details Cohort publication builds read-only generation views and reuses
+#'   staged conversions using same-filesystem hard links rather than copying
+#'   canonical imaging files. External writers must replace files by rename
+#'   under the canonical BIDS lock or write to a separate BIDS root.
 #' @param scfg Project configuration.
 #' @param subjects Selected raw and BIDS rows.
 #' @param steps Requested stages.
@@ -268,8 +272,6 @@ run_generation_controller <- function(plan, phase) {
   attr(scfg, "cohort_subjects") <- paste(result$eligible, collapse = ",")
   attr(scfg, "validation_evidence") <- validation
   if (phase == "bids_publication") {
-    scfg$bids_validation <- utils::modifyList(list(ncores = 1, memgb = 4, nhours = 2,
-      sched_args = scfg$compute_environment$scheduler_args), if (is.null(scfg$bids_validation)) list() else scfg$bids_validation)
     validator <- generation_allocation(db, plan$generation, "bids_validation")
     if (is.null(validator)) {
       validator <- run_bids_validation(scfg, file.path(plan$run, "bids-validation.html"),

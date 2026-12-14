@@ -473,7 +473,7 @@ run_project <- function(scfg = getwd(), steps = NULL, subject_filter = NULL, pos
     saveRDS(snapshot, snap_file)
 
     # Lightweight controller job to schedule subjects after flywheel completes
-    scfg$submit_subjects <- list(nhours = 0.5, memgb = 4, ncores = 1)
+    submit_subjects_cfg <- resolve_stage_job_config(scfg, "submit_subjects")$merged
     stdout_log <- glue::glue("{scfg$metadata$log_directory}/submit_subjects_jobid-%j_{format(Sys.time(), '%d%b%Y_%H.%M.%S')}.out")
     stderr_log <- glue::glue("{scfg$metadata$log_directory}/submit_subjects_jobid-%j_{format(Sys.time(), '%d%b%Y_%H.%M.%S')}.err")
     sched_args <- get_job_sched_args(
@@ -495,9 +495,9 @@ run_project <- function(scfg = getwd(), steps = NULL, subject_filter = NULL, pos
       job_name = "submit_subjects",
       sequence_id = sequence_id,
       n_nodes = 1,
-      n_cpus = scfg$submit_subjects$ncores,
-      wall_time = hours_to_dhms(scfg$submit_subjects$nhours),
-      mem_total = scfg$submit_subjects$memgb,
+      n_cpus = submit_subjects_cfg$ncores,
+      wall_time = hours_to_dhms(submit_subjects_cfg$nhours),
+      mem_total = submit_subjects_cfg$memgb,
       scheduler = scfg$compute_environment$scheduler,
       scheduler_options = sched_args
     )
@@ -821,14 +821,13 @@ submit_fsaverage_setup <- function(scfg, sequence_id = NULL) {
     )
   )
   
-  # get resource allocation request & scheduler arguments
-  scfg$fsaverage <- list(nhours = 0.15, memgb = 8, ncores = 1) # fake top-level job to let get_job_sched_args work
-  sched_args <- c(get_job_sched_args(
-    scfg, "fsaverage",
+  # get resource allocation request & scheduler arguments (merging defaults into configured record)
+  fsaverage_cfg <- resolve_stage_job_config(scfg, "fsaverage_setup")$merged
+  sched_args <- get_job_sched_args(
+    scfg, "fsaverage_setup",
     jobid_str = "fsaverage_setup",
     stdout_log = stdout_log,
     stderr_log = stderr_log
-    )
   )
   ext <- ifelse(scfg$compute_environment$scheduler == "torque", "pbs", "sbatch")
   sched_script <- system.file(glue("hpc_scripts/fsaverage_setup.{ext}"), package = "BrainGnomes")
@@ -838,9 +837,9 @@ submit_fsaverage_setup <- function(scfg, sequence_id = NULL) {
     job_name = "fsaverage_setup",
     sequence_id = sequence_id,
     n_nodes = 1,
-    n_cpus = scfg[["fsaverage"]]$ncores,
-    wall_time = hours_to_dhms(scfg[["fsaverage"]]$nhours),
-    mem_total = scfg[["fsaverage"]]$memgb,
+    n_cpus = fsaverage_cfg$ncores,
+    wall_time = hours_to_dhms(fsaverage_cfg$nhours),
+    mem_total = fsaverage_cfg$memgb,
     scheduler = scfg$compute_environment$scheduler,
     scheduler_options = sched_args
   )
@@ -1341,8 +1340,8 @@ submit_prefetch_templates <- function(scfg, steps, sequence_id = NULL) {
     ))
   }
 
-  # default resource allocation requirements
-  scfg$prefetch_templates <- list(nhours = 0.5, memgb = 16, ncores = 1)
+  # merge default resource allocation requirements into configured record
+  prefetch_cfg <- resolve_stage_job_config(scfg, "prefetch_templates")$merged
 
   log_stamp <- format(Sys.time(), "%d%b%Y_%H.%M.%S")
   stdout_log <- glue::glue("{scfg$metadata$log_directory}/prefetch_templates_jobid-%j_{log_stamp}.out")
@@ -1378,9 +1377,9 @@ submit_prefetch_templates <- function(scfg, steps, sequence_id = NULL) {
     job_name = "prefetch_templates",
     sequence_id = sequence_id,
     n_nodes = 1,
-    n_cpus = scfg[["prefetch_templates"]]$ncores,
-    wall_time = hours_to_dhms(scfg[["prefetch_templates"]]$nhours),
-    mem_total = scfg[["prefetch_templates"]]$memgb,
+    n_cpus = prefetch_cfg$ncores,
+    wall_time = hours_to_dhms(prefetch_cfg$nhours),
+    mem_total = prefetch_cfg$memgb,
     scheduler = scfg$compute_environment$scheduler,
     scheduler_options = sched_args
   )

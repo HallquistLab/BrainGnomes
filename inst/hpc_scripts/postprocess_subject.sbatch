@@ -73,8 +73,8 @@ export out_dir
 log_flag=""
 [[ -n "$log_file" ]] && log_flag="-l $log_file" # if log_file is set, pass it to rel
 
-### Pass forward only sched_args and CLI options that don't conflict with the child arguments
-sched_args="$(rm_cli_fields "$sched_args" job-name output error)"
+### Pass forward CLI options that don't conflict with the child arguments.
+### Scheduler option sanitization and child overrides are resolved centrally by submit_job.R.
 postprocess_cli="$(rm_cli_fields "$postprocess_cli" input input_regex)"
 
 ### Look for all relevant input files in the input directory

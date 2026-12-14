@@ -8,7 +8,7 @@ test_that("get_job_sched_args formats torque arguments", {
   expect_equal(
     result,
     glue::glue(
-      "-l nodes=1:ppn=4 -l walltime=02:00:00 -l mem=8 -N myjob",
+      "-l nodes=1:ppn=4 -l walltime=02:00:00 -l mem=8gb -N myjob",
       .trim = TRUE, .sep = " ", .null = NULL
     )
   )

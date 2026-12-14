@@ -341,39 +341,29 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
     }
     
     sched_script <- get_job_script(scfg, name) # lookup location of HPC script to run
-    sched_call <- list(job_name = name, jobid_str = jobid_str, stdout_log = env_variables["stdout_log"], stderr_log = env_variables["stderr_log"])
+    sched_call <- list(
+      scfg = scfg,
+      job_name = name,
+      jobid_str = jobid_str,
+      stdout_log = unname(env_variables["stdout_log"]),
+      stderr_log = unname(env_variables["stderr_log"])
+    )
     if (name == "postprocess") {
-      scfg_tmp <- scfg # postprocessing has a nested structure, with multiple configurations -- use the one currently requested
-      scfg_tmp$postprocess <- scfg$postprocess[[pp_stream]]
-      sched_call$scfg <- scfg_tmp
-      tracking_args <- c(
-        tracking_args,
-        n_cpus = scfg_tmp[[name]]$ncores,
-        wall_time = hours_to_dhms(scfg_tmp[[name]]$nhours),
-        mem_total = scfg_tmp[[name]]$memgb,
-        scheduler = scfg_tmp$compute_environment$scheduler
-      )
+      sched_call$stream <- pp_stream
+      stage_cfg <- resolve_stage_job_config(scfg, "postprocess", stream = pp_stream)$merged
     } else if (name == "extract_rois") {
-      scfg_tmp <- scfg # postprocessing has a nested structure, with multiple configurations -- use the one currently requested
-      scfg_tmp$extract_rois <- scfg$extract_rois[[ex_stream]]
-      sched_call$scfg <- scfg_tmp
-      tracking_args <- c(
-        tracking_args,
-        n_cpus = scfg_tmp[[name]]$ncores,
-        wall_time = hours_to_dhms(scfg_tmp[[name]]$nhours),
-        mem_total = scfg_tmp[[name]]$memgb,
-        scheduler = scfg_tmp$compute_environment$scheduler
-      )
+      sched_call$stream <- ex_stream
+      stage_cfg <- resolve_stage_job_config(scfg, "extract_rois", stream = ex_stream)$merged
     } else {
-      sched_call$scfg <- scfg
-      tracking_args <- c(
-        tracking_args,
-        n_cpus = scfg[[name]]$ncores,
-        wall_time = hours_to_dhms(scfg[[name]]$nhours),
-        mem_total = scfg[[name]]$memgb,
-        scheduler = scfg$compute_environment$scheduler
-      )
+      stage_cfg <- resolve_stage_job_config(scfg, name)$merged
     }
+    tracking_args <- c(
+      tracking_args,
+      n_cpus = stage_cfg$ncores,
+      wall_time = hours_to_dhms(stage_cfg$nhours),
+      mem_total = stage_cfg$memgb,
+      scheduler = scfg$compute_environment$scheduler
+    )
     
     sched_args <- do.call(get_job_sched_args, sched_call)
     tracking_args$scheduler_options <- sched_args
@@ -894,30 +884,30 @@ sched_script = NULL, sched_args = NULL, parent_ids = NULL, lg = NULL, pp_stream 
   # before submitting the array). The parent shell script will update the sentinel's
   # dependency to afterany:array_jid via scontrol update / qalter once the array is submitted.
   if (checkmate::test_string(parent_jid) && nzchar(parent_jid)) {
-    sentinel_scfg <- pp_scfg
-    sentinel_scfg$postprocess$memgb <- 2L
-    sentinel_scfg$postprocess$nhours <- 0.25
-    sentinel_scfg$postprocess$ncores <- 1L
+    sentinel_cfg <- resolve_stage_job_config(scfg, "postprocess_sentinel", stream = pp_stream)$merged
+    sentinel_stdout <- as.character(glue("{scfg$metadata$log_directory}/sub-{sub_id}/postprocess_{pp_stream}_sentinel_jobid-%j.out"))
+    sentinel_stderr <- as.character(glue("{scfg$metadata$log_directory}/sub-{sub_id}/postprocess_{pp_stream}_sentinel_jobid-%j.err"))
 
     sentinel_sched_args <- get_job_sched_args(
-      sentinel_scfg,
-      job_name = "postprocess",
-      jobid_str = glue("postprocess_{pp_stream}_sentinel"),
-      stdout_log = glue("{scfg$metadata$log_directory}/sub-{sub_id}/postprocess_{pp_stream}_sentinel_jobid-%j.out"),
-      stderr_log = glue("{scfg$metadata$log_directory}/sub-{sub_id}/postprocess_{pp_stream}_sentinel_jobid-%j.err")
+      scfg,
+      job_name = "postprocess_sentinel",
+      stream = pp_stream,
+      jobid_str = as.character(glue("postprocess_{pp_stream}_sentinel")),
+      stdout_log = sentinel_stdout,
+      stderr_log = sentinel_stderr
     )
 
     sentinel_env <- c(
-      env_variables,
+      env_variables[names(env_variables) != "sched_args"],
       postprocess_bids_desc = pp_cfg$bids_desc,
       parent_job_id = parent_jid
     )
 
     sentinel_tracking_args <- tracking_args
     sentinel_tracking_args$job_name <- glue("postprocess_{pp_stream}_sentinel")
-    sentinel_tracking_args$n_cpus <- sentinel_scfg$postprocess$ncores
-    sentinel_tracking_args$wall_time <- hours_to_dhms(sentinel_scfg$postprocess$nhours)
-    sentinel_tracking_args$mem_total <- sentinel_scfg$postprocess$memgb
+    sentinel_tracking_args$n_cpus <- sentinel_cfg$ncores
+    sentinel_tracking_args$wall_time <- hours_to_dhms(sentinel_cfg$nhours)
+    sentinel_tracking_args$mem_total <- sentinel_cfg$memgb
     sentinel_tracking_args$scheduler <- scfg$compute_environment$scheduler
     sentinel_tracking_args$scheduler_options <- sentinel_sched_args
     sentinel_tracking_args <- enrich_job_tracking_args(
@@ -926,8 +916,8 @@ sched_script = NULL, sched_args = NULL, parent_ids = NULL, lg = NULL, pp_stream 
       sub_id = sub_id,
       ses_id = if (!is.null(ses_id) && !is.na(ses_id)) ses_id else NULL,
       job_role = "sentinel",
-      stdout_log = glue("{scfg$metadata$log_directory}/sub-{sub_id}/postprocess_{pp_stream}_sentinel_jobid-%j.out"),
-      stderr_log = glue("{scfg$metadata$log_directory}/sub-{sub_id}/postprocess_{pp_stream}_sentinel_jobid-%j.err")
+      stdout_log = sentinel_stdout,
+      stderr_log = sentinel_stderr
     )
 
     sentinel_jid <- cluster_job_submit(
@@ -1034,7 +1024,6 @@ submit_extract_rois <- function(
     extract_cli = extract_cli,
     extract_rscript = extract_rscript,
     extract_sched_script = extract_sched_script,
-    sched_args = sched_args, # pass through to child processes
     stream_name = ex_stream
   )
 

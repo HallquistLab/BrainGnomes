@@ -46,7 +46,10 @@ if [[ "$outfile" != /* ]]; then
 fi
 mkdir -p "$(dirname "$outfile")"
 
-[[ $debug_pipeline -eq 0 ]] && bg_bids_lock "$bids_dir" shared
+# Generation validation reads a sealed view and creates the evidence itself.
+if [[ $debug_pipeline -eq 0 && ( -z "${generation_id:-}" || -z "${generation_evidence:-}" ) ]]; then
+  bg_bids_lock "$bids_dir" shared
+fi
 cd "$bids_dir" || { echo "Failed to change directory to $bids_dir"; exit 1; }
 
 ####

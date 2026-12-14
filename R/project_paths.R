@@ -181,6 +181,7 @@ resolve_project_paths <- function(scfg, yaml_file = attr(scfg, "yaml_file", exac
   scfg <- map_project_config_paths(
     scfg, function(path) resolve_config_path_value(path, project_root)
   )
+  scfg <- normalize_project_scheduler_config(scfg)
 
   if (!is.null(yaml_path)) attr(scfg, "yaml_file") <- yaml_path
   class(scfg) <- unique(c("bg_project_cfg", class(scfg)))

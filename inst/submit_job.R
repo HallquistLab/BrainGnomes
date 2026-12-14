@@ -22,17 +22,19 @@ tracking <- args[intersect(names(args), c(
   "job_name", "sequence_id", "contract_directory", "stage", "stream", "sub_id", "ses_id",
   "job_role", "stdout_log", "stderr_log", "parent_job_id", "child_level"
 ))]
-tracking$scheduler_options <- args$scheduler_options
 if (!is.null(tracking$child_level)) tracking$child_level <- as.integer(tracking$child_level)
 tracking$unit_key <- BrainGnomes:::tracking_unit_key(args$stage, args$stream, args$sub_id,
                                                    args$ses_id, args$job_role, args$job_name)
-options <- args$scheduler_options
-slurm <- args$scheduler %in% c("slurm", "sbatch")
-flags <- if (slurm) c("--job-name", "--output", "--error", "--array") else c("-N", "-o", "-e", "-t")
-values <- list(args$job_name, args$stdout_log, args$stderr_log, args$array)
-for (index in seq_along(flags)) {
-  if (!is.null(values[[index]])) options <- c(options, flags[[index]], shQuote(values[[index]]))
-}
+resolved <- BrainGnomes:::resolve_child_sched_args(
+  scheduler = args$scheduler,
+  parent_sched_args = args$scheduler_options,
+  job_name = args$job_name,
+  stdout_log = args$stdout_log,
+  stderr_log = args$stderr_log,
+  array = args$array
+)
+tracking$scheduler_options <- resolved$command_string
+options <- resolved$command_string
 names <- c("pkg_dir", "R_HOME", "BG_RUNTIME_BUNDLE", "BG_RUNTIME_LIBRARY", "BG_RUNTIME_SOURCE", "BG_RUNTIME_LOADER",
            "BG_CONTAINER_TMP_ROOT", "BG_CONTAINER_TMP_MOUNT", "container_tmp_directory", "container_tmp_mount",
            "postprocess_cli", "postprocess_rscript", "postprocess_image_sched_script", "insert_tracked_job_path",

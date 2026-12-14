@@ -69,7 +69,7 @@ edit_project <- function(input = getwd()) {
       "flywheel_temp_directory", "flywheel_sync_directory", "rois_directory"
     )),
     "Compute Environment" = list(setup_fn = setup_compute_environment, prefix = "compute_environment/", fields = c(
-      "scheduler", "container_tmp_directory", "container_tmp_mount",
+      "scheduler", "scheduler_args", "container_tmp_directory", "container_tmp_mount",
       "fmriprep_container", "heudiconv_container", "bids_validator", "mriqc_container", "aroma_container", "fsl_container", "flywheel"
     )),
     "Flywheel Sync" = list(setup_fn = setup_flywheel_sync, prefix = "flywheel_sync/", fields = c(
@@ -93,7 +93,10 @@ edit_project <- function(input = getwd()) {
     ))
   )
 
-  job_targets <- c("flywheel_sync", "bids_conversion", "bids_validation", "fmriprep", "mriqc", "aroma", "postprocess", "extract_rois")
+  job_targets <- c(
+    "flywheel_sync", "bids_conversion", "bids_validation", "fmriprep", "mriqc", "aroma",
+    "postprocess", "extract_rois", names(implicit_stage_defaults())
+  )
   job_fields <- c("memgb", "nhours", "ncores", "cli_options", "sched_args")
 
   show_val <- function(val) {
@@ -208,7 +211,8 @@ edit_project <- function(input = getwd()) {
 
         if (length(selected_job_fields) == 0) next
 
-        scfg <- setup_job(scfg, job_name = job, fields = paste(job, names(selected_job_fields), sep = "/"))
+        imp_defaults <- implicit_stage_defaults()[[job]]
+        scfg <- setup_job(scfg, job_name = job, defaults = imp_defaults, fields = paste(job, names(selected_job_fields), sep = "/"))
       }
     } else {
       # Standard config section
