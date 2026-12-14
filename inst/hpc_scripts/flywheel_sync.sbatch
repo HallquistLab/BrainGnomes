@@ -43,7 +43,7 @@ start_time=$(date +%s)
 
 log_message INFO Starting flywheel_sync with mem: $mem and cpus: $SLURM_JOB_CPUS_PER_NODE
 
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
 
 run_flywheel_transfer &
 cmd_pid=$!
@@ -53,10 +53,10 @@ run_bg_and_wait "$cmd_pid" cmd_status
 log_message DEBUG "Exit status of flywheel_sync is $cmd_status"
 
 if [[ $cmd_status -eq 0 ]]; then
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED"
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED"
   log_message INFO "Finished flywheel_sync (time elapsed: $(time_elapsed))"
 else
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
   log_message ERROR "flywheel_sync failed (exit code $cmd_status)"
 fi
 exit $cmd_status

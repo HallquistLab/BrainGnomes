@@ -21,8 +21,9 @@ save_submission_preflight <- function(scfg, run_id, report) {
 #' @noRd
 print_submission_preflight <- function(report) {
   if (nrow(report$repairs)) {
-    cli::cli_alert_info("Automatically repaired {nrow(report$repairs)} stale job record{?s} using confirmed scheduler failures/cancellations.")
-    print(utils::head(report$repairs[, c("job_id", "status", "scheduler_status"), drop = FALSE], 20L), row.names = FALSE)
+    cli::cli_alert_info("Automatically repaired {nrow(report$repairs)} stale job record{?s}.")
+    columns <- intersect(c("job_id", "status", "scheduler_status", "action"), names(report$repairs))
+    print(utils::head(report$repairs[, columns, drop = FALSE], 20L), row.names = FALSE)
   }
   if (isTRUE(report$scope_deferred)) {
     cli::cli_alert_info("Subject/session checks are deferred until Flywheel sync finishes. The controller will check the discovered scope before submitting subject jobs.")

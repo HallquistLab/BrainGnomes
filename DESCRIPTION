@@ -11,11 +11,12 @@ Description: Configures, submits, and monitors reproducible functional magnetic
     a cluster. Full pipeline execution requires a supported scheduler and
     stage-specific external software; template-dependent operations may also
     use Python and TemplateFlow.
-SystemRequirements: Full scheduled workflows: SLURM or TORQUE/PBS, Bash, md5sum,
+SystemRequirements: Full scheduled workflows: SLURM or TORQUE/PBS, Bash, md5sum, flock,
     Singularity (or Apptainer providing a Singularity-compatible command), and
-    stage-specific container images. Optional stages may additionally require
-    the Flywheel CLI, a BIDS validator, a HeuDiConv heuristic, a FreeSurfer
-    license, and Python 3 with nibabel, nilearn, and templateflow. Optional QC
+    stage-specific container images. Cohort BIDS publication requires Python >= 3.9.
+    Optional stages may additionally require the Flywheel CLI, a BIDS validator,
+    a HeuDiConv heuristic, a FreeSurfer license, and Python 3 with nibabel,
+    nilearn, and templateflow. Optional QC
     dashboards require Quarto (>= 1.4).
 License: GPL-3
 BugReports: https://github.com/HallquistLab/BrainGnomes/issues
@@ -61,4 +62,4 @@ Config/testthat/edition: 3
 LinkingTo: Rcpp, RNifti, RcppArmadillo
 URL: https://hallquistlab.github.io/BrainGnomes/
 VignetteBuilder: knitr
-Config/roxygen2/version: 8.0.0
+Config/roxygen2/version: 8.1.1

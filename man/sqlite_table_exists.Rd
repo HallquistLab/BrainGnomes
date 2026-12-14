@@ -4,12 +4,14 @@
 \alias{sqlite_table_exists}
 \title{helper function to check if a table exists in a SQLite database}
 \usage{
-sqlite_table_exists(sqlite_db, table_name)
+sqlite_table_exists(sqlite_db, table_name, busy_timeout = 10)
 }
 \arguments{
 \item{sqlite_db}{Path to SQLite database file}
 
 \item{table_name}{Name of the table to check for}
+
+\item{busy_timeout}{Maximum SQLite lock wait in seconds.}
 }
 \value{
 Logical indicating whether the table exists

@@ -89,7 +89,7 @@ if [[ ${#files[@]} -eq 0 ]]; then
   exit 0
 fi
 
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
 
 n_files=${#files[@]}
 last_idx=$((n_files - 1))
@@ -163,6 +163,6 @@ else
 fi
 
 # Parent job is done — sentinel handles completion/failure bookkeeping
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED"
+bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED"
 log_message INFO "Postprocess parent job completed for subject $sub_id $ses_str. Array ($array_jid) and sentinel (${sentinel_jid:-unknown}) are running."
 exit 0

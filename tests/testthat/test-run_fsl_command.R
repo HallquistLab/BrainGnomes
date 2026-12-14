@@ -7,8 +7,7 @@ test_that("run_fsl_command errors when FSLDIR cannot be resolved", {
 
   local_mocked_bindings(
     system2 = function(...) character(0),
-    .package = "base",
-    .env = baseenv()
+    .package = "base"
   )
 
   expect_error(
@@ -58,8 +57,7 @@ test_that("run_fsl_command falls back to feat path when FSLDIR is unset", {
       }
       character(0)
     },
-    .package = "base",
-    .env = baseenv()
+    .package = "base"
   )
 
   rc <- run_fsl_command(
@@ -101,8 +99,7 @@ test_that("run_fsl_command accepts singularity FSLDIR that is host-invisible", {
       }
       character(0)
     },
-    .package = "base",
-    .env = baseenv()
+    .package = "base"
   )
 
   rc <- run_fsl_command(

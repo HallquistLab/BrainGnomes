@@ -47,6 +47,9 @@ build_project_preview <- function(scfg, execution, jobs) {
     input_root <- switch(stage,
       flywheel_sync = scfg$flywheel_sync$source_url,
       bids_conversion = roots$dicom_directory,
+      bids_publication = roots$bids_directory,
+      bids_validation = roots$bids_directory,
+      bids_release = roots$bids_directory,
       mriqc = roots$bids_directory, fmriprep = roots$bids_directory,
       aroma = roots$fmriprep_directory, postprocess = roots$fmriprep_directory,
       extract_rois = roots$postproc_directory, NULL
@@ -54,6 +57,9 @@ build_project_preview <- function(scfg, execution, jobs) {
     output_root <- switch(stage,
       flywheel_sync = roots$flywheel_sync_directory,
       bids_conversion = roots$bids_directory,
+      bids_publication = roots$bids_directory,
+      bids_validation = roots$log_directory,
+      bids_release = roots$log_directory,
       mriqc = roots$mriqc_directory,
       fmriprep = roots$fmriprep_directory, aroma = roots$fmriprep_directory,
       postprocess = roots$postproc_directory, extract_rois = roots$rois_directory,
@@ -91,6 +97,17 @@ build_project_preview <- function(scfg, execution, jobs) {
         if (completed && !execution$force) "Completion marker exists and force is FALSE." else
         if (execution$force) "Force is TRUE; existing completion markers will not skip this unit." else
           "No completion marker; subject to input and preflight checks at submission."
+      if (stage == "bids_conversion" && !deferred && isTRUE(scfg$bids_conversion$cohort_publication)) {
+        if (is.na(input) || !nzchar(input)) {
+          action <- "would_skip"
+          reason <- "Existing BIDS input participates in publication without a raw conversion."
+        } else if (!execution$force) {
+          evidence <- is_step_complete(scfg, sub_id, ses_id, "bids_conversion")
+          action <- if (evidence$complete) "would_skip" else "would_submit"
+          reason <- if (evidence$complete) "Published BIDS input is available." else
+            "No matching published conversion was confirmed."
+        }
+      }
       work[nrow(work) + 1L, ] <- list(
         stage, stream, sub_id, ses_id, action, reason, input,
         directory(output_root), log_directory, marker, job$depends_on,

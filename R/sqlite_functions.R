@@ -6,8 +6,6 @@
 #' @return An SQLite connection owned by the caller, which must disconnect it.
 #' @noRd
 tracking_db_connect <- function(sqlite_db, read_only = TRUE, busy_timeout = 10) {
-  # Also embedded in the minimal worker bootstrap, which needs only DBI and
-  # RSQLite even if the full BrainGnomes namespace cannot be loaded.
   stopifnot(is.character(sqlite_db), length(sqlite_db) == 1L, !is.na(sqlite_db),
     nzchar(sqlite_db), is.logical(read_only), length(read_only) == 1L, !is.na(read_only),
     is.numeric(busy_timeout), length(busy_timeout) == 1L, is.finite(busy_timeout),
@@ -280,10 +278,11 @@ get_sequence_ids <- function(db) {
 #'
 #' @param sqlite_db Path to SQLite database file
 #' @param table_name Name of the table to check for
+#' @param busy_timeout Maximum SQLite lock wait in seconds.
 #'
 #' @return Logical indicating whether the table exists
 #' @keywords internal
-sqlite_table_exists <- function(sqlite_db, table_name) {
+sqlite_table_exists <- function(sqlite_db, table_name, busy_timeout = 10) {
   # Check if database file exists
   if (!file.exists(sqlite_db)) {
     return(FALSE)
@@ -292,7 +291,7 @@ sqlite_table_exists <- function(sqlite_db, table_name) {
   # Connect to database
   con <- DBI::dbConnect(RSQLite::SQLite(), sqlite_db, synchronous = NULL)
   on.exit(DBI::dbDisconnect(con), add = TRUE)
-  RSQLite::sqliteSetBusyHandler(con, 10000L)
+  RSQLite::sqliteSetBusyHandler(con, as.integer(busy_timeout * 1000))
   
   # Check if table exists
   exists <- DBI::dbExistsTable(con, table_name)

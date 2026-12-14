@@ -350,7 +350,7 @@ test_that("ROI extraction batch scripts write successful completion markers", {
     contents <- paste(readLines(script, warn = FALSE), collapse = "\n")
     expect_true(
       grepl(
-        'date +"%Y-%m-%d %H:%M:%S" > "$complete_file"',
+        'bg_complete_marker "$complete_file" "$out_dir"',
         contents,
         fixed = TRUE
       ),

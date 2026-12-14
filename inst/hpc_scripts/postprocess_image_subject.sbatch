@@ -105,9 +105,9 @@ start_time=$(date +%s)
 log_message INFO Starting postprocessing for image $input_file in $out_dir with mem: $mem
 
 if [[ $is_array_task -eq 0 ]]; then
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
 elif [[ "$task_idx" == "0" ]]; then
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$task_array_job_id" --sqlite_db "$sqlite_db" --status "STARTED"
+  bg_report_status --job_id "$task_array_job_id" --sqlite_db "$sqlite_db" --status "STARTED"
 fi
 
 rel $rel_flag $log_flag "${R_HOME}/bin/Rscript" --vanilla "$postprocess_rscript" --input="$input_file" $postprocess_cli &
@@ -117,13 +117,13 @@ run_bg_and_wait "$cmd_pid" cmd_status
 if [[ $cmd_status -eq 0 ]]; then
   write_task_status "COMPLETED" "$cmd_status"
   if [[ $is_array_task -eq 0 ]]; then
-    "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
+    bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
   fi
   log_message INFO Finished postprocessing for image $input_file "(time elapsed: $(time_elapsed))"
 else
   write_task_status "FAILED" "$cmd_status"
   if [[ $is_array_task -eq 0 ]]; then
-    "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED"
+    bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED"
   fi
   log_message ERROR "Postprocessing failed for image $input_file (exit code $cmd_status)"
 fi

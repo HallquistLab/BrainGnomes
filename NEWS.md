@@ -1,5 +1,24 @@
 # BrainGnomes (development version)
 
+* Workers update SQLite directly with a 250 ms lock timeout and randomized
+  exponential backoff for up to 40 seconds per update. Signal handlers cap
+  retries at five seconds. Inspection shows committed records and warns about
+  pending emergency JSON files. Reconciliation removes files after commit.
+  Drain earlier development builds and reconcile their pending receipts with
+  the original version before upgrading.
+* Scheduler repairs and postprocessing sentinels check execution identity so
+  delayed reports cannot finalize a newer restart. Staged BIDS conversions
+  require an exact publication marker before the pipeline can reuse them.
+  Dry runs use the same check, and status reports include the publication time.
+  Replaying an older failed execution alongside its successful restart no
+  longer blocks dependent jobs.
+* Set `bids_conversion.cohort_publication: true` for private HeuDiConv staging,
+  journaled publication and a single validation gate for mixed cohort runs.
+  The publisher merges participant and session tables by ID, preserves
+  unrelated HeuDiConv caches, and records excluded participants in the
+  run's publication report. Cohort publication requires POSIX locking and
+  Python 3.9 or later.
+
 * Download DICOMs with the new Flywheel CLI (`flyw export run`) on Slurm and
   PBS. Projects configured with legacy `fw`, including 23.0.0, continue to
   use `fw sync`.

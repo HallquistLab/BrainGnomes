@@ -46,7 +46,8 @@ if [[ "$outfile" != /* ]]; then
 fi
 mkdir -p "$(dirname "$outfile")"
 
-cd $bids_dir || { echo "Failed to change directory to $bids_dir"; exit 1; }
+[[ $debug_pipeline -eq 0 ]] && bg_bids_lock "$bids_dir" shared
+cd "$bids_dir" || { echo "Failed to change directory to $bids_dir"; exit 1; }
 
 ####
 #run bids-validator
@@ -56,19 +57,27 @@ log_flag=""
 
 log_message INFO Starting bids validation for dataset in $bids_dir
 
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
 
-rel $rel_flag $log_flag ${bids_validator} ${bids_dir} --outfile ${outfile} &
+rel $rel_flag $log_flag "$bids_validator" "$bids_dir" --outfile "$outfile" &
 cmd_pid=$!
 run_bg_and_wait "$cmd_pid" success
 
 if [[ $success -eq 0 ]]; then
-  cleanup_fail_marker "${bids_dir}/.bids_validation_complete"
-  [[ $debug_pipeline -eq 0 ]] && date +"%Y-%m-%d %H:%M:%S" > ${bids_dir}/.bids_validation_complete
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED"
+  if [[ $debug_pipeline -eq 1 ]]; then
+    log_message INFO "Debug mode: skipping validation evidence"
+  elif [[ -n "${generation_evidence:-}" ]]; then
+    temp=$(mktemp "${generation_evidence}.XXXXXXXX")
+    printf '%s\n' "$generation_id" > "$temp"
+    mv -- "$temp" "$generation_evidence"
+  else
+    cleanup_fail_marker "${bids_dir}/.bids_validation_complete"
+    date +"%Y-%m-%d %H:%M:%S" > "${bids_dir}/.bids_validation_complete"
+  fi
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED"
   log_message INFO Finished bids validation for dataset
 else
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
   log_message ERROR "Bids validation failed for dataset"
 fi
 exit $success

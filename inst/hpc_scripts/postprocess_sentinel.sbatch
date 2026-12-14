@@ -61,7 +61,7 @@ cleanup_postprocess_sidecars() {
   log_message DEBUG "Cleaned up postprocess array handoff artifacts for stream $stream_name"
 }
 
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
 
 # Read array metadata written by the parent shell script
 sentinel_meta_file="${out_dir}/.postprocess_${stream_name}_sentinel_meta.env"
@@ -69,8 +69,8 @@ sentinel_meta_file="${out_dir}/.postprocess_${stream_name}_sentinel_meta.env"
 if [[ ! -f "$sentinel_meta_file" ]]; then
   # Parent crashed before writing metadata — no array was submitted
   log_message ERROR "No sentinel metadata found at $sentinel_meta_file. Parent job $parent_job_id likely failed before submitting the array."
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$parent_job_id" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED"
+  bg_report_status --job_id "$parent_job_id" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED"
   cleanup_postprocess_sidecars
   exit 1
 fi
@@ -209,16 +209,16 @@ succeeded=$((n_tasks - failed_count))
 
 if [[ $failed -eq 0 ]]; then
   cleanup_fail_marker "$complete_file"
-  date +"%Y-%m-%d %H:%M:%S" > "$complete_file"
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$parent_job_id" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$array_job_id" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED"
+  bg_complete_marker "$complete_file" "$out_dir"
+  bg_report_status --job_id "$parent_job_id" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
+  bg_report_status --job_id "$array_job_id" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED"
   cleanup_postprocess_sidecars
   log_message INFO "Postprocessing completed for subject $sub_id $ses_str ($succeeded/$n_tasks tasks succeeded)."
 else
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$parent_job_id" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$array_job_id" --sqlite_db "$sqlite_db" --status "FAILED"
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED"
+  bg_report_status --job_id "$parent_job_id" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
+  bg_report_status --job_id "$array_job_id" --sqlite_db "$sqlite_db" --status "FAILED"
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED"
   log_message ERROR "Postprocessing failed for subject $sub_id $ses_str ($failed_count/$n_tasks tasks failed)."
   if [[ $failed_count -gt 0 ]]; then
     log_message ERROR "Failed array task IDs: ${failed_ids[*]}"

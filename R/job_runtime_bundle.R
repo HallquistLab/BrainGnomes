@@ -13,7 +13,7 @@ job_runtime_package_files <- function(package_path, source) {
     files <- c(files, paste0("src/", list.files(file.path(package_path, "src"),
                                                pattern = "[.](so|dll|dylib)$", full.names = FALSE)))
   } else {
-    files <- c(files, list.files(package_path, pattern = "([.](R|py)$|^shell_functions$)", full.names = FALSE))
+    files <- c(files, list.files(package_path, pattern = "([.](R|py|sh)$|^shell_functions$)", full.names = FALSE))
   }
   files <- unique(files[file.exists(file.path(package_path, files))])
   files[!dir.exists(file.path(package_path, files))]
@@ -78,7 +78,7 @@ prepare_job_runtime_bundle <- function(contract, env_variables) {
     helper_root <- configured_helpers
   }
   helpers <- list.files(helper_root, recursive = TRUE, full.names = FALSE)
-  helpers <- helpers[helpers == "extdata/flywheel_dicom.yaml" | grepl("([.](R|py|sbatch|pbs)$|(^|/)shell_functions$)", helpers)]
+  helpers <- helpers[helpers == "extdata/flywheel_dicom.yaml" | grepl("([.](R|py|sh|sbatch|pbs)$|(^|/)shell_functions$)", helpers)]
   originals <- c(file.path(package_path, files), file.path(helper_root, helpers))
   fingerprints <- unname(tools::md5sum(originals))
   # Read/execute permissions affect safe reuse; write bits are deliberately
@@ -105,13 +105,7 @@ prepare_job_runtime_bundle <- function(contract, env_variables) {
     stop("Runtime copy does not match its source fingerprints.", call. = FALSE)
   }
   copy_job_runtime_files(if (source) file.path(package_path, "inst") else package_path,
-                         staging, c("worker_bootstrap.R", "worker_runtime_load.R"))
-  core_functions <- c("tracking_db_connect", "job_submission_connect", "job_submission_transaction",
-    "bind_job_submission", "record_job_bootstrap_failure")
-  core <- unlist(lapply(core_functions, function(name) {
-    c(paste0(name, " <- ", paste(deparse(get(name, envir = asNamespace("BrainGnomes"))), collapse = "\n")), "")
-  }), use.names = FALSE)
-  writeLines(core, file.path(staging, "tracking-runtime.R"))
+                         staging, c("worker_bootstrap.R", "worker_runtime_load.R", "worker_fallback.sh"))
   # Package entrypoints need the pinned namespace even under --vanilla. Source
   # builds are supported for development without consulting mutable checkout R.
   entrypoints <- helpers[grepl("[.]R$", helpers)]
@@ -229,13 +223,19 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
   leading_lines <- if (length(first_command)) head(original_lines, first_command[[1L]] - 1L) else original_lines
   header <- leading_lines[grepl("^#(SBATCH|PBS)([[:space:]]|$)", leading_lines)]
   wrapper <- file.path(execution_dir, "worker.sh")
-  receipts <- file.path(contract$directory, "bootstrap")
-  dir.create(receipts)
+  sqlite_path <- if (!"sqlite_db" %in% names(env_variables) || is.na(env_variables[["sqlite_db"]])) "" else env_variables[["sqlite_db"]]
+  fallback_dir <- if (nzchar(sqlite_path)) worker_fallback_dir(sqlite_path) else file.path(contract$directory, "fallback")
+  header_json <- jsonlite::toJSON(list(schema_version = "brain-gnomes-worker-status-v1",
+    contract_id = contract$contract_id, stage = value_or_default(contract$stage, "-"),
+    unit_key = value_or_default(contract$unit_key, "-")), auto_unbox = TRUE)
   setup <- c(
+    paste0("bg_fallback_header=", shQuote(sub("}$", "", header_json))),
     paste0("BG_ATTEMPT_ID=", shQuote(contract$contract_id)),
+    paste0("export BG_EVENT_STAGE=", shQuote(utils::URLencode(value_or_default(contract$stage, "-")))),
+    paste0("export BG_EVENT_UNIT=", shQuote(utils::URLencode(value_or_default(contract$unit_key, "-")))),
     paste0("BG_JOB_MANIFEST=", shQuote(contract$manifest_path)),
     paste0("BG_CONTRACT_DIRECTORY=", shQuote(dirname(contract$directory))),
-    paste0("sqlite_db=", shQuote(if (!"sqlite_db" %in% names(env_variables)) "" else env_variables[["sqlite_db"]])),
+    paste0("sqlite_db=", shQuote(sqlite_path)),
     paste0("BG_RUNTIME_BUNDLE=", shQuote(runtime$directory)),
     paste0("BG_RUNTIME_LIBRARY=", shQuote(runtime$library)),
     paste0("BG_RUNTIME_SOURCE=", shQuote(if (is.null(runtime$source)) "" else runtime$source)),
@@ -250,7 +250,7 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     }, character(1))
   )
   bridge <- file.path(runtime$directory, "worker_bootstrap.R")
-  core <- file.path(runtime$directory, "tracking-runtime.R")
+
   rscript <- file.path(R.home("bin"), "Rscript")
   checksum_file <- file.path(runtime$directory, "checksums.md5")
   expected_checksums <- unname(tools::md5sum(checksum_file))
@@ -274,28 +274,59 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     sh = 'bg_task_id=allocation'
   )
   lines <- c("#!/bin/bash", header, setup,
+    # The submitting shell may export an R_HOME mount absent on compute nodes.
+    # Use the bootstrap executable for helpers unless explicitly overridden.
+    paste0('if [[ -z "$RSCRIPT_BIN" ]]; then export RSCRIPT_BIN=', shQuote(rscript), '; fi'),
     job_id_line,
     'BG_WORKER_JOB_ID="$bg_job_id"; export BG_WORKER_JOB_ID',
     task_id_line,
     'case "$bg_task_id" in *[!0-9a-zA-Z_-]*) bg_task_id=unknown;; esac',
-    paste0("bg_receipt=", shQuote(paste0(receipts, "/failure-")), '"${bg_task_id}.tsv"'),
-    'bg_phase=bootstrap', 'bg_child=',
-    # The failure receipt uses fixed, non-executable fields and shell builtins.
-    # It is emitted before any R-based best-effort update, even if R is broken.
-    'bg_bootstrap_exit() {', '  bg_code=$?', '  trap - EXIT',
-    '  if [ "$bg_phase" = bootstrap ] && [ "$bg_code" -ne 0 ]; then',
-    '    bg_temp="${bg_receipt}.tmp.$$"',
-    '    if printf "brain-gnomes-bootstrap-v1\\t%s\\t%s\\t%s\\t%s\\n" "$BG_ATTEMPT_ID" "$bg_job_id" "$bg_task_id" "$bg_code" > "$bg_temp"; then',
-    '      mv -- "$bg_temp" "$bg_receipt" || printf "Cannot publish bootstrap receipt\\n" >&2',
-    '    fi', '    bg_array=allocation',
-    '    [ "$bg_task_id" = allocation ] || bg_array=array',
-    paste0("    [ -z \"${sqlite_db:-}\" ] || ", shQuote(rscript), " ", shQuote(bridge), " ", shQuote(core),
-           ' fail "$sqlite_db" "$BG_ATTEMPT_ID" "$bg_job_id" "$bg_code" "$bg_receipt" "$bg_array" || :'),
-    '  fi', '  exit "$bg_code"', '}', 'trap bg_bootstrap_exit EXIT',
-    'bg_signal() { [ -z "$bg_child" ] || kill -"$1" "$bg_child" 2>/dev/null || :; exit "$2"; }',
+    paste0("export BG_FALLBACK_DIR=", shQuote(fallback_dir)),
+    'export BG_TASK_ID="$bg_task_id"',
+    'export BG_RESTART=0',
+    if (scheduler == "sbatch") 'BG_RESTART="${SLURM_RESTART_COUNT:-0}"',
+    if (scheduler == "qsub") c(
+      # PBS/TORQUE lacks a standard restart counter; claim a monotonic per-task
+      # sequence slot beside the contract so requeues survive cross-node clock skew.
+      'bg_sequence_dir="${BG_JOB_MANIFEST%/*}"',
+      'if [ -w "$bg_sequence_dir" ]; then',
+      '  bg_seq=0',
+      '  while ! (set -C; : > "$bg_sequence_dir/.seq-${bg_task_id}-${bg_seq}") 2>/dev/null; do',
+      '    [ -e "$bg_sequence_dir/.seq-${bg_task_id}-${bg_seq}" ] || break',
+      '    bg_seq=$((bg_seq + 1))',
+      '    [ "$bg_seq" -lt 1000 ] || break',
+      '  done',
+      '  BG_RESTART="$bg_seq"',
+      'fi'
+    ),
+    'export BG_EXECUTION="$(date -u +%s%N)-${BG_RESTART}-$$-${RANDOM}"',
+    # Embed the emergency fallback reporter so even a damaged runtime can report bootstrap failure.
+    readLines(file.path(runtime$directory, "worker_fallback.sh"), warn = FALSE),
+    'bg_phase=BOOTSTRAP', 'bg_child=', 'bg_signal_name=-',
+    'bg_exit() {',
+    '  bg_code=$?; trap - EXIT',
+    '  if [[ "$bg_phase" == BOOTSTRAP ]]; then',
+    '    bg_fallback_event BOOTSTRAP "$bg_code"',
+    '  elif [[ -n "$sqlite_db" && "$BG_TASK_ID" == "allocation" ]]; then',
+    paste('   ', shQuote(rscript), '--vanilla', shQuote(bridge),
+          '"$bg_code" "$bg_signal_name" || bg_fallback_event EXIT "$bg_code"'),
+    '  fi',
+    '  exit "$bg_code"',
+    '}',
+    'trap bg_exit EXIT',
+    'bg_signal() {',
+    '  bg_signal_name=$1',
+    '  if [ -n "$bg_child" ]; then',
+    '    kill -"$1" "$bg_child" 2>/dev/null || :',
+    '    bg_wait=0',
+    '    while kill -0 "$bg_child" 2>/dev/null && [ "$bg_wait" -lt 30 ]; do',
+    '      sleep 0.1 2>/dev/null || sleep 1',
+    '      bg_wait=$((bg_wait + 1))',
+    '    done',
+    '  fi',
+    '  exit "$2"',
+    '}',
     "trap 'bg_signal TERM 143' TERM", "trap 'bg_signal INT 130' INT", "trap 'bg_signal HUP 129' HUP",
-    paste0('[ -z "${sqlite_db:-}" ] || ', shQuote(rscript), " ", shQuote(bridge), " ", shQuote(core),
-           ' bind "$sqlite_db" "$BG_ATTEMPT_ID" "$bg_job_id" || exit $?'),
     paste0('[ "$(md5sum ', shQuote(checksum_file), ' | cut -d " " -f 1)" = ',
            shQuote(expected_checksums), ' ] || exit 1'),
     paste0("(cd ", shQuote(runtime$directory), " && md5sum -c checksums.md5 >/dev/null) || exit 1"),
@@ -303,14 +334,15 @@ prepare_job_execution <- function(contract, script, scheduler, env_variables) {
     paste0('[ "$(md5sum ', shQuote(execution_checksums), ' | cut -d " " -f 1)" = ',
            shQuote(expected_execution), ' ] || exit 1'),
     paste0("(cd ", shQuote(execution_dir), " && md5sum -c checksums.md5 >/dev/null) || exit 1"),
-    paste0(shQuote(rscript), " --vanilla -e ",
-           shQuote('source(Sys.getenv("BG_RUNTIME_LOADER")); loadNamespace("BrainGnomes")'), " || exit $?"),
-    'bg_phase=payload', paste(interpreter, shQuote(payload), '&'), 'bg_child=$!',
+    # Wait on a background bootstrap so TERM can interrupt a contended STARTED write.
+    paste(shQuote(rscript), "--vanilla", shQuote(bridge), "&"), 'bg_child=$!',
+    'wait "$bg_child" || exit $?', 'bg_child=',
+    'bg_phase=EXIT', paste(interpreter, shQuote(payload), '&'), 'bg_child=$!',
     'wait "$bg_child"', 'exit $?')
   writeLines(lines, wrapper)
   seal_job_runtime_files(file.path(execution_dir, c(execution_files, "checksums.md5")))
   wrapper_mode <- bitwOr(as.integer(file.info(payload)$mode), as.integer(as.octmode("0100")))
   Sys.chmod(wrapper, as.octmode(wrapper_mode))
   list(script = wrapper, environment = env_variables, runtime = runtime,
-       payload = payload, bootstrap_receipts = receipts)
+       payload = payload, fallback_dir = fallback_dir)
 }

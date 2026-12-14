@@ -139,7 +139,8 @@ derivative_provenance_context <- function() {
   manifest_file <- Sys.getenv("BG_JOB_MANIFEST", unset = "")
   manifest <- derivative_provenance_read_json(manifest_file)
   receipt_file <- if (nzchar(manifest_file)) {
-    file.path(dirname(manifest_file), "runtime-receipt.json")
+    name <- if (nzchar(Sys.getenv("BG_EXECUTION"))) paste0("runtime-", Sys.getenv("BG_EXECUTION"), ".json") else "runtime-receipt.json"
+    file.path(dirname(manifest_file), name)
   } else ""
   receipt <- derivative_provenance_read_json(receipt_file)
   run_file <- if (nzchar(manifest_file)) {

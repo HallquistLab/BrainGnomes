@@ -30,6 +30,7 @@ ncores=$SLURM_NTASKS
 [ -z "$loc_bids_root" ] && echo "loc_bids_root not set. Exiting." && exit 1
 [ ! -d "$loc_bids_root" ] && echo "loc_bids_root $loc_bids_root not found. Exiting" && exit 1
 [ ! -r "$loc_bids_root" ] && echo "loc_bids_root $loc_bids_root not readable. Exiting" && exit 1
+loc_bids_root=$(CDPATH= cd -P -- "$loc_bids_root" && pwd -P)
 [ -z "$templateflow_home" ] && echo "templateflow_home not set. Exiting." && exit 1
 if [ ! -d "$templateflow_home" ]; then
   log_message WARN templateflow_home directory $templateflow_home does not exist. Creating it inside fmriprep_subject.sbatch script.
@@ -70,20 +71,22 @@ else
   ses_str=""
 fi
 mkdir -p "$out_dir"
-cd $out_dir || { echo "Failed to change directory to $out_dir"; exit 1; }
+cd "$out_dir" || { echo "Failed to change directory to $out_dir"; exit 1; }
 
 ####
 log_flag=""
 [[ -n "$log_file" ]] && log_flag="-l $log_file" # if log_file is set, pass it to rel
 
 # ensure that all paths to singularity are absolute paths
-vars=(loc_bids_root loc_scratch loc_mrproc_root templateflow_home fs_dir)
+vars=(loc_scratch loc_mrproc_root templateflow_home fs_dir)
 
 # Convert each to absolute path using abspath
 for var in "${vars[@]}"; do
   abs=$(abspath "${!var}")
   eval "$var=\"\$abs\""
 done
+
+bg_bids_reader "$loc_bids_root"
 
 mem=$((SLURM_MEM_PER_NODE / 1024))GB
 start_time=$(date +%s)
@@ -94,14 +97,14 @@ log_message INFO Starting fmriprep for subject $sub_id $ses_str in $out_dir with
 rel $rel_flag $log_flag export APPTAINERENV_TEMPLATEFLOW_HOME="$templateflow_home" # set the environment variable for templateflow in the singularity container
 rel $rel_flag $log_flag export APPTAINERENV_FS_LICENSE="$fs_license_file" # set the environment variable for freesurfer license in the singularity container
 
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "STARTED"
 
 # to trap sigterm, we need to background the main compute and then wait (during which time signals are received)
 # disable ERR trap in the subshell so fmriprep's non-zero exit (even on success) does not write a fail file
 (
   set +eE
   trap - ERR
-  rel $rel_flag $log_flag singularity run --cleanenv --containall --net --network none -B "$loc_bids_root" -B "$loc_scratch" \
+  rel $rel_flag $log_flag singularity run --cleanenv --containall --net --network none -B "$bg_bids_bind" -B "$loc_scratch" \
     -B "$loc_mrproc_root" -B "$templateflow_home" -B "$fs_dir" "$fmriprep_container" \
     "$loc_bids_root" "$loc_mrproc_root/" participant \
     $cli_options # all options setup by submit_fmriprep()
@@ -119,14 +122,14 @@ log_message DEBUG "Exit status of fmriprep is $cmd_status, success is $success"
 
 if [[ $success -eq 0 ]]; then
   cleanup_fail_marker "$complete_file"
-  [[ $debug_pipeline -eq 0 ]] && date +"%Y-%m-%d %H:%M:%S" > "$complete_file"
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
+  [[ $debug_pipeline -eq 0 ]] && bg_complete_marker "$complete_file" "$out_dir"
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
   log_message INFO "Finished fmriprep for subject $sub_id $ses_str (time elapsed: $(time_elapsed))"
 else
   fail_file="${complete_file%_complete}_fail"
   archive_file "$fail_file"
   [[ $debug_pipeline -eq 0 ]] && date +"%Y-%m-%d %H:%M:%S" > "$fail_file"
-  "${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
+  bg_report_status --job_id "$SLURM_JOB_ID" --sqlite_db "$sqlite_db" --status "FAILED" --cascade
   log_message ERROR "fmriprep failed for subject $sub_id $ses_str (exit status $cmd_status; success flag $success)"
 fi
 exit $success

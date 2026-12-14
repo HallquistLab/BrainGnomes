@@ -31,7 +31,7 @@ if [ -n "$R_HOME" ] && [ -x "$R_HOME/bin/Rscript" ]; then
   RSCRIPT_BIN="$R_HOME/bin/Rscript"
 fi
 
-"$RSCRIPT_BIN" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTED"
 
 "$RSCRIPT_BIN" --vanilla -e '
   if (nzchar(Sys.getenv("BG_RUNTIME_LOADER"))) source(Sys.getenv("BG_RUNTIME_LOADER"));
@@ -45,7 +45,7 @@ fi
   )
 '
 
-"$RSCRIPT_BIN" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED"
+bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED"
 
 log_message INFO "Finished submit_subjects controller"
 exit 0

@@ -32,9 +32,9 @@ manifest and can be found as one tracked submission.}
 The job id returned by the scheduler.
 }
 \description{
-BIDS validation is configured with the project but submitted separately
-through this function. It is not a \code{run_project()} stage and can be
-invoked whenever validation of the project BIDS directory is desired.
+Submit validation independently for the configured BIDS dataset. A mixed run
+with cohort publication enabled also uses this function to validate its
+published dataset snapshot before releasing downstream work.
 }
 \examples{
 \dontrun{

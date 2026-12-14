@@ -70,7 +70,7 @@ export out_dir
 log_flag=""
 [[ -n "$log_file" ]] && log_flag="-l $log_file" # if log_file is set, pass it to rel
 
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTED"
+bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "STARTED"
 
 ### Pass forward only scheduler args that don't conflict with child arguments
 sanitize_sched_args() {
@@ -201,6 +201,6 @@ else
 fi
 
 # Parent job is done — sentinel handles completion/failure bookkeeping
-"${R_HOME}/bin/Rscript" "$upd_job_status_path" --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED"
+bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED"
 log_message INFO "Postprocess parent job completed for subject $sub_id $ses_str. Array ($array_jid) and sentinel (${sentinel_jid:-unknown}) are running."
 exit 0

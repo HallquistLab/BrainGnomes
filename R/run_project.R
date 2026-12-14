@@ -635,6 +635,11 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
     return(invisible(msg_df))
   }
 
+  if (isTRUE(steps["bids_conversion"]) && isTRUE(scfg$bids_conversion$cohort_publication)) {
+    return(submit_bids_generation(scfg, subject_dirs, steps, sequence_id, parent_ids,
+      postprocess_streams, extract_streams, permission_check_cache))
+  }
+
   # split data.frame by subject (some steps are subject-level, some are session-level)
   subject_dirs <- split(subject_dirs, subject_dirs$sub_id)
   if (is.null(permission_check_cache)) permission_check_cache <- new.env(parent = emptyenv())
@@ -660,7 +665,7 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
     if (!is.null(work_units)) {
       units <- work_units[!is.na(work_units$sub_id) &
         work_units$sub_id == subject_dirs[[ss]]$sub_id[[1L]], , drop = FALSE]
-      subject_steps[] <- names(subject_steps) %in% units$stage
+      subject_steps[] <- steps & names(subject_steps) %in% units$stage
       subject_postprocess <- unique(units$stream[units$stage == "postprocess"])
       subject_extract <- unique(units$stream[units$stage == "extract_rois"])
     }

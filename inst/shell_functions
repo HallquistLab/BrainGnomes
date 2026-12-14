@@ -185,7 +185,7 @@ mark_failed_in_tracking_db() {
   local had_errtrace=0
   local upd_status=0
 
-  [[ -n "$R_HOME" ]] && rscript_bin="${R_HOME}/bin/Rscript"
+  rscript_bin="${RSCRIPT_BIN:-${R_HOME:+${R_HOME}/bin/Rscript}}"
 
   if [[ -z "$resolved_job_id" || -z "$upd_job_status_path" || -z "$sqlite_db" || -z "$rscript_bin" ]]; then
     log_message WARN "Skipping SQLite FAILED update for ${step} (${reason}): missing job metadata."
@@ -255,7 +255,8 @@ function trap_job_failure() {
   log_message ERROR "  Job ID     : $job_id"
   log_message ERROR "  Job Name   : $job_name"
   log_message ERROR "  Working Dir: $(pwd)"
-  mark_failed_in_tracking_db "$step" "signal:${signal}" "$resolved_job_id"
+  # Apply the same short retry budget to the child and the wrapper on TERM.
+  BG_REPORT_SIGNAL="$signal" mark_failed_in_tracking_db "$step" "signal:${signal}" "$resolved_job_id"
 
   exit 1
 }
@@ -537,4 +538,101 @@ rm_cli_fields() {
       print ""
     }
   '
+}
+
+# Use the sealed reporting helper for tracked workers and keep legacy strict semantics.
+bg_report_status() {
+  local rscript_bin="${RSCRIPT_BIN:-${R_HOME:+${R_HOME}/bin/Rscript}}"
+  rscript_bin="${rscript_bin:-Rscript}"
+  if [[ -n "${BG_ATTEMPT_ID:-${BG_FALLBACK_DIR:-}}" ]]; then
+    local arg prev="" req_job_id="" req_status=""
+    for arg in "$@"; do
+      case "$prev" in
+        --job_id) req_job_id="$arg" ;;
+        --status) req_status="$arg" ;;
+      esac
+      case "$arg" in
+        --job_id=*) req_job_id="${arg#*=}" ;;
+        --status=*) req_status="${arg#*=}" ;;
+      esac
+      prev="$arg"
+    done
+    # The enclosing bootstrap has already persisted the start of this execution.
+    case "$req_status" in
+      [Ss][Tt][Aa][Rr][Tt][Ee][Dd])
+        if [[ "$req_job_id" == "${BG_WORKER_JOB_ID:-}" ]]; then
+          return 0
+        fi
+        ;;
+    esac
+    "$rscript_bin" "$upd_job_status_path" "$@" ||
+      printf 'BrainGnomes status helper failed for worker %s\n' "$BG_WORKER_JOB_ID" >&2
+    return 0
+  fi
+  "$rscript_bin" "$upd_job_status_path" "$@"
+}
+
+# Cooperating readers and writers lock the same canonical filesystem object.
+# Refuse to expose an incomplete transaction until the publisher replays it.
+bg_bids_lock() {
+  local root state
+  [[ -d "$1" ]] || return 1
+  root=$(CDPATH= cd -P -- "$1" && pwd -P) || return 1
+  state="$(dirname -- "$root")/.$(basename -- "$root").braingnomes"
+  # The lock file must live outside the dataset; readers of read-only external
+  # datasets can lock the root itself when the parent is immutable.
+  if [[ ! -d "$state" && ! -w "$(dirname -- "$root")" ]]; then
+    [[ "$2" == shared ]] || return 1
+    exec 9<"$root" || return 1
+  else
+    mkdir -p -- "$state" || return 1
+    if [[ ! -e "$state/lock" ]]; then touch "$state/lock" || return 1; fi
+    if [[ "$2" == exclusive ]]; then
+      exec 9>>"$state/lock" || return 1
+    else
+      exec 9<"$state/lock" || return 1
+    fi
+  fi
+  if command -v flock >/dev/null 2>&1; then
+    if [[ "$2" == exclusive ]]; then
+      flock -x 9 || return 1
+    else
+      flock -s 9 || return 1
+    fi
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import fcntl, sys; fcntl.flock(9, fcntl.LOCK_EX if sys.argv[1] == "exclusive" else fcntl.LOCK_SH)' "$2" || return 1
+  else
+    printf 'Neither flock nor python3 is available for BIDS lock coordination at %s\n' "$state" >&2
+    return 1
+  fi
+  if [[ -e "$state/publication.json" ]]; then
+    printf 'BIDS publication journal requires recovery at %s\n' "$state" >&2
+    return 1
+  fi
+}
+
+# Write the legacy timestamp plus exact attempt, execution and output location.
+bg_complete_marker() {
+  local marker=$1 directory=$2 temp
+  temp=$(mktemp "${marker}.XXXXXXXX") || return 1
+  {
+    date +"%Y-%m-%d %H:%M:%S"
+    if [[ -n "${BG_ATTEMPT_ID:-${BG_FALLBACK_DIR:-}}" ]]; then
+      printf '%s\t%s\t%s\n' "$BG_ATTEMPT_ID" "$BG_EXECUTION" "$directory"
+    fi
+  } > "$temp" && mv -- "$temp" "$marker"
+}
+
+# Check the run-scoped authorization before handing an immutable view to a container.
+bg_bids_reader() {
+  if [[ "${debug_pipeline:-0}" == 1 ]]; then
+    bg_bids_bind=$1
+    return 0
+  fi
+  bg_bids_lock "$1" shared || return 1
+  bg_bids_bind=$1
+  if [[ -n "${generation_id:-}" ]]; then
+    [[ -r "$generation_evidence" && "$(< "$generation_evidence")" == "$generation_id" ]] || return 1
+    bg_bids_bind="$1:$1:ro"
+  fi
 }

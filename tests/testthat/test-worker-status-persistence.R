@@ -30,7 +30,9 @@ test_that("strict tracking errors preserve the underlying SQLite failure", {
   on.exit(unlink(db), add = TRUE)
   create_tracking_db(db)
   insert_tracked_job(db, "1")
-  local_mocked_bindings(submit_tracking_query = function(...) stop("database is locked"),
+  retry <- retry_sqlite_busy
+  local_mocked_bindings(retry_sqlite_busy = function(action) retry(action, timeout = 0),
+                        submit_tracking_query = function(...) stop("database is locked"),
                         .package = "BrainGnomes")
   expect_error(update_tracked_job_status(db, "1", "COMPLETED", strict = TRUE),
                "database is locked")

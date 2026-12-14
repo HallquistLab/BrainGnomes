@@ -1,14 +1,15 @@
 #!/usr/bin/env Rscript
-# Minimal tracking bridge: no BrainGnomes namespace or mutable installed helper.
-argv <- commandArgs(trailingOnly = TRUE)
-if (length(argv) < 5L) stop("Missing worker bootstrap arguments.")
-source(argv[[1L]], local = TRUE)
-if (argv[[2L]] == "bind") {
-  invisible(bind_job_submission(argv[[3L]], argv[[4L]], argv[[5L]]))
-} else if (argv[[2L]] == "fail") {
-  record_job_bootstrap_failure(argv[[3L]], argv[[4L]], argv[[5L]],
-                               as.integer(argv[[6L]]), argv[[7L]],
-                               identical(argv[[8L]], "array"))
+# Verify execution inputs once. Reuse this sealed entry point on wrapper exit
+# so shell, R and arbitrary command payloads report their actual exit code.
+source(Sys.getenv("BG_RUNTIME_LOADER"))
+args <- commandArgs(trailingOnly = TRUE)
+job <- Sys.getenv("BG_WORKER_JOB_ID")
+if (!length(args)) {
+  receipt <- BrainGnomes:::record_job_runtime_receipt("", job, Sys.getenv("BG_JOB_MANIFEST"))
+  runtime_info <- BrainGnomes:::read_runtime_receipt_info(attr(receipt, "path"))
+  BrainGnomes:::write_worker_status(job, "STARTED", runtime_info = runtime_info)
 } else {
-  stop("Unknown worker bootstrap operation.")
+  stopifnot(length(args) == 2L)
+  BrainGnomes:::write_worker_status(job, "EXIT", code = args[1L], signal = args[2L],
+                                    cascade = args[2L] != "-")
 }

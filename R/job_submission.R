@@ -1,15 +1,16 @@
 #' Open a tracking database without silently creating a worker-side database
 #' @param sqlite_db Existing tracking database path.
+#' @param busy_timeout SQLite lock wait in seconds per operation.
 #' @return An SQLite connection with a bounded busy timeout.
 #' @noRd
-job_submission_connect <- function(sqlite_db) {
+job_submission_connect <- function(sqlite_db, busy_timeout = 10) {
   if (!is.character(sqlite_db) || length(sqlite_db) != 1L ||
       is.na(sqlite_db) || !file.exists(sqlite_db)) {
     stop("Submission tracking database is missing: ", sqlite_db, call. = FALSE)
   }
   # Use durable rollback-journal commits. Never enable cross-host WAL on a
   # shared filesystem, and do not inherit RSQLite's synchronous=off default.
-  tracking_db_connect(sqlite_db, read_only = FALSE)
+  tracking_db_connect(sqlite_db, read_only = FALSE, busy_timeout = busy_timeout)
 }
 
 #' Parse a unique scheduler acknowledgement without mistaking diagnostics for IDs
@@ -54,10 +55,54 @@ is_confirmed_submission_rejection <- function(scheduler, exit_code, job_id, stde
 #' Serialize an attempt transition and its tracking-row changes
 #' @param sqlite_db Existing tracking database path.
 #' @param action Function accepting the transaction connection.
+#' @param timeout Budget in seconds for retries across the entire transaction.
 #' @return The action result, after commit.
 #' @noRd
-job_submission_transaction <- function(sqlite_db, action) {
-  con <- job_submission_connect(sqlite_db)
+job_submission_transaction <- function(sqlite_db, action, timeout = 40) {
+  deadline <- proc.time()[["elapsed"]] + timeout
+  retry_sqlite_busy(function() {
+    remaining <- max(0, deadline - proc.time()[["elapsed"]])
+    job_submission_transaction_once(sqlite_db, action, busy_timeout = min(0.25, remaining))
+  }, timeout = timeout)
+}
+
+#' Retry an idempotent operation or a rolled-back transaction after SQLite contention
+#' @param action Zero-argument database operation.
+#' @param timeout Elapsed time budget for starting further attempts, in seconds.
+#' @return Operation result, or its original error.
+#' @noRd
+retry_sqlite_busy <- function(action, timeout = 40) {
+  deadline <- proc.time()[["elapsed"]] + timeout
+  for (attempt in seq_len(40L)) {
+    result <- tryCatch(list(value = action()), error = identity)
+    if (!inherits(result, "error")) {
+      if (attempt > 1L) message("SQLite operation succeeded on attempt ", attempt)
+      return(result$value)
+    }
+    if (!grepl("database (table |schema )?is (locked|busy)|SQLITE_(BUSY|LOCKED)",
+               conditionMessage(result), ignore.case = TRUE)) stop(result)
+    remaining <- deadline - proc.time()[["elapsed"]]
+    if (attempt == 40L || remaining <= 0.02) break
+    # Full jitter spreads simultaneous workers out without overshooting the
+    # retry deadline. Connections and locks are released before sleeping.
+    max_delay <- min(4, 0.5 * 2^(attempt - 1L), max(0, remaining - 0.02))
+    delay <- stats::runif(1L, 0, max_delay)
+    message(sprintf("SQLite busy on attempt %d, retrying in %.3f s", attempt, delay))
+    Sys.sleep(delay)
+    if (proc.time()[["elapsed"]] >= deadline) break
+  }
+  message("SQLite busy retry budget exhausted after ", attempt, " attempt(s)")
+  stop(result)
+}
+
+#' Execute one durable submission transaction
+#' @param sqlite_db Database path.
+#' @param action Transaction callback.
+#' @param busy_timeout Maximum SQLite lock wait per operation, in seconds.
+#' @return Callback result after commit.
+#' @noRd
+job_submission_transaction_once <- function(sqlite_db, action, busy_timeout) {
+  con <- job_submission_connect(sqlite_db, busy_timeout)
   committed <- FALSE
   on.exit({
     if (!committed) try(DBI::dbRollback(con), silent = TRUE)
@@ -72,10 +117,11 @@ job_submission_transaction <- function(sqlite_db, action) {
 
 #' Add the independent pre-submission attempt registry
 #' @param sqlite_db Existing tracking database path.
+#' @param busy_timeout SQLite lock wait in seconds per operation.
 #' @return NULL, invisibly; creates an additive table without changing job IDs.
 #' @noRd
-ensure_job_submission_schema <- function(sqlite_db) {
-  con <- job_submission_connect(sqlite_db)
+ensure_job_submission_schema <- function(sqlite_db, busy_timeout = 10) {
+  con <- job_submission_connect(sqlite_db, busy_timeout = busy_timeout)
   on.exit(DBI::dbDisconnect(con), add = TRUE)
   DBI::dbExecute(con, paste(
     "CREATE TABLE IF NOT EXISTS job_submission_attempts (",
@@ -101,14 +147,17 @@ ensure_job_submission_schema <- function(sqlite_db) {
 
 #' Read registered attempts without migrating or writing the database
 #' @param sqlite_db Tracking database path.
+#' @param preview Warn about pending worker updates during inspection.
+#' @param busy_timeout SQLite lock wait in seconds per operation.
 #' @return A data frame of pre-submission attempts, possibly empty.
 #' @noRd
-read_job_submission_attempts <- function(sqlite_db) {
+read_job_submission_attempts <- function(sqlite_db, preview = FALSE, busy_timeout = 10) {
   if (!checkmate::test_file_exists(sqlite_db)) return(data.frame())
   con <- DBI::dbConnect(RSQLite::SQLite(), sqlite_db, flags = RSQLite::SQLITE_RO, synchronous = NULL)
   on.exit(DBI::dbDisconnect(con), add = TRUE)
-  RSQLite::sqliteSetBusyHandler(con, 10000L)
+  RSQLite::sqliteSetBusyHandler(con, as.integer(busy_timeout * 1000))
   if (!DBI::dbExistsTable(con, "job_submission_attempts")) return(data.frame())
+  if (preview) warn_pending_worker_status(sqlite_db)
   DBI::dbGetQuery(con, "SELECT * FROM job_submission_attempts ORDER BY prepared_at, rowid")
 }
 
@@ -117,7 +166,7 @@ read_job_submission_attempts <- function(sqlite_db) {
 #' @return Registered submissions with decoded scalar work-unit metadata.
 #' @noRd
 inspect_job_submissions <- function(sqlite_db) {
-  records <- read_job_submission_attempts(sqlite_db)
+  records <- read_job_submission_attempts(sqlite_db, preview = TRUE)
   if (!nrow(records)) return(records)
   metadata <- lapply(records$tracking_metadata, function(encoded) {
     tryCatch({
@@ -197,16 +246,17 @@ project_runs_with_submissions <- function(runs, submissions, jobs) {
 register_job_submission <- function(sqlite_db, contract, tracking_args) {
   if (is.null(sqlite_db)) return(invisible(NULL))
   if (!file.exists(sqlite_db)) create_tracking_db(sqlite_db)
-  ensure_tracking_db_schema(sqlite_db)
-  ensure_job_submission_schema(sqlite_db)
+  retry_sqlite_busy(function() ensure_tracking_db_schema(sqlite_db, busy_timeout = 0.25))
+  retry_sqlite_busy(function() ensure_job_submission_schema(sqlite_db, busy_timeout = 0.25))
+  reconcile_worker_status(sqlite_db, unit_key = tracking_args$unit_key)
   # Restrict the prepared record to scalar tracking metadata. In particular,
   # do not put arbitrary job objects, credentials, or data in provenance JSON.
   fields <- c("job_name", "sequence_id", "batch_directory", "batch_file",
               "compute_file", "code_file", "n_nodes", "n_cpus", "wall_time",
               "mem_per_cpu", "mem_total", "scheduler", "scheduler_options",
               "stage", "stream", "sub_id", "ses_id", "job_role", "unit_key",
-              "attempt", "job_manifest_path", "job_manifest_checksum",
-              "stdout_log", "stderr_log", "parent_job_id", "child_level")
+              "attempt", "requires_publication", "cohort_subjects", "job_manifest_path", "job_manifest_checksum",
+              "stdout_log", "stderr_log", "parent_job_id", "child_level", "dependency_condition")
   metadata <- tracking_args[intersect(fields, names(tracking_args))]
   assert_provenance_metadata(metadata, "Submission attempt metadata")
   encoded <- as.character(jsonlite::toJSON(metadata, auto_unbox = TRUE, null = "null", na = "null"))
@@ -263,7 +313,7 @@ set_job_submission_state <- function(sqlite_db, contract_id, state, exit_code = 
                                            current$job_role[[1L]], dry_run = FALSE)
       if (any(repairs$applied)) {
         repaired_ids <- paste(utils::head(repairs$job_id[repairs$applied], 20L), collapse = ", ")
-        cli::cli_alert_info("Final submission check repaired {sum(repairs$applied)} confirmed scheduler failure/cancellation record{?s}: {repaired_ids}.")
+        cli::cli_alert_info("Final submission check repaired {sum(repairs$applied)} tracking record{?s}: {repaired_ids}.")
       }
     }
   }
@@ -314,67 +364,56 @@ set_job_submission_state <- function(sqlite_db, contract_id, state, exit_code = 
 bind_job_submission <- function(sqlite_db, contract_id, job_id) {
   job_id <- sub("\\[[0-9]+\\]", "[]", as.character(job_id))
   if (length(job_id) != 1L || is.na(job_id) || !nzchar(job_id)) stop("Worker job ID is missing.", call. = FALSE)
-  job_submission_transaction(sqlite_db, function(con) {
-    record <- DBI::dbGetQuery(con,
-      "SELECT * FROM job_submission_attempts WHERE contract_id = ?", params = list(contract_id))
-    if (nrow(record) != 1L) stop("Worker attempt is not registered: ", contract_id, call. = FALSE)
-    if (!is.na(record$scheduler_job_id) && record$scheduler_job_id != job_id) {
-      stop("Submission acknowledgement conflicts with the worker job ID.", call. = FALSE)
-    }
-    existing <- DBI::dbGetQuery(con, "SELECT contract_id FROM job_tracking WHERE job_id = ?",
-                               params = list(job_id))
-    if (nrow(existing) && (is.na(existing$contract_id[[1L]]) || existing$contract_id[[1L]] != contract_id)) {
-      stop("Scheduler job ID belongs to another tracking attempt: ", job_id, call. = FALSE)
-    }
-    if (!nrow(existing)) {
-      metadata <- jsonlite::fromJSON(record$tracking_metadata[[1L]], simplifyVector = FALSE)
-      metadata$parent_id <- NULL
-      if (!is.null(metadata$parent_job_id)) {
-        parent <- DBI::dbGetQuery(con, "SELECT id FROM job_tracking WHERE job_id = ?",
-                                 params = list(metadata$parent_job_id))
-        if (nrow(parent)) metadata$parent_id <- parent$id[[1L]]
-      }
-      metadata$parent_job_id <- NULL
-      metadata$job_id <- job_id
-      metadata$contract_id <- contract_id
-      metadata$status <- "QUEUED"
-      metadata$time_submitted <- record$submitted_at[[1L]]
-      if (is.na(metadata$time_submitted)) metadata$time_submitted <- record$prepared_at[[1L]]
-      columns <- intersect(names(metadata), DBI::dbListFields(con, "job_tracking"))
-      values <- lapply(metadata[columns], function(value) if (is.null(value)) NA else value)
-      DBI::dbExecute(con, paste0(
-        "INSERT INTO job_tracking (", paste(columns, collapse = ","), ") VALUES (",
-        paste(rep("?", length(columns)), collapse = ","), ")"
-      ), params = unname(values))
-    }
-    DBI::dbExecute(con, paste(
-      "UPDATE job_submission_attempts SET scheduler_job_id = ?, submission_state = 'ACCEPTED',",
-      "acknowledged_at = COALESCE(acknowledged_at, ?) WHERE contract_id = ?"
-    ), params = list(job_id, format(Sys.time(), "%Y-%m-%dT%H:%M:%OSZ", tz = "UTC"), contract_id))
-    job_id
-  })
+  job_submission_transaction(sqlite_db, function(con) bind_submission_row(con, contract_id, job_id))
 }
 
-#' Mark a non-array bootstrap failure without depending on BrainGnomes startup
-#' @param sqlite_db Tracking database path.
-#' @param contract_id Prepared UUID.
-#' @param job_id Allocation ID.
-#' @param exit_code Bootstrap process exit code.
-#' @param receipt_path Persistent failure record.
-#' @param array_task Whether failure belongs to one array task, not the allocation.
-#' @return NULL, invisibly; array allocation completion remains sentinel-owned.
+#' Bind a canonical allocation inside an existing transaction
+#' @param con Tracking connection.
+#' @param contract_id Registered attempt.
+#' @param job_id Canonical allocation.
+#' @return Bound allocation ID.
 #' @noRd
-record_job_bootstrap_failure <- function(sqlite_db, contract_id, job_id, exit_code, receipt_path, array_task = FALSE) {
-  job_id <- bind_job_submission(sqlite_db, contract_id, job_id)
-  job_submission_transaction(sqlite_db, function(con) {
-    DBI::dbExecute(con, paste(
-      "UPDATE job_submission_attempts SET bootstrap_failure_path =",
-      "COALESCE(bootstrap_failure_path, ?) WHERE contract_id = ?"
-    ), params = list(receipt_path, contract_id))
-    if (!array_task) DBI::dbExecute(con, paste(
-      "UPDATE job_tracking SET status = 'FAILED', time_ended = ?, exit_code = ?,",
-      "failure_category = 'BOOTSTRAP' WHERE job_id = ? AND status IN ('QUEUED','STARTED')"
-    ), params = list(format(Sys.time(), "%Y-%m-%dT%H:%M:%OSZ", tz = "UTC"), exit_code, job_id))
-  })
-  invisible(NULL)
+bind_submission_row <- function(con, contract_id, job_id) {
+  record <- DBI::dbGetQuery(con,
+    paste("SELECT scheduler_job_id, submission_state, submitted_at, prepared_at",
+          "FROM job_submission_attempts WHERE contract_id = ?"), params = list(contract_id))
+  if (nrow(record) != 1L) stop("Worker attempt is not registered: ", contract_id, call. = FALSE)
+  if (!is.na(record$scheduler_job_id) && record$scheduler_job_id != job_id) {
+    stop("Submission acknowledgement conflicts with the worker job ID.", call. = FALSE)
+  }
+  existing <- DBI::dbGetQuery(con, "SELECT contract_id FROM job_tracking WHERE job_id = ?",
+                             params = list(job_id))
+  if (nrow(existing) && (is.na(existing$contract_id[[1L]]) || existing$contract_id[[1L]] != contract_id)) {
+    stop("Scheduler job ID belongs to another tracking attempt: ", job_id, call. = FALSE)
+  }
+  if (nrow(existing) && identical(record$submission_state, "ACCEPTED") &&
+      identical(record$scheduler_job_id, job_id)) return(job_id)
+  if (!nrow(existing)) {
+    encoded <- DBI::dbGetQuery(con, "SELECT tracking_metadata FROM job_submission_attempts WHERE contract_id = ?",
+                               params = list(contract_id))
+    metadata <- jsonlite::fromJSON(encoded$tracking_metadata[[1L]], simplifyVector = FALSE)
+    metadata$parent_id <- NULL
+    if (!is.null(metadata$parent_job_id)) {
+      parent <- DBI::dbGetQuery(con, "SELECT id FROM job_tracking WHERE job_id = ?",
+                               params = list(metadata$parent_job_id))
+      if (nrow(parent)) metadata$parent_id <- parent$id[[1L]]
+    }
+    metadata$parent_job_id <- NULL
+    metadata$job_id <- job_id
+    metadata$contract_id <- contract_id
+    metadata$status <- "QUEUED"
+    metadata$time_submitted <- record$submitted_at[[1L]]
+    if (is.na(metadata$time_submitted)) metadata$time_submitted <- record$prepared_at[[1L]]
+    columns <- intersect(names(metadata), DBI::dbListFields(con, "job_tracking"))
+    values <- lapply(metadata[columns], function(value) if (is.null(value)) NA else value)
+    DBI::dbExecute(con, paste0(
+      "INSERT INTO job_tracking (", paste(columns, collapse = ","), ") VALUES (",
+      paste(rep("?", length(columns)), collapse = ","), ")"
+    ), params = unname(values))
+  }
+  DBI::dbExecute(con, paste(
+    "UPDATE job_submission_attempts SET scheduler_job_id = ?, submission_state = 'ACCEPTED',",
+    "acknowledged_at = COALESCE(acknowledged_at, ?) WHERE contract_id = ?"
+  ), params = list(job_id, format(Sys.time(), "%Y-%m-%dT%H:%M:%OSZ", tz = "UTC"), contract_id))
+  job_id
 }
