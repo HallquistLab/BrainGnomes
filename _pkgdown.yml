@@ -33,6 +33,7 @@ reference:
   contents:
   - run_project
   - plan_project
+  - preflight_dicoms
   - write_project_plan
   - read_project_plan
   - submit_project_plan

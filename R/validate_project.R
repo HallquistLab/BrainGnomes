@@ -119,6 +119,9 @@ validate_bids_conversion <- function(scfg = list(), quiet = FALSE, selection = N
 
   gaps <- c()
 
+  dicom_preflight_mode(scfg)
+  checkmate::assert_character(scfg$bids_conversion$preflight_existing_bids,
+    any.missing = FALSE, null.ok = TRUE)
   scfg <- validate_job_settings(scfg, "bids_conversion")
   gaps <- c(gaps, attr(scfg, "gaps"))
 

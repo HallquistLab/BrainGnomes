@@ -692,6 +692,8 @@ build_project_jobs <- function(scfg, execution) {
     if (length(setdiff(resolved_steps, "flywheel_sync")) > 0L) {
       add_job("submit_subjects", scope = "project", n_jobs = 1L, depends_on = "flywheel_sync")
     }
+  } else if (needs_dicom_preflight(scfg, resolved_steps)) {
+    add_job("submit_subjects", scope = "project", n_jobs = 1L)
   }
   if ("fmriprep" %in% resolved_steps) {
     add_job("fsaverage_setup", scope = "project", n_jobs = 1L)
@@ -715,6 +717,9 @@ build_project_jobs <- function(scfg, execution) {
     dependency <- paste(
       intersect(dependency_candidates, resolved_steps), collapse = ","
     )
+    if (stage == "bids_conversion" && needs_dicom_preflight(scfg, resolved_steps)) {
+      dependency <- "submit_subjects"
+    }
     if (stage %in% c("mriqc", "fmriprep", "aroma")) {
       dependency <- paste(
         c(dependency, "prefetch_templates")[
@@ -1037,7 +1042,7 @@ print.bg_project_run <- function(x, ...) {
   cli::cli_alert_success("Submitted BrainGnomes run {.val {x$run_id}}.")
   cli::cli_text("Tracked scheduler jobs: {length(x$job_ids)}")
   if (isTRUE(x$deferred_subject_submission)) {
-    cli::cli_alert_info("Subject discovery and submission are deferred until Flywheel synchronization completes.")
+    cli::cli_alert_info("The submit_subjects controller will schedule participant jobs after any synchronization and DICOM checks.")
   }
   if (checkmate::test_string(x$provenance_file)) {
     cli::cli_text("Provenance: {.file {x$provenance_file}}")

@@ -110,6 +110,14 @@ build_project_preview <- function(scfg, execution, jobs) {
             "No matching published conversion was confirmed."
         }
       }
+      if (needs_dicom_preflight(scfg, execution$steps)) {
+        if (stage == "submit_subjects") {
+          reason <- paste("DICOM preflight before subject submission, mode", dicom_preflight_mode(scfg))
+        } else if (stage == "bids_conversion" && !deferred && (is.na(input) || !nzchar(input))) {
+          action <- "would_skip"
+          reason <- "No raw DICOM input for this unit."
+        }
+      }
       unit_job_name <- if (project_scope || is.na(sub_id)) {
         stage
       } else {

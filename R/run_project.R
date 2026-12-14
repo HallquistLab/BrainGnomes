@@ -394,6 +394,10 @@ run_project <- function(scfg = getwd(), steps = NULL, subject_filter = NULL, pos
       }
     }
 
+    if (needs_dicom_preflight(scfg, names(steps)[steps])) {
+      cat("DICOM preflight (", dicom_preflight_mode(scfg),
+        ") will run in submit_subjects before conversion. No headers read during dry run.\n", sep = "")
+    }
     if (isTRUE(execution$scope_deferred)) {
       cat("Subject/session discovery will occur after Flywheel synchronization.\n")
     } else if (any(steps[names(steps) != "flywheel_sync"])) {
@@ -454,9 +458,8 @@ run_project <- function(scfg = getwd(), steps = NULL, subject_filter = NULL, pos
 
   parent_ids <- c(fsaverage_id, prefetch_id)
 
-  # If flywheel sync is requested, defer subject scheduling to a dependent controller job
-  # This ensures that downstream steps see all data synched from flywheel (e.g., new subjects)
-  if (isTRUE(steps["flywheel_sync"])) {
+  # Run header inspection on a compute node. Only Flywheel needs rediscovery.
+  if (isTRUE(steps["flywheel_sync"]) || needs_dicom_preflight(scfg, names(steps)[steps])) {
     snapshot <- list(
       scfg = scfg,
       steps = steps,
@@ -467,12 +470,16 @@ run_project <- function(scfg = getwd(), steps = NULL, subject_filter = NULL, pos
       sequence_id = sequence_id
     )
     run_dir <- file.path(scfg$metadata$log_directory, "runs", sequence_id)
+    if (!isTRUE(steps["flywheel_sync"])) snapshot$resolved_subjects <- execution$subjects
     snap_file <- file.path(run_dir, "run_project_snapshot.rds")
     dir.create(run_dir, showWarnings = FALSE, recursive = TRUE)
     assert_provenance_metadata(snapshot, "run_project_snapshot")
     saveRDS(snapshot, snap_file)
 
-    # Lightweight controller job to schedule subjects after flywheel completes
+    if (needs_dicom_preflight(scfg, names(steps)[steps])) {
+      cli::cli_alert_info("The submit_subjects controller will run DICOM preflight. Check {.file {file.path(run_dir, 'dicom-preflight.json')}} for findings.")
+    }
+    # Controller resources also cover any requested DICOM inspection.
     submit_subjects_cfg <- resolve_stage_job_config(scfg, "submit_subjects")$merged
     stdout_log <- glue::glue("{scfg$metadata$log_directory}/submit_subjects_jobid-%j_{format(Sys.time(), '%d%b%Y_%H.%M.%S')}.out")
     stderr_log <- glue::glue("{scfg$metadata$log_directory}/submit_subjects_jobid-%j_{format(Sys.time(), '%d%b%Y_%H.%M.%S')}.err")
@@ -524,7 +531,7 @@ run_project <- function(scfg = getwd(), steps = NULL, subject_filter = NULL, pos
     )))
   }
 
-  # No flywheel sync: schedule subjects immediately
+  # No controller required.
   submit_subjects(
     scfg = scfg, steps = steps, subject_filter = subject_filter,
     resolved_subjects = execution$subjects,
@@ -635,6 +642,13 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
     return(invisible(msg_df))
   }
 
+  if (needs_dicom_preflight(scfg, names(steps)[steps])) {
+    subject_dirs <- screen_pending_dicoms(scfg, subject_dirs, steps, sequence_id, work_units)
+    if (!is.null(work_units)) {
+      attr(scfg, "retry_work_units") <- work_units[is.na(work_units$sub_id) |
+        work_units$sub_id %in% subject_dirs$sub_id, , drop = FALSE]
+    }
+  }
   if (isTRUE(steps["bids_conversion"]) && isTRUE(scfg$bids_conversion$cohort_publication)) {
     return(submit_bids_generation(scfg, subject_dirs, steps, sequence_id, parent_ids,
       postprocess_streams, extract_streams, permission_check_cache))

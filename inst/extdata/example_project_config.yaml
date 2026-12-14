@@ -29,6 +29,7 @@ flywheel_sync:
 bids_conversion:
   enable: false
   cohort_publication: false
+  dicom_preflight: "off"  # "sample" for screening or "full" for heuristic checks
 bids_validation:
   enable: false
 mriqc:

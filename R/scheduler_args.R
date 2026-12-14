@@ -194,7 +194,8 @@ active_implicit_stages <- function(scfg, steps) {
   out <- character()
   if ("fmriprep" %in% steps) out <- c(out, "fsaverage_setup")
   if (any(steps %in% c("mriqc", "fmriprep", "aroma"))) out <- c(out, "prefetch_templates")
-  if ("flywheel_sync" %in% steps && length(setdiff(steps, "flywheel_sync")) > 0L) {
+  if (needs_dicom_preflight(scfg, steps) ||
+      ("flywheel_sync" %in% steps && length(setdiff(steps, "flywheel_sync")) > 0L)) {
     out <- c(out, "submit_subjects")
   }
   cohort <- "bids_conversion" %in% steps && isTRUE(scfg$bids_conversion$cohort_publication)

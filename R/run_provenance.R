@@ -722,6 +722,7 @@ record_run_scope_realization <- function(scfg, run_id, subjects,
 
 realize_deferred_subjects <- function(snapshot) {
   checkmate::assert_list(snapshot)
+  if (!is.null(snapshot$resolved_subjects)) return(snapshot$resolved_subjects)
   subjects <- discover_project_subjects(
     snapshot$scfg,
     steps = names(snapshot$steps)[snapshot$steps],

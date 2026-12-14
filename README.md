@@ -375,6 +375,68 @@ and TSV files before upgrading. The new reader only imports emergency JSON
 files and submission acknowledgements. Existing historical event tables may
 stay in the database. Workers no longer use them.
 
+### Check DICOM identities and repeated T1w scans
+
+On a compute node with Singularity or Apptainer, run the check before submitting
+a cohort. It uses the project's HeuDiConv image, grouping options, subject and
+session selection, and Python heuristic. It submits no jobs.
+
+```r
+report <- preflight_dicoms("my_project", mode = "full")
+subset(report, status != "ok",
+       select = c(sub_id, ses_id, status, issue, line, series, t1w_series))
+```
+
+Full mode examines every selected raw directory, including previously converted
+inputs. Many slices or series sharing a study UID are normal. A
+`duplicate_study_session` means distinct analyzed groups resolved to the same
+HeuDiConv identity. Other blocking findings include no usable series, exceptions
+in the heuristic, no mapped outputs, and multiple mappings to one output.
+The report includes the heuristic line number when available.
+
+A **repeat T1w warning** lists candidate scanner series numbers, including
+possible repeats that the heuristic silently discarded. Compare the scans
+and the heuristic before choosing what to keep. Two intentional acquisitions
+can use distinct run labels. The check never selects or deletes a scan.
+The name-based screen can miss unusual protocol names or flag other sequences.
+Use `mode = "sample"` for a provisional screen of up to 64 evenly spaced files
+per directory. Archives can expand to many files. Sampling skips output mapping
+because partial volumes can change the heuristic's decisions.
+
+To screen pending conversions automatically, set the following project YAML
+option. The default is `"off"`.
+
+```yaml
+bids_conversion:
+  enable: true
+  dicom_preflight: "full"
+```
+
+The `submit_subjects` controller runs on a compute node after any Flywheel sync.
+It inspects one directory at a time. Increase the top-level `submit_subjects.nhours`
+from its 30-minute default for large cohorts. Dry runs and debug runs skip header
+inspection. Check the controller log and the owner-only
+`runs/<run_id>/dicom-preflight.json` under the configured log directory.
+Treat the paths in both the standalone result and run report as sensitive.
+
+Full-mode failures withhold the affected conversion. When downstream work is
+requested the whole participant is withheld to avoid consuming stale sessions.
+Other participants proceed. Sample findings and repeat warnings alone do not
+block submission. Two actual input directories resolving to the same configured
+subject and session are blocked in either mode.
+
+Existing BIDS data never automatically replaces a failed raw input. To allow
+a matching existing session for specific participants, set
+`bids_conversion.preflight_existing_bids: ["01", "02"]` with quoted subject IDs.
+This requires cohort publication and downstream processing. The report records
+the existing directory and release requires the cohort validator to succeed.
+Exact retries and duplicate directory identities cannot use this fallback.
+
+The check runs the trusted project heuristic against an empty output directory.
+It cannot predict decisions based on existing BIDS files or cached conversions,
+or detect failures during dcm2niix conversion. Input, identity and anonymization
+overrides in extra CLI options are unsupported.
+
 ### Concurrent BIDS conversion and validation
 
 Set `bids_conversion.cohort_publication` in the project YAML to opt into
