@@ -1247,7 +1247,7 @@ setup_compute_environment <- function(scfg = list(), fields = NULL) {
     if (!checkmate::test_string(default_ctmp)) default_ctmp <- default_container_tmp_directory(scfg)
     ctmp_input <- prompt_input(
       prompt = "Container temp base directory:",
-      instruct = "Specify an absolute writable host directory for private per-invocation container temp storage (defaults under scratch_directory/container_tmp).",
+      instruct = "Choose a writable absolute path with room for concurrent containers (default scratch_directory/container_tmp). If Python reports NFS cleanup errors, use adequately sized local scratch.",
       type = "character", len = 1L, default = default_ctmp
     )
     scfg$compute_environment$container_tmp_directory <- normalize_project_path(ctmp_input)

@@ -180,6 +180,46 @@ test_that("generation preflight distinguishes disjoint cohorts and the current r
   expect_false(any(submission_preflight_scope(records, request, "other")))
 })
 
+test_that("workers allocate private scratch before R starts and remove only their own directory", {
+  skip_on_os("windows")
+  skip_if(!nzchar(Sys.which("md5sum")) || !nzchar(Sys.which("bash")))
+  root <- normalizePath(withr::local_tempdir(), winslash = "/")
+  cfg <- list(metadata = list(scratch_directory = root))
+  tr <- enrich_job_tracking_args(cfg, list(sequence_id = "run", attempt = 1L), "example")
+  expect_identical(tr$worker_tmp_root, file.path(root, "worker_tmp"))
+  cfg$metadata$scratch_directory <- file.path(root, "with spaces")
+  expect_null(enrich_job_tracking_args(cfg, list(), "example")$worker_tmp_root)
+
+  db <- file.path(root, "tracking.sqlite")
+  create_tracking_db(db)
+  dir.create(tr$worker_tmp_root)
+  sentinel <- file.path(tr$worker_tmp_root, "keep")
+  file.create(sentinel)
+  contract <- allocate_job_contract(db, tr)
+  payload <- file.path(root, "payload.R")
+  capture <- file.path(root, "worker-paths")
+  writeLines(paste0('writeLines(c(Sys.getenv("TMPDIR"), tempdir()), "', capture, '")'), payload)
+  execution <- prepare_job_execution(contract, payload, "sbatch", c(sqlite_db = db))
+  manifest <- write_job_manifest(contract, execution$script, "sbatch", "/fake/sbatch", "",
+                                 execution$environment, FALSE, NULL, "afterok", "fixture", tr)
+  tr$job_manifest_path <- manifest$path
+  tr$job_manifest_checksum <- manifest$checksum
+  register_job_submission(db, contract, tr)
+  set_job_submission_state(db, contract$contract_id, "SUBMITTING")
+  log <- file.path(root, "worker.log")
+  for (task in 1:2) {
+    status <- system2("bash", shQuote(execution$script), stdout = log, stderr = log,
+                      env = c("SLURM_JOB_ID=798", "SLURM_ARRAY_JOB_ID=798",
+                              paste0("SLURM_ARRAY_TASK_ID=", task)))
+    expect_identical(status, 0L, info = paste(readLines(log), collapse = "\n"))
+    paths <- readLines(capture)
+    expect_true(startsWith(paths[1], file.path(tr$worker_tmp_root, paste0("bg-worker-", task, "."))))
+    expect_identical(dirname(paths[2]), paths[1])
+    expect_false(dir.exists(paths[1]))
+    expect_true(file.exists(sentinel))
+  }
+})
+
 test_that("a terminated sealed worker preserves its signal exit under a persistent writer lock", {
   skip_on_os("windows")
   skip_if(Sys.getenv("BG_TEST_WORKER_SIGNAL") != "1", "Set BG_TEST_WORKER_SIGNAL=1 for a local TERM test")
@@ -187,7 +227,8 @@ test_that("a terminated sealed worker preserves its signal exit under a persiste
   root <- withr::local_tempdir()
   db <- file.path(root, "tracking.sqlite")
   create_tracking_db(db)
-  tr <- list(stage = "example", sequence_id = "run", unit_key = "signal", job_role = "subject", attempt = 1L)
+  tr <- list(stage = "example", sequence_id = "run", unit_key = "signal", job_role = "subject",
+             attempt = 1L, worker_tmp_root = file.path(root, "worker_tmp"))
   contract <- allocate_job_contract(db, tr)
   payload <- file.path(root, "payload.sh")
   writeLines(c("#!/bin/bash", "trap 'exit 143' TERM", "touch ready", "for i in {1..600}; do sleep 0.1; done"), payload)
@@ -223,6 +264,7 @@ test_that("a terminated sealed worker preserves its signal exit under a persiste
     readLines(wait_for("code"))
   }, finally = DBI::dbRollback(holder))
   expect_identical(code, "143")
+  expect_length(list.dirs(tr$worker_tmp_root, recursive = FALSE), 1L)
   expect_identical(reconcile_worker_status(db), 1L)
   row <- get_tracked_job_status("799", sqlite_db = db)
   expect_identical(row$status, "FAILED")

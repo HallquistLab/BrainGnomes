@@ -104,7 +104,7 @@ run_bg_and_wait "$cmd_pid" cmd_status
 # fmripost-aroma somehow decides to throw a non-zero exit status even when it completes successfully.
 # fall back to looking for success string in fmriprep log file
 success=$(grep -q "fMRIPost-AROMA finished successfully!" "$stdout_log" && echo 0 || echo 1)
-bg_container_tmp_finish "$success"
+bg_container_tmp_finish "$cmd_status" "" "$success"
 
 log_message DEBUG "Exit status of fmripost-aroma is $cmd_status, success is $success"
 

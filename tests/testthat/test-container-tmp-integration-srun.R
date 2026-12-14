@@ -16,7 +16,8 @@ test_that("srun container integration verifies /ctmp bind writes, Python Manager
       "/proj/hng/software/containers/heudiconv-1.3.1.simg"
     )
   }
-  images <- candidate_images[file.exists(candidate_images)]
+  # Explicit images can be visible only on the compute node.
+  images <- if (nzchar(images_env)) candidate_images else candidate_images[file.exists(candidate_images)]
   skip_if(length(images) == 0L, "No container images found for BG_CONTAINER_TMP_TEST_IMAGES")
 
   shell_fn <- system.file("shell_functions", package = "BrainGnomes")
@@ -24,58 +25,34 @@ test_that("srun container integration verifies /ctmp bind writes, Python Manager
     shell_fn <- normalizePath(testthat::test_path("..", "..", "inst", "shell_functions"), mustWork = TRUE)
   }
 
-  root_base <- normalizePath(testthat::test_path("..", ".."), mustWork = TRUE)
-  root <- tempfile("ctmp_srun_int_", tmpdir = root_base)
-  dir.create(root, recursive = TRUE, showWarnings = FALSE)
-  on.exit(unlink(root, recursive = TRUE, force = TRUE), add = TRUE)
-
-  long_ctmp_base <- file.path(
-    root,
-    "long_cluster_storage_path_segment_one_for_af_unix_verification",
-    "long_cluster_storage_path_segment_two_for_af_unix_verification",
-    "container_tmp"
-  )
-  dir.create(long_ctmp_base, recursive = TRUE, showWarnings = FALSE)
-  receipt_dir <- file.path(root, "receipts")
-  dir.create(receipt_dir, recursive = TRUE, showWarnings = FALSE)
+  # Login-node checkouts and /tmp are often invisible to compute nodes.
+  shared <- Sys.getenv("BG_CONTAINER_TMP_TEST_SHARED_DIR", unset = testthat::test_path("..", ".."))
+  shared <- normalizePath(shared, mustWork = TRUE)
+  root <- tempfile("ctmp_srun_int_", tmpdir = shared)
+  stopifnot(dir.create(root, mode = "0700"))
+  on.exit(unlink(root, recursive = TRUE, force = TRUE, expand = FALSE), add = TRUE)
+  stopifnot(file.copy(shell_fn, file.path(root, "shell_functions")),
+            file.copy(test_path("fixtures", "container-tmp-probe.sh"), root))
+  scratch <- Sys.getenv("BG_CONTAINER_TMP_TEST_ROOT", unset = root)
+  stopifnot(startsWith(scratch, "/"))
 
   for (img in images) {
-    probe_script <- tempfile("ctmp_srun_probe_", tmpdir = root, fileext = ".sh")
-    stdout_log <- paste0(probe_script, ".out")
-    stderr_log <- paste0(probe_script, ".err")
-
-    lines <- c(
-      "#!/usr/bin/env bash",
-      "set -euo pipefail",
-      sprintf("source %s", shQuote(shell_fn)),
-      "runtime=$(command -v singularity || command -v apptainer || true)",
-      "[[ -n \"$runtime\" ]] || { echo 'Missing singularity/apptainer' >&2; exit 1; }",
-      sprintf("export container_tmp_directory=%s", shQuote(long_ctmp_base)),
-      "export container_tmp_mount=/ctmp",
-      sprintf("export BG_CONTAINER_TMP_RECEIPT_DIR=%s", shQuote(receipt_dir)),
-      "bg_container_tmp_prepare",
-      "tmp_before=$(df -Pk /tmp | awk 'NR==2 {print $3}')",
-      sprintf(
-        "\"$runtime\" exec --cleanenv --containall -B \"$bg_ctmp_bind\" %s /bin/sh -c 'set -e; test \"$TMPDIR\" = \"/ctmp\"; dd if=/dev/zero of=/ctmp/probe_4mb.bin bs=1048576 count=4 2>/dev/null; if command -v python3 >/dev/null 2>&1; then python3 -c \"import multiprocessing, os; m = multiprocessing.Manager(); assert m.address.startswith(\\\"/ctmp/\\\"), m.address; assert len(m.address) < 104, len(m.address); print(\\\"SOCKET=\\\" + m.address); m.shutdown()\"; elif command -v python >/dev/null 2>&1; then python -c \"import multiprocessing, os; m = multiprocessing.Manager(); assert m.address.startswith(\\\"/ctmp/\\\"), m.address; assert len(m.address) < 104, len(m.address); print(\\\"SOCKET=\\\" + m.address); m.shutdown()\"; fi'",
-        shQuote(img)
-      ),
-      "rc=$?",
-      "test -f \"$bg_ctmp_host_dir/probe_4mb.bin\"",
-      "tmp_after=$(df -Pk /tmp | awk 'NR==2 {print $3}')",
-      "printf 'NODE_TMP_KB_DELTA=%s\\n' \"$((tmp_after - tmp_before))\"",
-      "printf 'HOST_DIR=%s\\n' \"$bg_ctmp_host_dir\"",
-      "bg_container_tmp_finish \"$rc\"",
-      "exit \"$rc\""
-    )
-    writeLines(lines, probe_script)
-    Sys.chmod(probe_script, mode = "0755")
-
+    stdout_log <- tempfile(tmpdir = root)
+    stderr_log <- tempfile(tmpdir = root)
     status <- suppressWarnings(system2(
       "srun",
-      args = c("-t", "0:15:00", "--mem=8gb", "-N", "1", "-n", "1", "/bin/bash", probe_script),
-      stdout = stdout_log,
-      stderr = stderr_log
+      args = c("-t", "0:05:00", "--mem=4G", "-N", "1", "-n", "1",
+               "--chdir", shQuote(root), "/bin/bash", "./container-tmp-probe.sh",
+               shQuote(img), shQuote(scratch)),
+      stdout = stdout_log, stderr = stderr_log
     ))
-    expect_identical(status, 0L, info = paste("Image:", img))
+    errors <- readLines(stderr_log, warn = FALSE)
+    output <- readLines(stdout_log, warn = FALSE)
+    info <- paste(c(img, output, errors), collapse = "\n")
+    expect_identical(status, 0L, info = info)
+    # Python finalizer exceptions can leave a successful process status.
+    expect_false(any(grepl("Traceback|OSError:|_run_finalizers", errors)), info = info)
+    delta <- as.numeric(sub("^NODE_TMP_KB_DELTA=", "", grep("^NODE_TMP_KB_DELTA=", output, value = TRUE)))
+    expect_true(length(delta) == 1L && is.finite(delta) && delta < 4096, info = info)
   }
 })

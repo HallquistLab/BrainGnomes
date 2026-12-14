@@ -96,6 +96,42 @@ system2(file.path(R.home("bin"), "Rscript"),
   shQuote(c(system.file("BrainGnomes", package = "BrainGnomes"), "--help")))
 ```
 
+### Temporary storage on clusters
+
+When node `/tmp` is small, choose a writable, executable scratch filesystem
+with enough space for concurrent runs. Set `TMPDIR` **before** starting R,
+Rscript or the BrainGnomes CLI. R creates its session directory at startup
+and requires a path without spaces. Replace the example base with your
+site's scratch path.
+
+```bash
+export TMPDIR="/scratch/$USER/braingnomes-submit"
+mkdir -p -m 700 "$TMPDIR" || exit 1
+Rscript -e 'cat(tempdir(), "\n")'
+```
+
+For scheduled project jobs, use an absolute `metadata.scratch_directory`
+without spaces. Each worker and array task creates its own `TMPDIR` under
+`<scratch_directory>/worker_tmp` before starting R. With a missing, relative
+or whitespace-containing scratch path, the wrapper leaves the scheduler's
+environment in place. In that case, arrange for a suitable `TMPDIR` on each
+compute node too.
+
+Containers get a separate private directory per launch. The default base
+is `<scratch_directory>/container_tmp`. Set
+`compute_environment.container_tmp_directory` to select another writable
+absolute path available on both submission and compute hosts. Keep the
+short mount `compute_environment.container_tmp_mount` at `/ctmp` so Python
+can create Unix sockets even when host paths are long. Successful runs
+remove their private directories. Inspect retained directories after
+failures or interruptions before reclaiming space.
+
+On some NFS mounts Python multiprocessing can report a busy file or a
+nonempty directory at shutdown even when the process exits successfully.
+If you see these tracebacks, test an adequately sized node-local scratch
+volume for container temporary files. Check quotas and concurrent usage
+first. Memory-backed filesystems such as `/dev/shm` consume RAM.
+
 ## Typical workflow
 
 Start with the R workflow below. Set up a project once,

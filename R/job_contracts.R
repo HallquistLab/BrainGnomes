@@ -28,6 +28,7 @@ allocate_job_contract <- function(tracking_sqlite_db, tracking_args) {
     contract_id = contract_id,
     stage = tracking_args$stage,
     unit_key = tracking_args$unit_key,
+    worker_tmp_root = tracking_args$worker_tmp_root,
     directory = contract_dir,
     manifest_path = file.path(contract_dir, "job-manifest.json"),
     receipt_path = file.path(contract_dir, "runtime-receipt.json")
@@ -408,6 +409,12 @@ enrich_job_tracking_args <- function(scfg, tracking_args, stage,
   )
   tracking_args$stdout_log <- stdout_log
   tracking_args$stderr_log <- stderr_log
+  # R chooses its session directory during startup and rejects spaces in TMPDIR.
+  scratch <- scfg$metadata$scratch_directory
+  if (checkmate::test_string(scratch, min.chars = 1L) && is_absolute_project_path(scratch) &&
+      !grepl("[[:space:]]", scratch)) {
+    tracking_args$worker_tmp_root <- file.path(scratch, "worker_tmp")
+  }
   if (checkmate::test_string(run_id) &&
       checkmate::test_string(scfg$metadata$log_directory)) {
     run_dir <- file.path(scfg$metadata$log_directory, "runs", run_id)
@@ -457,6 +464,7 @@ job_runtime_details <- function() {
     working_directory = normalizePath(getwd(), winslash = "/", mustWork = TRUE),
     command = commandArgs(trailingOnly = FALSE),
     scheduler_environment = as.list(scheduler_environment),
+    worker_tmpdir = Sys.getenv("TMPDIR", unset = NA_character_),
     container_tmp = list(
       configured_directory = if (nzchar(ctmp_configured)) ctmp_configured else NA_character_,
       resolved_directory = ctmp_resolved,

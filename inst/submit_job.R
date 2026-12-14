@@ -34,6 +34,8 @@ resolved <- BrainGnomes:::resolve_child_sched_args(
   array = args$array
 )
 tracking$scheduler_options <- resolved$command_string
+# The parent can exit before this array starts. Reuse only its stable base.
+tracking$worker_tmp_root <- Sys.getenv("BG_WORKER_TMP_ROOT", unset = "")
 options <- resolved$command_string
 names <- c("pkg_dir", "R_HOME", "BG_RUNTIME_BUNDLE", "BG_RUNTIME_LIBRARY", "BG_RUNTIME_SOURCE", "BG_RUNTIME_LOADER",
            "BG_CONTAINER_TMP_ROOT", "BG_CONTAINER_TMP_MOUNT", "container_tmp_directory", "container_tmp_mount",

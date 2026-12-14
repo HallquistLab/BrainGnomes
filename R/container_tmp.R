@@ -70,8 +70,10 @@ validate_container_tmp_mount <- function(mount = NULL, bind_paths = NULL, max_le
   if (!startsWith(norm, "/")) {
     stop("compute_environment/container_tmp_mount must be an absolute POSIX path starting with '/': ", norm, call. = FALSE)
   }
-  if (grepl("[[:space:]:'\"\\\\]", norm)) {
-    stop("compute_environment/container_tmp_mount contains unsafe characters (whitespace, quotes, or colons): ", norm, call. = FALSE)
+  # Use the same ASCII subset in Bash and R. This also makes the socket
+  # length bound independent of locale and excludes bind/export separators.
+  if (grepl("[^/A-Za-z0-9_.-]", norm, perl = TRUE)) {
+    stop("compute_environment/container_tmp_mount contains unsafe characters: ", norm, call. = FALSE)
   }
   norm <- gsub("/+", "/", norm)
   if (nchar(norm) > 1L) norm <- sub("/+$", "", norm)
@@ -149,6 +151,37 @@ project_container_bind_paths <- function(scfg) {
   unique(candidates)
 }
 
+#' Check the host side of a container bind before constructing a command
+#' @param path Host directory, possibly with a Windows drive prefix.
+#' @return The input path, invisibly.
+#' @noRd
+check_container_host_path <- function(path) {
+  if (any(grepl("[,:[:cntrl:]]", sub("^[A-Za-z]:[/\\\\]", "/", path)))) {
+    stop("Container host paths cannot contain bind or export separators or control characters: ",
+         paste(path, collapse = ", "), call. = FALSE)
+  }
+  invisible(path)
+}
+
+#' Quote literal arguments at the system2 shell boundary
+#' @param values Raw arguments or environment values.
+#' @return Character vector of shell-safe words.
+#' @noRd
+container_shell_words <- function(values) {
+  safe <- grepl("^[A-Za-z0-9_./:@%+=,-]+$", values, perl = TRUE)
+  values[!safe] <- shQuote(values[!safe], type = "sh")
+  unname(values)
+}
+
+#' Render named runtime environment values as shell assignments
+#' @param env Named character vector of runtime variables.
+#' @return Character vector for the env argument of system2.
+#' @noRd
+container_command_env <- function(env) {
+  stopifnot(!is.null(names(env)), all(grepl("^[A-Za-z_][A-Za-z0-9_]*$", names(env))))
+  paste0(names(env), "=", container_shell_words(env))
+}
+
 #' Resolve and optionally verify host and mount container temporary settings
 #'
 #' @param scfg Project configuration list.
@@ -176,7 +209,9 @@ resolve_container_tmp_config <- function(scfg, bind_paths = NULL,
     )
   }
 
+  check_container_host_path(configured_raw)
   host_dir <- normalize_project_path(configured_raw)
+  check_container_host_path(host_dir)
   if (!is_absolute_project_path(host_dir)) {
     stop("compute_environment/container_tmp_directory must resolve to an absolute path: ", host_dir, call. = FALSE)
   }
@@ -215,20 +250,18 @@ ensure_container_tmp_env <- function(scfg, env_variables = NULL) {
     checkmate::test_string(unname(env_variables[["container_tmp_directory"]]), min.chars = 1L)
   has_mount <- !is.null(nms) && "container_tmp_mount" %in% nms &&
     checkmate::test_string(unname(env_variables[["container_tmp_mount"]]), min.chars = 1L)
-  if (has_dir && has_mount) return(env_variables)
-
-  ctmp <- tryCatch(
-    resolve_container_tmp_config(scfg, require_writable = FALSE),
-    error = function(e) NULL
-  )
-  if (is.null(ctmp)) return(env_variables)
-
-  if (!has_dir) {
-    env_variables <- c(env_variables, container_tmp_directory = ctmp$host_directory)
+  # Direct stage callers may supply overrides. Validate the effective values
+  # before the scheduler splits its comma-delimited environment list.
+  if (has_dir) scfg$compute_environment$container_tmp_directory <- env_variables[["container_tmp_directory"]]
+  if (has_mount) scfg$compute_environment$container_tmp_mount <- env_variables[["container_tmp_mount"]]
+  if (is.null(default_container_tmp_directory(scfg)) &&
+      is.null(validate_char(scfg$compute_environment$container_tmp_directory, empty_value = NULL))) {
+    validate_container_tmp_mount(scfg$compute_environment$container_tmp_mount)
+    return(env_variables)
   }
-  if (!has_mount) {
-    env_variables <- c(env_variables, container_tmp_mount = ctmp$mount_target)
-  }
+  ctmp <- resolve_container_tmp_config(scfg, require_writable = FALSE)
+  env_variables["container_tmp_directory"] <- ctmp$host_directory
+  env_variables["container_tmp_mount"] <- ctmp$mount_target
   env_variables
 }
 
@@ -321,6 +354,7 @@ prepare_r_container_tmp <- function(base_dir = NULL, mount_target = NULL,
   }
   resolved_mount <- validate_container_tmp_mount(raw_mount, bind_paths = bind_paths)
 
+  check_container_host_path(configured_base)
   # Ensure base directory exists and is writable on this node, then resolve physical alias
   if (!dir.exists(configured_base)) {
     ok_mkdir <- dir.create(configured_base, recursive = TRUE, showWarnings = FALSE)
@@ -333,6 +367,7 @@ prepare_r_container_tmp <- function(base_dir = NULL, mount_target = NULL,
   }
   resolved_base <- normalizePath(configured_base, winslash = "/", mustWork = TRUE)
 
+  check_container_host_path(resolved_base)
   bg_r_ctmp_counter$seq <- bg_r_ctmp_counter$seq + 1L
   run_id <- Sys.getenv("BG_RUN_ID", unset = "")
   attempt_id <- Sys.getenv("BG_ATTEMPT_ID", unset = "")
@@ -367,7 +402,7 @@ prepare_r_container_tmp <- function(base_dir = NULL, mount_target = NULL,
   probe <- tempfile(pattern = ".probe-", tmpdir = host_dir)
   probe_ok <- tryCatch({
     writeLines("ok", probe)
-    unlink(probe)
+    unlink(probe, expand = FALSE)
     TRUE
   }, error = function(e) FALSE)
   if (!isTRUE(probe_ok)) {
@@ -418,7 +453,6 @@ prepare_r_container_tmp <- function(base_dir = NULL, mount_target = NULL,
     mount_target = resolved_mount,
     bind_spec = paste0(host_dir, ":", resolved_mount),
     env = env_vec,
-    env_strings = paste0(names(env_vec), "=", unname(env_vec)),
     receipt_path = receipt_path,
     receipt = receipt
   )
@@ -466,7 +500,7 @@ finish_r_container_tmp <- function(state, exit_code = 0L, signal = NULL) {
     } else {
       err_msg <- NULL
       rm_status <- tryCatch(
-        unlink(state$host_dir, recursive = TRUE, force = TRUE),
+        unlink(state$host_dir, recursive = TRUE, force = TRUE, expand = FALSE),
         error = function(e) {
           err_msg <<- conditionMessage(e)
           1L
@@ -492,4 +526,27 @@ finish_r_container_tmp <- function(state, exit_code = 0L, signal = NULL) {
   receipt$cleanup_error <- cleanup_error
   write_container_tmp_receipt(receipt, state$receipt_path)
   invisible(receipt)
+}
+
+#' Execute one FSL probe or command with private scratch
+#' @param image FSL container path.
+#' @param command Raw in-container argv.
+#' @param label Invocation label used in diagnostics.
+#' @param binds Additional normalized host directories for the payload.
+#' @param stdout,stderr Output destinations for system2.
+#' @return Output or status from system2, with the actual exit code recorded.
+#' @noRd
+run_fsl_container <- function(image, command, label, binds = character(), stdout, stderr) {
+  state <- prepare_r_container_tmp(bind_paths = binds, invocation_label = label)
+  status <- 1L
+  on.exit(finish_r_container_tmp(state, status), add = TRUE)
+  args <- c("exec", "--cleanenv", "--containall", "-B", state$bind_spec,
+            if (length(binds)) as.vector(rbind("-B", binds)), image, command)
+  result <- suppressWarnings(system2("singularity", container_shell_words(args),
+                                     stdout = stdout, stderr = stderr,
+                                     env = container_command_env(state$env)))
+  status <- if (is.character(result)) {
+    if (is.null(attr(result, "status"))) 0L else attr(result, "status")
+  } else as.integer(result)
+  result
 }

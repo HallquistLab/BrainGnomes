@@ -106,6 +106,13 @@ test_that("validate_container_tmp_mount rejects unsafe roots, bad syntax, long p
   expect_error(validate_container_tmp_mount("/c tmp"), "unsafe characters")
   expect_error(validate_container_tmp_mount(paste0("/", strrep("a", 33L))), "too long")
 
+  for (bad in c("/comma,x", "/glob*", "/semi;colon", paste0("/", strrep("\u754c", 31L)))) {
+    expect_error(validate_container_tmp_mount(bad), "unsafe characters")
+  }
+  for (bad in c("/tmp/x,y", "/tmp/x:y", "/tmp/x\ny")) {
+    expect_error(check_container_host_path(bad), "bind or export separators")
+  }
+
   # Unsafe system paths including /tmp and /var/tmp
   for (bad in c("/tmp", "/tmp/sub", "/var", "/var/tmp", "/etc", "/usr", "/usr/local",
                 "/opt/tmp", "/home/user", "/dev/shm", "/proc", "/sys", "/run", "/mnt/tmp")) {
@@ -182,6 +189,9 @@ test_that("validate_project_config and submission preflight reject bad mount or 
 
   # Invalid mount rejected by validate_project_config
   bad_mount <- make_cfg(ctmp_mount = "/tmp")
+  expect_error(ensure_container_tmp_env(bad_mount), "unsafe system path")
+  expect_error(ensure_container_tmp_env(bad_mount, c(container_tmp_directory = "/host,bad",
+                                                     container_tmp_mount = "/ctmp")), "separators")
   res_bad_mount <- validate_project_config(bad_mount, quiet = TRUE)
   expect_false(isTRUE(res_bad_mount$valid))
   expect_true("compute_environment/container_tmp_mount" %in% res_bad_mount$issues$field)
@@ -253,6 +263,8 @@ test_that("shell helper manages private dirs, long paths, Python Manager sockets
     "#!/usr/bin/env bash",
     "set -euo pipefail",
     sprintf("source %s", shQuote(shell_fn)),
+    "export TMPDIR=$container_tmp_directory SINGULARITY_TMPDIR=''",
+    "unset APPTAINER_TMPDIR BG_ACTIVE_CONTAINER_TMP_HOST",
     "bg_container_tmp_prepare /data/bids /data/out",
     "printf 'HOST_DIR=%s\\n' \"$bg_ctmp_host_dir\"",
     "printf 'MOUNT=%s\\n' \"$bg_ctmp_mount\"",
@@ -265,7 +277,10 @@ test_that("shell helper manages private dirs, long paths, Python Manager sockets
     "printf 'RECEIPT=%s\\n' \"$bg_ctmp_receipt_path\"",
     "echo 'payload-data' > \"$bg_ctmp_host_dir/payload.txt\"",
     "test -f \"$bg_ctmp_host_dir/payload.txt\"",
-    "bg_container_tmp_finish 0"
+    "bg_container_tmp_finish 0",
+    '[[ "$TMPDIR" == "$container_tmp_directory" && -z "$SINGULARITY_TMPDIR" ]]',
+    '[[ -z "${APPTAINER_TMPDIR+x}" && -z "${BG_ACTIVE_CONTAINER_TMP_HOST+x}" ]]',
+    'rmdir "$(mktemp -d)"'
   ), probe_script)
   Sys.chmod(probe_script, mode = "0755")
 
@@ -696,6 +711,36 @@ test_that("all HPC container scripts (Slurm and PBS) bind /ctmp, pass both TMPDI
     expect_identical(rec$host_directory, kv$TMPDIR)
     expect_identical(rec$container_mount, "/ctmp")
     expect_identical(rec$cleanup_action, "removed")
+
+    if (startsWith(script_name, "prefetch_templates")) {
+      unlink(cap)
+      before <- list.files(ctmp_base)
+      preview <- system2("bash", shQuote(script_path), env = c(env, "debug_pipeline=1"),
+                         stdout = TRUE, stderr = TRUE)
+      expect_null(attr(preview, "status"), info = paste(preview, collapse = "\n"))
+      expect_false(file.exists(cap))
+      expect_identical(list.files(ctmp_base), before)
+    }
+
+    if (grepl("^(fmriprep|aroma)_subject", script_name)) {
+      for (exit_code in c(7L, 0L)) {
+        unlink(c(receipts, file.path(root, paste0(script_name, ".out"))))
+        # Only one of the log token and the process status indicates success.
+        retry_env <- sub("^MOCK_SINGULARITY_EXIT=0$", paste0("MOCK_SINGULARITY_EXIT=", exit_code), env)
+        if (exit_code == 0L) retry_env <- retry_env[!startsWith(retry_env, "MOCK_SUCCESS_TOKEN=")]
+        retry <- suppressWarnings(system2("bash", shQuote(script_path), env = retry_env,
+                                          stdout = TRUE, stderr = TRUE))
+        verdict <- as.integer(exit_code == 0L)
+        expect_identical(value_or_default(attr(retry, "status"), 0L), verdict, info = script_name)
+        receipts <- list.files(rec_dir, pattern = "^container-tmp-.*\\.json$", full.names = TRUE)
+        expect_length(receipts, 1L)
+        retained <- jsonlite::read_json(receipts[[1L]], simplifyVector = TRUE)
+        expect_identical(retained$payload_exit_code, exit_code)
+        expect_identical(retained$application_status, verdict)
+        expect_identical(retained$cleanup_action, "retained")
+        expect_true(dir.exists(retained$host_directory))
+      }
+    }
   }
 
   for (suffix in c("sbatch", "pbs")) {
@@ -781,6 +826,17 @@ test_that("all HPC container scripts (Slurm and PBS) bind /ctmp, pass both TMPDI
       check_tf = TRUE
     )
   }
+})
+
+test_that("prefetch preserves literal arguments and environment values through the shell", {
+  skip_on_os("windows")
+  runtime <- file.path(withr::local_tempdir(), "test runtime")
+  writeLines(c("#!/bin/sh", 'printf "%s\\n" "$TMPDIR" "$@"'), runtime)
+  Sys.chmod(runtime, "0755")
+  path <- "/project/worker's scratch $USER"
+  args <- c("--output-spaces", "T1w MNI152NLin6Asym", "-B", paste0(path, ":/ctmp"), "", "*")
+  observed <- run_prefetch_query_plan_command(runtime, args, c(TMPDIR = path))
+  expect_identical(observed, c(path, args))
 })
 
 test_that("R container callers (resolve_prefetch_query_plan and run_fsl_command) use private /ctmp binds and cleanup/retention policy", {
@@ -891,6 +947,7 @@ test_that("R container callers (resolve_prefetch_query_plan and run_fsl_command)
   expect_false(dir.exists(host_bound))
 
   # 3. run_fsl_command binds /ctmp and sets --cleanenv --containall + all 5 TMPDIR vars across all 3 invocations
+  ctmp_base <- file.path(ctmp_base, "worker's scratch")
   fsl_bin <- file.path(root, "fsl_mock_bin")
   dir.create(fsl_bin, recursive = TRUE)
   fsl_cap <- file.path(root, "fsl_singularity_calls.log")
@@ -902,8 +959,8 @@ test_that("R container callers (resolve_prefetch_query_plan and run_fsl_command)
       "printf 'ARGS=%%s|TMPDIR=%%s|ATMP=%%s|STMP=%%s|AETMP=%%s|SETMP=%%s\\n' \"$*\" \"${TMPDIR:-}\" \"${APPTAINER_TMPDIR:-}\" \"${SINGULARITY_TMPDIR:-}\" \"${APPTAINERENV_TMPDIR:-}\" \"${SINGULARITYENV_TMPDIR:-}\" >> %s",
       shQuote(fsl_cap)
     ),
-    "if [[ \"$*\" == *\"printenv FSLDIR\"* ]]; then echo '/opt/fsl'; exit 0; fi",
-    "if [[ \"$*\" == *\"test -f \"* ]]; then exit 0; fi",
+    "if [[ \"$*\" == *\"printenv FSLDIR\"* ]]; then echo '/opt/fsl'; exit \"${MOCK_DIR_EXIT:-0}\"; fi",
+    "if [[ \"$*\" == *\"test -f \"* ]]; then exit \"${MOCK_CONF_EXIT:-0}\"; fi",
     "exit \"${MOCK_FSL_EXIT:-0}\""
   ), fake_fsl_sing)
   Sys.chmod(fake_fsl_sing, mode = "0755")
@@ -925,6 +982,7 @@ test_that("R container callers (resolve_prefetch_query_plan and run_fsl_command)
   expect_identical(as.integer(rc_fsl), 0L)
   call_lines <- readLines(fsl_cap, warn = FALSE)
   expect_identical(length(call_lines), 3L)
+  expect_length(unique(sub("^.*TMPDIR=([^|]+)\\|.*$", "\\1", call_lines)), 3L)
   for (ln in call_lines) {
     expect_true(grepl("--cleanenv", ln, fixed = TRUE))
     expect_true(grepl("--containall", ln, fixed = TRUE))
@@ -946,6 +1004,19 @@ test_that("R container callers (resolve_prefetch_query_plan and run_fsl_command)
   fail_lines <- readLines(fsl_cap, warn = FALSE)
   fail_host_dir <- sub("^.*TMPDIR=([^|]+)\\|.*$", "\\1", fail_lines[[length(fail_lines)]])
   expect_true(dir.exists(fail_host_dir))
+
+  withr::local_envvar(c(MOCK_DIR_EXIT = "9", MOCK_CONF_EXIT = "8"))
+  expect_error(run_fsl_command("fslmaths", fsl_img = fake_img), "Cannot find FSLDIR")
+  Sys.setenv(MOCK_DIR_EXIT = "0")
+  expect_error(run_fsl_command("fslmaths", fsl_img = fake_img), "invalid")
+  records <- lapply(list.files(rec_dir, pattern = "^container-tmp-.*\\.json$", full.names = TRUE),
+                    jsonlite::read_json, simplifyVector = TRUE)
+  for (code in c(5L, 8L, 9L)) {
+    matching <- Filter(function(rec) identical(rec$payload_exit_code, code), records)
+    expect_length(matching, 1L)
+    expect_identical(matching[[1L]]$cleanup_action, "retained")
+    expect_true(dir.exists(matching[[1L]]$host_directory))
+  }
 })
 
 test_that("worker bundles, job manifests, runtime receipts, provenance, and submit_job.R propagate container_tmp", {

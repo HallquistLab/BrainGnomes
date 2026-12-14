@@ -353,7 +353,12 @@ validate_project <- function(scfg = list(), quiet = FALSE, correct_problems = FA
 
   ctmp_dir_raw <- validate_char(scfg$compute_environment$container_tmp_directory, empty_value = NULL)
   if (!is.null(ctmp_dir_raw)) {
-    ctmp_dir_norm <- tryCatch(normalize_project_path(ctmp_dir_raw), error = function(e) NULL)
+    ctmp_dir_norm <- tryCatch({
+      check_container_host_path(ctmp_dir_raw)
+      normalized <- normalize_project_path(ctmp_dir_raw)
+      check_container_host_path(normalized)
+      normalized
+    }, error = function(e) NULL)
     if (!checkmate::test_string(ctmp_dir_norm) || !is_absolute_project_path(ctmp_dir_norm)) {
       message("Invalid compute_environment/container_tmp_directory: must resolve to an absolute path.")
       gaps <- c(gaps, "compute_environment/container_tmp_directory")

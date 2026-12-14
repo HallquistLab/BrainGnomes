@@ -1043,13 +1043,9 @@ find_container_runtime <- function() {
 }
 
 run_prefetch_query_plan_command <- function(runtime, cmd_args, env) {
-  env_strings <- if (!is.null(names(env)) && any(nzchar(names(env)))) {
-    paste0(names(env), "=", unname(env))
-  } else {
-    as.character(env)
-  }
   tryCatch(
-    suppressWarnings(system2(runtime, cmd_args, stdout = TRUE, stderr = TRUE, env = env_strings)),
+    suppressWarnings(system2(runtime, container_shell_words(cmd_args),
+                             stdout = TRUE, stderr = TRUE, env = container_command_env(env))),
     error = function(e) structure(character(0), status = 1L)
   )
 }
@@ -1075,6 +1071,7 @@ resolve_prefetch_query_plan <- function(container_path, script_path, requested_s
     script_dir,
     normalizePath(summary_dir, winslash = "/", mustWork = TRUE)
   ))
+  check_container_host_path(bind_dirs)
   ctmp <- prepare_r_container_tmp(
     base_dir = container_tmp_directory,
     mount_target = container_tmp_mount,
