@@ -1017,15 +1017,24 @@ test_that("sealed helpers persist manifests directly with an unusable inherited 
 test_that("retry clamping, signal budget cap, normalized DB paths, corrupt runtime JSON, and empty manifests work cleanly", {
   fixture <- make_submission_fixture()
 
-  # Clamped jitter retries within a short budget rather than aborting on attempt 1.
+  # Keep real jitter but simulate elapsed time. On a busy runner the OS
+  # can wake a real sleep after this deliberately short deadline.
+  elapsed <- 0
+  retry <- retry_sqlite_busy
+  environment(retry) <- list2env(list(
+    proc.time = function() c(elapsed = elapsed),
+    Sys.sleep = function(seconds) elapsed <<- elapsed + seconds
+  ), parent = environment(retry))
   attempts <- 0L
-  suppressMessages(res <- retry_sqlite_busy(function() {
+  suppressMessages(res <- retry(function() {
     attempts <<- attempts + 1L
     if (attempts == 1L) stop("database is locked")
     "ok"
   }, timeout = 0.2))
   expect_identical(res, "ok")
   expect_identical(attempts, 2L)
+  expect_gt(elapsed, 0)
+  expect_lte(elapsed, 0.2 - 0.02)
 
   # Signal termination caps retry budget to <= 5s (well inside Slurm KillWait).
   attempt <- register_submission_fixture(fixture)
