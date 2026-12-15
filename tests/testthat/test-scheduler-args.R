@@ -31,7 +31,10 @@ make_sched_test_cfg <- function(root, scheduler = "slurm",
   container <- dummy_file("containers/app.sif")
   license <- dummy_file("license.txt")
   heuristic <- dummy_file("heuristic.py")
-  validator <- dummy_file("bin/bids-validator", executable = TRUE)
+  # On Windows an extensionless shell script fails file.access(path, 1)
+  # even after chmod. This fixture checks the path without running it.
+  validator <- if (.Platform$OS.type == "windows") unname(Sys.which("Rscript")) else
+    dummy_file("bin/bids-validator", executable = TRUE)
   flywheel <- dummy_file("bin/flyw", executable = TRUE)
 
   cfg$compute_environment$fmriprep_container <- container
@@ -386,7 +389,8 @@ test_that("implicit stages register in load, validation, preview, and merge defa
 
   yaml_path <- write_project_config(cfg, overwrite = TRUE)
   loaded <- load_project(yaml_path, validate = TRUE)
-  expect_true(attr(loaded, "validation")$valid)
+  expect_true(attr(loaded, "validation")$valid,
+    info = paste(capture.output(print(attr(loaded, "validation")$issues)), collapse = "\n"))
   # Legacy fsaverage migrated cleanly into fsaverage_setup
   expect_false("fsaverage" %in% names(loaded))
   expect_equal(loaded$fsaverage_setup$memgb, 12)
