@@ -87,6 +87,10 @@ test_that("withheld retries are opt-in and limited to the original and unsuperse
   expect_equal(plan$config$bids_conversion$dicom_preflight, "full")
   expect_true("submit_subjects" %in% plan$jobs$stage)
   expect_true(plan$provenance_context$include_withheld)
+  saved <- file.path(cfg$metadata$project_directory, "retry.yaml")
+  write_project_plan(plan, saved)
+  local_mocked_bindings(run_project = function(scfg, ...) dicom_preflight_mode(scfg))
+  expect_identical(submit_project_plan(saved), "full")
   for (ses in c("a", "b")) {
     insert_tracked_job(cfg$metadata$sqlite_db, paste0("20", ses), list(
       job_name = paste0("bids_conversion_sub-01_ses-", ses), sequence_id = "two",
@@ -102,6 +106,7 @@ test_that("withheld retries are opt-in and limited to the original and unsuperse
   expect_equal(project$runs$status[project$runs$run_id == "one"], "WITHHELD")
   expect_equal(nrow(inspect_project(cfg, "one")$withheld), 2L)
   expect_error(retry_project_run(cfg, "one", include_withheld = TRUE), "No retryable")
+  expect_error(submit_project_plan(saved), "Retry scope has changed")
 })
 
 test_that("a malformed historical DICOM report cannot drive a retry", {
@@ -110,6 +115,21 @@ test_that("a malformed historical DICOM report cannot drive a retry", {
   expect_warning(x <- inspect_project(cfg), "Cannot read DICOM")
   expect_equal(nrow(x$jobs), 1L)
   expect_error(suppressWarnings(retry_project_run(cfg, "one", include_withheld = TRUE)), "Cannot read DICOM")
+})
+
+test_that("current reports must agree with the original pre-screening selection", {
+  cfg <- withheld_fixture(withr::local_tempdir())
+  path <- file.path(run_provenance_directory(cfg, "one"), "dicom-preflight.json")
+  report <- jsonlite::read_json(path, simplifyVector = TRUE)
+  report$run_id <- "one"
+  jsonlite::write_json(report, path, na = "null")
+  expect_identical(unique(withheld_retry_units(cfg, "one")$sub_id), "01")
+  report$ses_id[1] <- "unrequested"
+  jsonlite::write_json(report, path, na = "null")
+  expect_error(withheld_retry_units(cfg, "one"), "original subject selection")
+  report$status[1] <- "ok"
+  jsonlite::write_json(report, path, na = "null")
+  expect_error(withheld_retry_units(cfg, "one"), "Cannot read DICOM")
 })
 
 test_that("an exact conversion retry cannot silently use BIDS when raw inputs disappear", {

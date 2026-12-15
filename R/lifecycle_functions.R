@@ -979,6 +979,20 @@ submit_project_plan <- function(plan, debug = FALSE, log_level = "INFO") {
   attr(scfg, "retry_work_units") <- normalize_retry_work_units(request$work_units)
   context <- plan$provenance_context
   if (is.null(context)) context <- list()
+  if (isTRUE(context$include_withheld)) {
+    # A saved preview may outlive a separate recovery. Compare the exact
+    # units again before force-submitting any work from this plan.
+    source <- context$parent_run_id
+    held <- withheld_retry_units(scfg, source)
+    current <- retry_request_from_jobs(.get_run_jobs_data(scfg, source),
+      isTRUE(context$include_blocked), held)$work_units
+    planned <- attr(scfg, "retry_work_units", exact = TRUE)
+    if (is.null(planned) || nrow(current) != nrow(planned) ||
+        nrow(unique(rbind(current, planned))) != nrow(planned)) {
+      stop("Retry scope has changed. Preview retry_project_run() again.", call. = FALSE)
+    }
+    if (!is.null(held)) scfg$bids_conversion$dicom_preflight <- "full"
+  }
   attr(scfg, "provenance_context") <- utils::modifyList(context, list(
     interface = if (checkmate::test_string(attr(plan, "source_file"))) {
       "saved_plan"

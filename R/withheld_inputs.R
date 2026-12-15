@@ -16,9 +16,16 @@ read_withheld_inputs <- function(directory, id, strict = FALSE) {
         any(!grepl("^[A-Za-z0-9]+$", report$sub_id)) ||
         any(!is.na(report$ses_id) & !grepl("^[A-Za-z0-9]+$", report$ses_id)) ||
         !all(report$route %in% c("withheld", "conversion", "existing_pending_validation")) ||
+        !all(report$status %in% c("ok", "provisional", "quarantine", "warning")) ||
         !all(grepl("^[a-z_]*$", report$issue)) ||
         ("run_id" %in% names(report) && !all(report$run_id %in% id))) {
       stop("Invalid report")
+    }
+    # A companion session can only be excluded alongside a quarantined
+    # session for the same participant.
+    blocked <- report$route == "withheld"
+    if (!all(report$sub_id[blocked] %in% report$sub_id[blocked & report$status == "quarantine"])) {
+      stop("Inconsistent DICOM exclusion")
     }
     # A validated, published alternative can resolve an earlier exclusion.
     alternative <- report$route == "existing_pending_validation"
@@ -33,7 +40,8 @@ read_withheld_inputs <- function(directory, id, strict = FALSE) {
     # In mixed runs one bad session also withholds the participant's siblings.
     issue <- ifelse(held$status == "quarantine", held$issue, "other_session_withheld")
     unique(data.frame(run_id = id, sub_id = held$sub_id, ses_id = as.character(held$ses_id),
-      issue = issue, withheld = held$route == "withheld", stringsAsFactors = FALSE))
+      issue = issue, withheld = held$route == "withheld",
+      identified = "run_id" %in% names(report), stringsAsFactors = FALSE))
   }, error = function(e) {
     msg <- paste("Cannot read DICOM preflight evidence for run", id)
     if (strict) stop(msg, call. = FALSE)
@@ -148,6 +156,13 @@ withheld_retry_units <- function(scfg, id) {
       !all(steps %in% supported_project_steps())) {
     stop("Cannot establish the original DICOM retry scope.")
   }
+  # Controllers that embed the run ID also retain the full pre-screening
+  # selection. Never expand that selection from a mismatched report.
+  subjects <- record$execution$subjects
+  if (all(report$identified) && (!is.data.frame(subjects) ||
+      !all(withheld_key(held) %in% withheld_key(subjects)))) {
+    stop("Withheld inputs do not match the original subject selection.")
+  }
   conversions <- transform(held, stage = "bids_conversion", stream = NA_character_)
   exact <- normalize_retry_work_units(request$work_units)
   if (!is.null(exact)) {
@@ -160,7 +175,6 @@ withheld_retry_units <- function(scfg, id) {
   }
   # Older controllers saved only eligible subjects. The preflight report
   # supplies withheld raw sessions even when those rows are absent there.
-  subjects <- record$execution$subjects
   sessions <- held
   if (is.data.frame(subjects)) {
     selected <- subjects[subjects$sub_id %in% held$sub_id, c("sub_id", "ses_id"), drop = FALSE]
