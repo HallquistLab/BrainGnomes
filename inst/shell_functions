@@ -121,12 +121,32 @@ run_flywheel_transfer() {
   local -a args=()
   while IFS= read -r -d '' arg; do
     args+=("$arg")
-  done < <(printf '%s' "$flywheel_argv" | base64 -d)
-  [[ ${#args[@]} -gt 0 ]] || return 1
+  done < <(printf '%s' "$flywheel_argv" | base64 -d && printf 'decoded\0')
+  # A process substitution hides the decoder's exit status. Require both
+  # a successful decode and the exact number of complete NUL-delimited words.
+  if [[ ! "$flywheel_argc" =~ ^[1-9][0-9]*$ || ${#args[@]} -ne $((flywheel_argc + 1)) ||
+        "${args[flywheel_argc]}" != decoded ]]; then
+    printf 'Incomplete Flywheel command arguments.\n' >&2
+    return 1
+  fi
+  unset 'args[flywheel_argc]'
   if [[ "$flywheel_builtin_rules" == TRUE ]]; then
     args+=(--rule-set "$pkg_dir/extdata/flywheel_dicom.yaml")
   fi
   rel ${rel_flag:+"$rel_flag"} "$flywheel_cmd" "${args[@]}"
+}
+
+# Stream the application output to the scheduler and keep an invocation-local
+# copy for the success check. PBS may spool stdout until the job exits, and a
+# Slurm requeue may append to an earlier execution's log. Preserve the process
+# exit code separately from the application's success message.
+bg_log_application() {
+  if [[ "${debug_pipeline:-0}" == 1 ]]; then
+    rel "$@"
+    return $?
+  fi
+  rel "$@" | tee "$bg_ctmp_host_dir/application.stdout"
+  return "${PIPESTATUS[0]}"
 }
 
 run_bg_and_wait() {

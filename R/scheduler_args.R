@@ -517,6 +517,10 @@ torque_option_table <- function() {
          conflict_group = NULL, controller_scope = "none", render_flag = "-d", render_style = "space", order_rank = 200L),
     list(key = "keep", aliases = c("-k"), takes_value = "required", repeatable = FALSE,
          conflict_group = NULL, controller_scope = "none", render_flag = "-k", render_style = "space", order_rank = 200L),
+    list(key = "suppress-id", aliases = c("-z"), takes_value = "none", repeatable = FALSE,
+         conflict_group = NULL, controller_scope = "always_forbidden", render_flag = "-z", render_style = "flag", order_rank = 200L),
+    list(key = "interactive", aliases = c("-I"), takes_value = "none", repeatable = FALSE,
+         conflict_group = NULL, controller_scope = "always_forbidden", render_flag = "-I", render_style = "flag", order_rank = 200L),
     list(key = "export-all", aliases = c("-V"), takes_value = "none", repeatable = FALSE,
          conflict_group = NULL, controller_scope = "none", render_flag = "-V", render_style = "flag", order_rank = 210L),
     list(key = "hold", aliases = c("-h"), takes_value = "none", repeatable = FALSE,
@@ -672,6 +676,11 @@ parse_torque_w_entries <- function(raw_value, source) {
   for (part in parts) {
     eq <- regexpr("=", part, fixed = TRUE)[[1L]]
     attr_key <- if (eq > 0L) tolower(trimws(substr(part, 1L, eq - 1L))) else tolower(trimws(part))
+    if (identical(attr_key, "block") &&
+        !tolower(trimws(substring(part, eq + 1L))) %in% c("false", "no", "0")) {
+      stop("Blocking PBS submission in ", source,
+           " conflicts with controller-owned asynchronous job tracking.", call. = FALSE)
+    }
     if (identical(attr_key, "depend")) {
       stop(
         "Scheduler option '-W ", part, "' in ", source,
@@ -846,6 +855,12 @@ parse_scheduler_tokens <- function(tokens, scheduler = "slurm",
       if (!startsWith(tok, "--") && nchar(tok) > 2L) {
         short_flag <- substr(tok, 1L, 2L)
         spec_short <- torque_option_lookup(short_flag)
+        # Combined switches can conceal -z, -I or a controller-owned option.
+        if (!is.null(spec_short) && identical(spec_short$takes_value, "none")) {
+          flag <- short_flag
+          tokens <- append(tokens, paste0("-", substring(tok, 3L)), after = i)
+          n <- n + 1L
+        }
         if (!is.null(spec_short) && identical(spec_short$takes_value, "required")) {
           flag <- short_flag
           has_eq <- TRUE

@@ -261,3 +261,27 @@ test_that("independent submissions wait for all sessions of only their own parti
   expect_null(attr(cfg, "per_participant"))
   expect_identical(heudiconv_options(cfg), "--minmeta -b --bids=notop")
 })
+
+test_that("publication exclusions stay visible and cannot expand DICOM retries", {
+  cfg <- withheld_fixture(withr::local_tempdir())
+  path <- run_provenance_directory(cfg, "one")
+  jsonlite::write_json(list(generation = "one", eligible = I("03"),
+    rejected = list("02" = "private diagnostic path")), file.path(path, "publication.json"),
+    auto_unbox = TRUE)
+  x <- inspect_project(cfg, "one")
+  expect_equal(x$overview$n_withheld, 2L)
+  subject <- inspect_project(cfg, "one", subject_id = "02")
+  expect_identical(subject$overview$overall_status, "WITHHELD")
+  expect_identical(subject$withheld$issue, "publication_rejected")
+  expect_identical(unique(withheld_retry_units(cfg, "one")$sub_id), "01")
+  later <- run_provenance_directory(cfg, "two")
+  dir.create(later)
+  jsonlite::write_json(list(generation = "two", eligible = I("02"), rejected = setNames(list(), character())),
+    file.path(later, "publication.json"), auto_unbox = TRUE)
+  reports <- project_withheld_inputs(cfg, c("two", "one"), x$jobs, "02")
+  expect_equal(nrow(reports$current), 0L)
+  expect_equal(nrow(reports$history), 1L)
+  writeLines('{"generation":"two","eligible":[true],"rejected":{}}', file.path(later, "publication.json"))
+  expect_warning(invalid <- read_publication_decisions(later, "two"), "Cannot read")
+  expect_null(invalid)
+})

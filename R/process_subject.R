@@ -285,6 +285,10 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
     if (!staged && !isTRUE(scfg$force)) {
       complete <- if (name == "bids_conversion") {
         is_step_complete(scfg, sub_id, ses_id, name)$complete
+      } else if (file_exists && !session_level) {
+        # AROMA may intentionally clean files from the shared derivative tree.
+        # Require the directory and check tracking without rechecking every file.
+        is_step_complete(scfg, sub_id, step_name = name, verify_manifest = FALSE)$complete
       } else file_exists
       if (complete) {
         to_log(lg, "info", "Skipping completed {name_tag} for {sub_id} because force = FALSE.")
@@ -293,11 +297,11 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
     }
 
     # clear existing complete file if we are starting over on this step
-    if (!staged && file_exists) {
+    if (!staged && !isTRUE(scfg$debug) && file_exists) {
       to_log(lg, "info", "Removing existing .complete file: {complete_file}")
       unlink(complete_file)
     }
-    if (!staged && isTRUE(scfg$force) && fail_exists) {
+    if (!staged && !isTRUE(scfg$debug) && isTRUE(scfg$force) && fail_exists) {
       to_log(lg, "info", "Removing existing .fail file: {fail_file}")
       unlink(fail_file)
     }

@@ -34,7 +34,8 @@ the scheduler.}
 A \code{bg_project_inspection} object. Its \code{overview}, \code{stages},
 \code{active}, \code{reconciliation}, \code{subjects}, \code{subject_stages}, \code{runs},
 \code{attempts}, \code{submissions}, and \code{jobs} elements are data frames suitable for programmatic
-queries. The \code{withheld} table lists DICOM inputs excluded before scheduling,
+queries. The \code{withheld} table lists DICOM inputs excluded before scheduling and
+participants excluded at publication (\code{publication_rejected}, no session),
 with run, subject, session and issue code. \code{overview$n_withheld} counts
 distinct affected participants. Unscheduled sessions have no job or attempt.
 Use \code{summary(x, by = "withheld")} or select a historical run to review them.

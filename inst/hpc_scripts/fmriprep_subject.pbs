@@ -108,7 +108,7 @@ bg_container_tmp_prepare "$bg_bids_bind" "$loc_scratch" "$loc_mrproc_root" "$tem
 (
   set +eE
   trap - ERR
-  rel $rel_flag $log_flag singularity run --cleanenv --containall --net --network none -B "$bg_ctmp_bind" -B "$bg_bids_bind" -B "$loc_scratch" \
+  bg_log_application $rel_flag $log_flag singularity run --cleanenv --containall --net --network none -B "$bg_ctmp_bind" -B "$bg_bids_bind" -B "$loc_scratch" \
     -B "$loc_mrproc_root" -B "$templateflow_home" -B "$fs_dir" "$fmriprep_container" \
     "$loc_bids_root" "$loc_mrproc_root/" participant \
     $cli_options # all options setup by submit_fmriprep()
@@ -117,13 +117,16 @@ cmd_pid=$!
 run_bg_and_wait "$cmd_pid" cmd_status
 
 # fmriprep may exit non-zero even when it completes successfully.
-success=$(grep -q "fMRIPrep finished successfully!" "$stdout_log" && echo 0 || echo 1)
+success=1
+if [[ $debug_pipeline -eq 1 ]] || grep -Fq "fMRIPrep finished successfully!" "$bg_ctmp_host_dir/application.stdout"; then
+  success=0
+fi
 bg_container_tmp_finish "$cmd_status" "" "$success"
 
 log_message DEBUG "Exit status of fmriprep is $cmd_status, success is $success"
 
 if [[ $success -eq 0 ]]; then
-  cleanup_fail_marker "$complete_file"
+  [[ $debug_pipeline -eq 0 ]] && cleanup_fail_marker "$complete_file"
   [[ $debug_pipeline -eq 0 ]] && bg_complete_marker "$complete_file" "$out_dir"
   bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
   log_message INFO "Finished fmriprep for subject $sub_id $ses_str (time elapsed: $(time_elapsed))"

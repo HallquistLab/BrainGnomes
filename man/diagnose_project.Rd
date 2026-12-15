@@ -47,7 +47,7 @@ returns the selected result from the guided browser, usually invisibly.
 \description{
 Reports unresolved failed, cancelled, and blocked work, submission outcomes
 requiring review, and recorded scheduler or timing discrepancies. It locates
-matching job logs. The \code{withheld} table reports unscheduled DICOM exclusions
+matching job logs. The \code{withheld} table reports DICOM preflight and BIDS publication exclusions
 separately from job failures. It is empty for a specific scheduler job.
 In an interactive R session, the default opens the guided dependency
 and log browser. In a non-interactive session, the default returns a

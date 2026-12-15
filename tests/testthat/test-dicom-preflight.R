@@ -46,6 +46,10 @@ test_that("directory collisions are caught before dispatch even with screening o
   cfg$bids_conversion$dicom_preflight <- "off"
   selection <- data.frame(sub_id = c("02", "02"))
   expect_equal(nrow(discover_project_subjects(cfg, "bids_conversion", selection)), 1L)
+  overlapping <- data.frame(sub_id = c("02", "02"), ses_id = c("", "b"))
+  expect_error(check_conversion_targets(overlapping), "sessionless")
+  overlapping$ses_id <- c("a", "..")
+  expect_error(check_conversion_targets(overlapping), "letters and digits")
   dir.create(file.path(cfg$metadata$dicom_directory, "raw-02-repeat"))
   subjects <- discover_project_subjects(cfg, "bids_conversion", selection)
   expect_equal(nrow(subjects), 2L)

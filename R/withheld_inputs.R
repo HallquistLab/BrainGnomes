@@ -50,27 +50,68 @@ read_withheld_inputs <- function(directory, id, strict = FALSE) {
   })
 }
 
-#' Find unresolved DICOM exclusions in a scope ordered newest run first
+#' Read participant decisions without exposing private paths in publisher errors
+#' @param directory Run directory containing the publisher report.
+#' @param id Expected run identifier.
+#' @return One row per decision, or NULL for a missing, debug or invalid report.
+#' @noRd
+read_publication_decisions <- function(directory, id) {
+  path <- file.path(directory, "publication.json")
+  if (!file.exists(path)) return(NULL)
+  tryCatch({
+    report <- jsonlite::read_json(path)
+    if (isTRUE(report$debug)) return(NULL)
+    if (!is.list(report$eligible) || !is.list(report$rejected) ||
+        !all(vapply(report$eligible, checkmate::test_string, logical(1L)))) {
+      stop("Invalid publication report")
+    }
+    accepted <- unlist(report$eligible, use.names = FALSE)
+    rejected <- names(report$rejected)
+    subjects <- c(rejected, accepted)
+    if (!identical(report$generation, id) || length(rejected) != length(report$rejected) ||
+        anyDuplicated(subjects) || anyNA(subjects) || any(!grepl("^[A-Za-z0-9]+$", subjects))) {
+      stop("Invalid publication report")
+    }
+    if (!length(subjects)) return(NULL)
+    data.frame(run_id = id, sub_id = subjects, ses_id = NA_character_,
+               issue = "publication_rejected", withheld = subjects %in% rejected)
+  }, error = function(e) {
+    warning("Cannot read BIDS publication decisions for run ", id, call. = FALSE)
+    NULL
+  })
+}
+
+#' Find unresolved DICOM and publication exclusions in a scope ordered newest run first
 #'
 #' @param scfg Project configuration.
 #' @param ids Tracked run IDs in descending order, or a single historical ID.
 #' @param jobs Annotated tracking rows before subject filtering.
 #' @param subject_id Optional normalized subject.
-#' @return Current exclusions and per-run history. Only a newer attempt for the same session
-#'   supersedes an earlier exclusion in the project view.
+#' @return Current exclusions and per-run history. DICOM screening is session-specific.
+#'   Publication decisions apply to the participant and are superseded by later decisions.
 #' @noRd
 project_withheld_inputs <- function(scfg, ids, jobs, subject_id = NULL) {
   fields <- data.frame(run_id = character(), sub_id = character(),
     ses_id = character(), issue = character())
-  empty <- list(current = fields, history = fields)
+  result <- list(current = fields, history = fields)
   ids <- ids[!is.na(ids) & grepl("^[A-Za-z0-9_-]+$", ids)]
   root <- scfg$metadata$log_directory
-  if (!length(ids) || !checkmate::test_string(root, min.chars = 1L)) return(empty)
+  if (!length(ids) || !checkmate::test_string(root, min.chars = 1L)) return(result)
   paths <- file.path(root, "runs", ids)
   files <- which(file.exists(file.path(paths, "dicom-preflight.json")))
-  if (!length(files)) return(empty)
+  # A worker can finish successfully while publication rejects its stage.
+  # Track that decision separately from preflight and from scheduler status.
+  published <- which(file.exists(file.path(paths, "publication.json")))
+  decisions <- do.call(rbind, Map(read_publication_decisions, paths[published], ids[published]))
+  if (!is.null(decisions)) {
+    if (!is.null(subject_id)) decisions <- decisions[decisions$sub_id == subject_id, , drop = FALSE]
+    current <- decisions$withheld & !duplicated(decisions$sub_id)
+    result$current <- decisions[current, names(fields), drop = FALSE]
+    result$history <- decisions[decisions$withheld, names(fields), drop = FALSE]
+  }
+  if (!length(files)) return(result)
   held <- do.call(rbind, Map(read_withheld_inputs, paths[files], ids[files]))
-  if (is.null(held)) return(empty)
+  if (is.null(held)) return(result)
   if (!is.null(subject_id)) held <- held[held$sub_id == subject_id, , drop = FALSE]
   # Reports arrive newest first. A matching conversion job takes precedence
   # over an older report even when screening was disabled for the newer run.
@@ -81,9 +122,9 @@ project_withheld_inputs <- function(scfg, ids, jobs, subject_id = NULL) {
   latest <- order(ranks)
   newer <- ranks[latest][match(key, converted[latest])]
   keep <- held$withheld & !duplicated(key) & (is.na(newer) | newer >= match(held$run_id, ids))
-  current <- held[keep, names(fields), drop = FALSE]
+  current <- rbind(result$current, held[keep, names(fields), drop = FALSE])
   rownames(current) <- NULL
-  list(current = current, history = held[held$withheld, names(fields), drop = FALSE])
+  list(current = current, history = rbind(result$history, held[held$withheld, names(fields), drop = FALSE]))
 }
 
 #' Identify subject sessions without confusing a literal NA label with no session
@@ -122,10 +163,16 @@ withheld_subject_summary <- function(subjects, held) {
 #' @noRd
 print_withheld_inputs <- function(held) {
   if (!NROW(held)) return(invisible(NULL))
-  n <- length(unique(held$sub_id))
-  cli::cli_alert_warning("DICOM preflight withheld {n} participant{?s} before submission.")
+  publication <- held$issue == "publication_rejected"
+  if (any(publication)) {
+    cli::cli_alert_warning("BIDS publication excluded {sum(publication)} participant{?s}. Review publication.json in the affected run and rerun the corrected selection with run_project().")
+  }
+  if (any(!publication)) {
+    n <- length(unique(held$sub_id[!publication]))
+    cli::cli_alert_warning("DICOM preflight withheld {n} participant{?s} before submission.")
+    cli::cli_text("Correct the inputs or heuristic and preview retry_project_run() with include_withheld = TRUE for the affected run.")
+  }
   print(utils::head(held, 12L), row.names = FALSE)
-  cli::cli_text("Review $withheld and correct the inputs or heuristic. Preview retry_project_run() with include_withheld = TRUE for the affected run.")
   invisible(NULL)
 }
 
@@ -141,7 +188,9 @@ withheld_retry_units <- function(scfg, id) {
   if (is.null(report) || !any(report$withheld)) return(NULL)
   held <- report[report$withheld, c("sub_id", "ses_id"), drop = FALSE]
   current <- inspect_project(scfg)$withheld
-  current <- current[current$run_id == id, , drop = FALSE]
+  # Publication failures require inspection of the whole selected participant.
+  # They cannot authorize a DICOM retry or expand its original scope.
+  current <- current[current$run_id == id & current$issue != "publication_rejected", , drop = FALSE]
   if (!nrow(current)) return(NULL)
   # Never partially replay a mixed participant when another session has
   # already been resubmitted under a different run.

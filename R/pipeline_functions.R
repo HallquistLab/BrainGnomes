@@ -392,7 +392,7 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
           "conversion_stage" %in% job$execution$environment$name
       }
       if (staged) {
-        if (result$db_status %in% c("FAILED", "FAILED_BY_EXT")) {
+        if (result$db_status %in% c("FAILED", "FAILED_BY_EXT", "CANCELLED")) {
           result$verification_source <- "db_status_failed"
           return(result)
         }
@@ -440,7 +440,7 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
         result$verification_source <- if (dir_exists) "db_status_dir_exists" else "db_status_dir_missing"
       }
       return(result)
-    } else if (result$db_status %in% c("FAILED", "FAILED_BY_EXT")) {
+    } else if (result$db_status %in% c("FAILED", "FAILED_BY_EXT", "CANCELLED")) {
       # DB shows failure
       result$complete <- FALSE
       result$verification_source <- "db_status_failed"

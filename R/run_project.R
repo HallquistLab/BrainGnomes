@@ -666,6 +666,9 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
     stop("No subject/session inputs match the requested run.", call. = FALSE)
   }
 
+  if (isTRUE(steps["bids_conversion"])) {
+    check_conversion_targets(subject_dirs, duplicates = !needs_dicom_preflight(scfg, names(steps)[steps]))
+  }
   if (!dry_run && !preflight_checked) {
     # Deferred controllers must check the realized scope, including newly
     # synchronized subjects and sessions, before touching completion markers.
@@ -729,15 +732,9 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
       attr(scfg, "retry_work_units") <- work_units[is.na(work_units$sub_id) |
         work_units$sub_id %in% subject_dirs$sub_id, , drop = FALSE]
     }
-  }
-  # Check all targets before dispatch. Staged submissions process one row at a
-  # time, so a duplicate could otherwise silently reuse the first allocation.
-  if (isTRUE(steps["bids_conversion"])) {
-    targets <- subject_dirs[c("sub_id", "ses_id")]
-    targets$ses_id[targets$ses_id %in% ""] <- NA_character_
-    if (anyDuplicated(targets)) {
-      stop("Multiple inputs map to the same BIDS participant and session. Check the directory matching rules.")
-    }
+    # Screening may have quarantined duplicates. Check the remaining selection
+    # before staging splits it into individual submission requests.
+    check_conversion_targets(subject_dirs)
   }
   if (identical(start, "after_all")) {
     return(submit_bids_generation(scfg, subject_dirs, steps, sequence_id, parent_ids,
@@ -866,6 +863,7 @@ submit_flywheel_sync <- function(scfg, lg = NULL, sequence_id = NULL) {
     flywheel_cmd = scfg$compute_environment$flywheel,
     # The scheduler separates environment entries with commas. Encode the NUL-delimited
     # argv so commas, spaces and shell metacharacters survive the trip to Bash.
+    flywheel_argc = length(args),
     flywheel_argv = gsub("\n", "", jsonlite::base64_enc(writeBin(enc2utf8(args), raw())), fixed = TRUE),
     flywheel_builtin_rules = export && !any(grepl("^--rule-set(=|$)", options))
   )

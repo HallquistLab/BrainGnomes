@@ -12,6 +12,11 @@
 
 ## Conversion and validation
 
+* Check participant and session labels before dispatch. A participant cannot
+  have both sessionless and session-specific conversion targets in one run.
+  The `withheld` view now includes participants excluded at publication,
+  even when their individual conversion jobs succeeded.
+
 * Setup now asks when preprocessing should start. Both schedules convert
   participants in parallel. The default `bids_conversion.preprocessing_start`
   is `after_all`, which waits for conversions and one successful BIDS check.
@@ -50,6 +55,13 @@
   Full checks withhold failed inputs and their dependents from submission.
 
 ## Scheduling and job tracking
+
+* fMRIPrep and AROMA check the success message from the current invocation,
+  so a stale scheduler log cannot make a failed restart look successful.
+  Missing participant output directories and cancelled jobs invalidate stale
+  markers in previews and submissions for MRIQC, fMRIPrep and AROMA.
+* Reject PBS options that hide the job ID or wait for interactive or blocking
+  execution. Flywheel workers reject incomplete argument transfers.
 
 * Deferred Slurm submissions recheck setup and conversion jobs in accounting
   and the project database. Completed setup jobs and settled conversions can

@@ -201,3 +201,26 @@ screen_pending_dicoms <- function(scfg, subjects, steps, sequence_id, work_units
   if (!any(keep)) stop("DICOM preflight withheld all selected inputs. See dicom-preflight.json.")
   subjects[keep, , drop = FALSE]
 }
+
+#' Check that selected conversion directories cannot overlap
+#' @param subjects Selected participants and sessions before dispatch.
+#' @param duplicates Whether to reject identical targets here. Screening can
+#'   quarantine those targets first when it is enabled.
+#' @return NULL invisibly, or an error for ambiguous or invalid BIDS labels.
+#' @noRd
+check_conversion_targets <- function(subjects, duplicates = TRUE) {
+  targets <- subjects[c("sub_id", "ses_id")]
+  targets$ses_id[targets$ses_id %in% ""] <- NA_character_
+  session <- !is.na(targets$ses_id)
+  labels <- c(as.character(targets$sub_id), as.character(targets$ses_id[session]))
+  if (anyNA(labels) || any(!grepl("^[A-Za-z0-9]+$", labels))) {
+    stop("BIDS participant and session labels must contain only letters and digits. Check the directory matching rules.")
+  }
+  if (any(targets$sub_id[session] %in% targets$sub_id[!session])) {
+    stop("Cannot combine sessionless and session-specific inputs for the same BIDS participant.")
+  }
+  if (duplicates && anyDuplicated(targets)) {
+    stop("Multiple inputs map to the same BIDS participant and session. Check the directory matching rules.")
+  }
+  invisible(NULL)
+}

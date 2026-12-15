@@ -584,7 +584,8 @@
 #' @return A `bg_project_inspection` object. Its `overview`, `stages`,
 #'   `active`, `reconciliation`, `subjects`, `subject_stages`, `runs`,
 #'   `attempts`, `submissions`, and `jobs` elements are data frames suitable for programmatic
-#'   queries. The `withheld` table lists DICOM inputs excluded before scheduling,
+#'   queries. The `withheld` table lists DICOM inputs excluded before scheduling and
+#'   participants excluded at publication (`publication_rejected`, no session),
 #'   with run, subject, session and issue code. `overview$n_withheld` counts
 #'   distinct affected participants. Unscheduled sessions have no job or attempt.
 #'   Use `summary(x, by = "withheld")` or select a historical run to review them.

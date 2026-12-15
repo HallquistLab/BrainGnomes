@@ -15,7 +15,7 @@ SystemRequirements: Full scheduled workflows: SLURM or TORQUE/PBS, Bash, md5sum,
     Singularity (or Apptainer providing a Singularity-compatible command), and
     stage-specific container images. Staging BIDS conversions and isolating
     previously staged files for direct writes require Python >= 3.9.
-    Optional stages may additionally require the Flywheel CLI, a BIDS validator,
+    Optional stages may additionally require the Flywheel CLI and base64, a BIDS validator,
     a HeuDiConv heuristic, a FreeSurfer license, and Python 3 with nibabel,
     nilearn, and templateflow. Optional QC
     dashboards require Quarto (>= 1.4).

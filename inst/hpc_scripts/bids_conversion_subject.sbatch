@@ -31,6 +31,10 @@ trap 'traperror bids_conversion $? $LINENO ${BASH_LINENO[0]} "$BASH_COMMAND" $(p
 [ -z "$sub_id" ] && echo "sub_id not set. Exiting." && exit 1
 [ -z "$complete_file" ] && echo "complete_file not set. Exiting." && exit 1
 
+# These labels become directory names, including cache deletion targets.
+[[ "$sub_id" =~ ^[a-zA-Z0-9]+$ && ( -z "${ses_id:-}" || "$ses_id" =~ ^[a-zA-Z0-9]+$ ) ]] ||
+  { echo "Invalid BIDS participant or session label" >&2; exit 1; }
+
 cli_options=${cli_options:-}
 heudiconv_clear_cache=${heudiconv_clear_cache:-0}
 

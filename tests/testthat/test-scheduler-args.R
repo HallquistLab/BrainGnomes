@@ -816,6 +816,13 @@ test_that("scheduler options preserve repetitions, precedence and job acknowledg
     expect_error(normalize_submission_sched_args(bad, "slurm"), "Missing value")
   }
   expect_error(normalize_submission_sched_args("-q -v X=1", "torque"), "Missing value")
+  for (bad in c("-z", "-I", "-Vz", "-W block=true", "-Wgroup_list=lab,block=TRUE")) {
+    expect_error(normalize_submission_sched_args(bad, "torque"), "controller-owned")
+  }
+  expect_identical(normalize_submission_sched_args("-Vh", "torque", env = character())$args,
+                   normalize_submission_sched_args("-V -h", "torque", env = character())$args)
+  expect_identical(normalize_submission_sched_args("-W block=false", "torque", env = character())$args,
+                   c("-W", "block=false"))
   for (bad in c("-Q", "--quiet", "--test-only", "--wait")) {
     expect_error(normalize_submission_sched_args(bad, "slurm"), "controller-owned")
   }

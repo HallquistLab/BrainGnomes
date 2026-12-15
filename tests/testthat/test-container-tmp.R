@@ -606,9 +606,7 @@ test_that("all HPC container scripts (Slurm and PBS) bind /ctmp, pass both TMPDI
     "if [[ -n \"${MOCK_FSAVG_DEST:-}\" ]]; then",
     "  mkdir -p \"${MOCK_FSAVG_DEST}\"",
     "fi",
-    "if [[ -n \"${MOCK_SUCCESS_TOKEN:-}\" && -n \"${stdout_log:-}\" ]]; then",
-    "  echo \"${MOCK_SUCCESS_TOKEN}\" >> \"${stdout_log}\"",
-    "fi",
+    'if [[ -n "${MOCK_SUCCESS_TOKEN:-}" ]]; then echo "$MOCK_SUCCESS_TOKEN"; fi',
     "exit \"${MOCK_SINGULARITY_EXIT:-0}\""
   ), fake_sing)
   Sys.chmod(fake_sing, mode = "0755")
@@ -742,7 +740,10 @@ test_that("all HPC container scripts (Slurm and PBS) bind /ctmp, pass both TMPDI
 
     if (grepl("^(fmriprep|aroma)_subject", script_name)) {
       for (exit_code in c(7L, 0L)) {
-        unlink(c(receipts, file.path(root, paste0(script_name, ".out"))))
+        unlink(receipts)
+        # Simulate a requeue with a previous success still in the scheduler log.
+        stale <- if (startsWith(script_name, "aroma")) "fMRIPost-AROMA" else "fMRIPrep"
+        writeLines(paste(stale, "finished successfully!"), file.path(root, paste0(script_name, ".out")))
         # Only one of the log token and the process status indicates success.
         retry_env <- sub("^MOCK_SINGULARITY_EXIT=0$", paste0("MOCK_SINGULARITY_EXIT=", exit_code), env)
         if (exit_code == 0L) retry_env <- retry_env[!startsWith(retry_env, "MOCK_SUCCESS_TOKEN=")]

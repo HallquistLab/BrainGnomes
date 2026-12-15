@@ -23,7 +23,7 @@ stage-specific:
 |---|---|
 | Configuration inspection, BIDS filename helpers, status tables, and native image helpers | R 4.1 or later and the R dependencies installed with BrainGnomes; no scheduler or container |
 | Any scheduled pipeline stage | SLURM or TORQUE/PBS, Bash, shared readable/writable project storage, and site-specific scheduler settings |
-| Flywheel synchronization | Flywheel CLI (`flyw` or legacy `fw`) and account access |
+| Flywheel synchronization | Flywheel CLI (`flyw` or legacy `fw`), `base64` and account access |
 | DICOM-to-BIDS conversion | Singularity-compatible HeuDiConv image, source DICOMs, and a study-specific Python heuristic |
 | BIDS validation | BIDS validator executable for combined runs and standalone checks |
 | MRIQC | Singularity-compatible MRIQC image |
@@ -472,6 +472,13 @@ of the same task, require review. The run directory contains
 `bids-generation.rds` with conversion attempts and `publication.json` with
 eligible and excluded participants. A staged conversion needs a matching
 publication marker before it can be reused as a published input.
+
+An excluded participant appears in the `withheld` view with the issue
+`publication_rejected` even if their conversion job succeeded. Review
+`publication.json` in the run directory, correct the cause and use
+`run_project()` with the affected selection. A later publication decision
+supersedes the earlier one in the project view. The `include_withheld`
+retry option applies only to DICOM preflight exclusions.
 
 **Per participant.** BrainGnomes writes directly to each participant's BIDS
 directory and leaves shared metadata alone. Prepare `dataset_description.json`

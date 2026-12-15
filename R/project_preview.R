@@ -106,6 +106,12 @@ build_project_preview <- function(scfg, execution, jobs) {
         if (completed && !execution$force) "Completion marker exists and force is FALSE." else
         if (execution$force) "Force is TRUE; existing completion markers will not skip this unit." else
           "No completion marker; subject to input and preflight checks at submission."
+      if (completed && !execution$force && !deferred && stage %in% c("mriqc", "fmriprep", "aroma")) {
+        if (!is_step_complete(scfg, sub_id, step_name = stage, verify_manifest = FALSE)$complete) {
+          action <- "would_submit"
+          reason <- "The completion marker lacks a matching output directory or valid tracking evidence."
+        }
+      }
       if (stage == "bids_conversion" && !deferred) {
         if (is.na(input) || !nzchar(input)) {
           action <- "would_skip"

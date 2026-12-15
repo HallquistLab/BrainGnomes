@@ -619,6 +619,9 @@ resolve_project_execution <- function(scfg, steps, subject_filter = NULL,
   }
 
   subjects <- retry_subject_scope(subjects, work_units, allow_missing = scope_deferred)
+  if (!scope_deferred && "bids_conversion" %in% selection$steps) {
+    check_conversion_targets(subjects, duplicates = !needs_dicom_preflight(scfg, selection$steps))
+  }
   structure(c(unclass(selection), list(
     work_units = work_units,
     subject_filter = subject_filter,
@@ -1279,7 +1282,7 @@ build_project_diagnosis <- function(input, run_id = NULL,
 #'
 #' Reports unresolved failed, cancelled, and blocked work, submission outcomes
 #' requiring review, and recorded scheduler or timing discrepancies. It locates
-#' matching job logs. The `withheld` table reports unscheduled DICOM exclusions
+#' matching job logs. The `withheld` table reports DICOM preflight and BIDS publication exclusions
 #' separately from job failures. It is empty for a specific scheduler job.
 #' In an interactive R session, the default opens the guided dependency
 #' and log browser. In a non-interactive session, the default returns a
