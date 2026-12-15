@@ -14,6 +14,11 @@ build_project_preview <- function(scfg, execution, jobs) {
     stringsAsFactors = FALSE
   )
   roots <- scfg$metadata
+  # A preview assembled from a job table alone still knows which stages
+  # are selected. Resolve publication and screening once for the whole plan.
+  steps <- if (is.null(execution$steps)) jobs$stage else execution$steps
+  cohort <- uses_cohort_publication(scfg, steps)
+  preflight <- needs_dicom_preflight(scfg, steps)
   # Join a configured root with optional subject/session IDs, returning a path
   # or NA for an unspecified root. Missing settings must not turn into
   # plausible relative paths such as "sub-01" under the current directory.
@@ -99,7 +104,7 @@ build_project_preview <- function(scfg, execution, jobs) {
         if (completed && !execution$force) "Completion marker exists and force is FALSE." else
         if (execution$force) "Force is TRUE; existing completion markers will not skip this unit." else
           "No completion marker; subject to input and preflight checks at submission."
-      if (stage == "bids_conversion" && !deferred && uses_cohort_publication(scfg, execution$steps)) {
+      if (stage == "bids_conversion" && !deferred && cohort) {
         if (is.na(input) || !nzchar(input)) {
           action <- "would_skip"
           reason <- "Existing BIDS input participates in publication without a raw conversion."
@@ -110,7 +115,7 @@ build_project_preview <- function(scfg, execution, jobs) {
             "No matching published conversion was confirmed."
         }
       }
-      if (needs_dicom_preflight(scfg, execution$steps)) {
+      if (preflight) {
         if (stage == "submit_subjects") {
           reason <- paste("DICOM preflight before subject submission, mode", dicom_preflight_mode(scfg))
         } else if (stage == "bids_conversion" && !deferred && (is.na(input) || !nzchar(input))) {
