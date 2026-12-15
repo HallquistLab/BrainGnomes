@@ -252,7 +252,8 @@ test_that("independent submissions wait for all sessions of only their own parti
   expect_match(calls[[7]]$env[["outfile"]], "bids-validation.html$")
   expect_equal(calls[[7]]$env[["BG_VALIDATION_REPORT_ONLY"]], "1")
   expect_equal(calls[[1]]$env[["cli_options"]], "--minmeta --bids notop")
-  expect_equal(dirname(calls[[1]]$env[["log_file"]]), file.path(cfg$metadata$log_directory, "sub-01"))
+  expect_equal(normalizePath(dirname(calls[[1]]$env[["log_file"]])),
+    normalizePath(file.path(cfg$metadata$log_directory, "sub-01")))
   expect_equal(calls[[3]]$env[["BG_PER_PARTICIPANT"]], "1")
   options <- strsplit(calls[[3]]$env[["cli_options"]], " ", fixed = TRUE)[[1]]
   expect_equal(sum(options == "--skip-bids-validation"), 1L)

@@ -175,7 +175,11 @@ test_that("HeuDiConv preserves notop for curated BIDS metadata", {
   for (flag in c("", "--bids", "-b", "-b notop", "--bids notop", "--bids=notop")) {
     cfg <- list(bids_conversion = list(cli_options = paste(flag, "-g all"), overwrite = TRUE))
     attr(cfg, "per_participant") <- TRUE
-    expect_identical(heudiconv_options(cfg), "-g all --bids notop --overwrite")
+    # The CLI merger may move --overwrite before the managed BIDS option.
+    options <- heudiconv_options(cfg)
+    expect_match(options, "--bids notop", fixed = TRUE)
+    expect_equal(strsplit(options, " ", fixed = TRUE)[[1L]] |> sort(),
+      sort(c("-g", "all", "--overwrite", "--bids", "notop")))
   }
   expect_equal(heudiconv_options(list()), "--bids")
   expect_equal(heudiconv_options(list(bids_conversion = list(cli_options = NA_character_))), "--bids")

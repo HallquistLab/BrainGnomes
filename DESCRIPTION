@@ -13,7 +13,8 @@ Description: Configures, submits, and monitors reproducible functional magnetic
     use Python and TemplateFlow.
 SystemRequirements: Full scheduled workflows: SLURM or TORQUE/PBS, Bash, md5sum, flock,
     Singularity (or Apptainer providing a Singularity-compatible command), and
-    stage-specific container images. Cohort BIDS publication requires Python >= 3.9.
+    stage-specific container images. Staging BIDS conversions and isolating
+    previously staged files for direct writes require Python >= 3.9.
     Optional stages may additionally require the Flywheel CLI, a BIDS validator,
     a HeuDiConv heuristic, a FreeSurfer license, and Python 3 with nibabel,
     nilearn, and templateflow. Optional QC

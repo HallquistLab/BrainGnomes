@@ -129,7 +129,13 @@ setup_job <- function(scfg, job_name = NULL, defaults = NULL, fields = NULL) {
   }
 
   if (glue("{job_name}/cli_options") %in% fields) {
-    scfg[[job_name]]$cli_options <- build_cli_args(args = scfg[[job_name]]$cli_options, instruct = glue("Specify any other {job_name} command line arguments. Press Enter when done."))
+    instructions <- if (job_name %in% c("bids_conversion", "fmriprep")) {
+      glue("Press Enter to continue. BrainGnomes handles the options for conversion and validation. ",
+        "Advanced users can add other {job_name} arguments here.")
+    } else {
+      glue("Specify any other {job_name} command line arguments. Press Enter when done.")
+    }
+    scfg[[job_name]]$cli_options <- build_cli_args(args = scfg[[job_name]]$cli_options, instruct = instructions)
   }
 
   if (glue("{job_name}/sched_args") %in% fields) {
