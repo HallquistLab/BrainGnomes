@@ -123,7 +123,13 @@ else
     -o "$loc_bids_root" $cli_options &
   cmd_pid=$!
   run_bg_and_wait "$cmd_pid" cmd_status
-  bg_container_tmp_finish "$cmd_status"
+  conversion_status=$cmd_status
+  if [[ $debug_pipeline -eq 0 && $cmd_status -eq 0 ]] && ! bg_conversion_has_image "$out_dir"; then
+    log_message ERROR "HeuDiConv produced no nonempty NIfTI files in $out_dir. Check the conversion heuristic."
+    conversion_status=1
+  fi
+  bg_container_tmp_finish "$cmd_status" "" "$conversion_status"
+  cmd_status=$conversion_status
 fi
 
 if [[ $cmd_status -eq 0 ]]; then

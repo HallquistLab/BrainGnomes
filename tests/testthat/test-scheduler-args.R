@@ -56,7 +56,7 @@ make_sched_test_cfg <- function(root, scheduler = "slurm",
     cli_options = NA_character_, sched_args = NA_character_
   )
   cfg$bids_conversion <- list(
-    enable = TRUE, cohort_publication = TRUE,
+    enable = TRUE,
     sub_regex = "^sub-([0-9]+)$", sub_id_match = "([0-9]+)",
     ses_regex = NA_character_, ses_id_match = NA_character_,
     heuristic_file = heuristic, overwrite = FALSE, clear_cache = FALSE,

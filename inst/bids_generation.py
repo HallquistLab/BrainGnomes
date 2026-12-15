@@ -365,7 +365,7 @@ def assemble_participant(rows, root, trial, overwrite):
 
 def detach_for_legacy_write(root, marker, subject=None):
     """Isolate in-place writes under the matching dataset or participant lock."""
-    # Only pay this cost on the first legacy conversion after publication.
+    # Copy only files still linked to a staged output or a validated view.
     # Keep the marker on failure so a retry finishes any remaining files.
     def detach(tree):
         for path in tree.iterdir():
@@ -408,7 +408,6 @@ def finish(root, journal):
     record = json.loads(journal.read_text())
     work = Path(record["work"])
     backup = work / "backup"
-    # Mark even ungated publications, which can share files with reusable stages.
     # Create this before the first swap, including on journal replay.
     (journal.parent / "linked-files").touch()
     backup.mkdir(exist_ok=True)
@@ -509,16 +508,15 @@ def publish(plan, run):
             shutil.rmtree(trial)
             eligible.append(subject)
             markers.extend(completed)
-        # A conversion-only run still needs publication but has no dataset reader.
         # Build the immutable generation view with same-filesystem hard links
         # (zero byte copies) and omit .heudiconv caches and root validation markers
         # that downstream BIDS readers never consume. External writers must
         # lock the root and replace files by rename or use a separate root.
         skip_view = {".bids_validation_complete", ".bids_validation_fail", ".heudiconv"}
-        for item in root.iterdir() if plan.get("gated", True) else ():
+        for item in root.iterdir():
             if item.name not in skip_view and not (changes / item.name).exists():
                 clone(item, view / item.name)
-        for item in changes.iterdir() if plan.get("gated", True) else ():
+        for item in changes.iterdir():
             if item.name not in skip_view:
                 clone(item, view / item.name)
         result = dict(work=str(work), dataset=str(view), eligible=eligible, rejected=rejected,

@@ -376,8 +376,8 @@ to start preprocessing. Both choices convert participants in parallel.
 Configure `compute_environment.bids_validator` for either choice, even when
 you decline standalone validation. The default also requires Python 3.9 or
 later with POSIX `fcntl`. Use `edit_project()` to change the schedule under
-BIDS Conversion. Remove an older `bids_conversion.cohort_publication: false`
-setting to adopt the default.
+BIDS Conversion. Runs that select conversion alone use a dataset-wide
+write lock. Existing BIDS inputs can still be processed separately.
 
 ## Standalone BIDS validation
 

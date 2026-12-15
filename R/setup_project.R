@@ -216,8 +216,8 @@ setup_project <- function(input = NULL, fields = NULL, project_name = NULL,
   scfg <- setup_aroma(scfg, fields)
   scfg <- setup_postprocess_streams(scfg, fields)
   scfg <- setup_extract_streams(scfg, fields)
-  if (is.null(fields) && needs_bids_gate(enabled_project_steps(scfg)) &&
-      is.null(scfg$bids_conversion$preprocessing_start) && is.null(scfg$bids_conversion$cohort_publication)) {
+  if (is.null(fields) && combines_conversion_and_processing(enabled_project_steps(scfg)) &&
+      is.null(scfg$bids_conversion$preprocessing_start)) {
     scfg <- setup_preprocessing_start(scfg)
   }
   scfg <- setup_bids_validation(scfg, fields)
@@ -1222,7 +1222,7 @@ setup_compute_environment <- function(scfg = list(), fields = NULL) {
     if (isTRUE(scfg$bids_conversion$enable) && !validate_exists(scfg$compute_environment$heudiconv_container)) fields <- c(fields, "compute_environment/heudiconv_container")
     enabled <- enabled_project_steps(scfg)
     start <- preprocessing_start(scfg, enabled)
-    if (((!is.null(start) && start != "legacy") || isTRUE(scfg$bids_validation$enable)) && !validate_exists(scfg$compute_environment$bids_validator)) {
+    if ((!is.null(start) || isTRUE(scfg$bids_validation$enable)) && !validate_exists(scfg$compute_environment$bids_validator)) {
       fields <- c(fields, "compute_environment/bids_validator")
     }
     if (isTRUE(scfg$flywheel_sync$enable) && !validate_exists(scfg$compute_environment$flywheel)) fields <- c(fields, "compute_environment/flywheel")

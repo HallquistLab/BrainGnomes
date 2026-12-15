@@ -3,7 +3,7 @@
 check_conversion_workers <- function(independent) {
   skip_if(Sys.getenv("BG_TEST_COHORT_WORKERS") != "1", "Set BG_TEST_COHORT_WORKERS=1 for the local scheduler fixture")
   skip_on_os("windows")
-  skip_if(Sys.which("python3") == "", "Cohort publication requires Python 3")
+  skip_if(Sys.which("python3") == "", "Private staging requires Python 3")
   root <- withr::local_tempdir()
   dirs <- file.path(root, c("bids", "logs", "raw", "scratch", "prep", "templates", "bin", "queue"))
   invisible(lapply(dirs, dir.create))

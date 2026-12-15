@@ -33,10 +33,10 @@ withheld_fixture <- function(root) {
 test_that("mixed runs default to a shared validation gate with explicit overrides", {
   cfg <- withheld_fixture(withr::local_tempdir())
   mixed <- c("bids_conversion", "fmriprep")
-  expect_true(uses_cohort_publication(cfg, mixed))
-  expect_false(uses_cohort_publication(cfg, "bids_conversion"))
-  expect_false(uses_cohort_publication(cfg, c(bids_conversion = FALSE, fmriprep = TRUE)))
-  expect_true(uses_cohort_publication(cfg, c(bids_conversion = TRUE, extract_rois = TRUE)))
+  expect_identical(preprocessing_start(cfg, mixed), "after_all")
+  expect_null(preprocessing_start(cfg, "bids_conversion"))
+  expect_null(preprocessing_start(cfg, c(bids_conversion = FALSE, fmriprep = TRUE)))
+  expect_identical(preprocessing_start(cfg, c(bids_conversion = TRUE, extract_rois = TRUE)), "after_all")
   local_mocked_bindings(check_cohort_python_runtime = function(...) TRUE)
   plan <- plan_project(cfg, mixed, quiet = TRUE)
   expect_equal(sum(plan$jobs$stage == "bids_validation"), 1)
@@ -45,11 +45,12 @@ test_that("mixed runs default to a shared validation gate with explicit override
   cfg$compute_environment$bids_validator <- NULL
   expect_error(plan_project(cfg, mixed, quiet = TRUE), "executable.*bids_validator")
   expect_true(validate_project_config(cfg, quiet = TRUE, steps = "bids_conversion")$valid)
-  cfg$bids_conversion$cohort_publication <- FALSE
-  expect_false("bids_publication" %in% plan_project(cfg, mixed, quiet = TRUE)$jobs$stage)
-  cfg$bids_conversion$cohort_publication <- TRUE
-  expect_true(uses_cohort_publication(cfg, "bids_conversion"))
-  expect_false(uses_cohort_publication(cfg, "fmriprep"))
+  for (schedule in c("after_all", "per_participant")) {
+    cfg$bids_conversion$preprocessing_start <- schedule
+    expect_null(preprocessing_start(cfg, "bids_conversion"))
+    expect_null(preprocessing_start(cfg, "fmriprep"))
+    expect_false("bids_publication" %in% plan_project(cfg, "bids_conversion", quiet = TRUE)$jobs$stage)
+  }
 })
 
 test_that("withheld sessions appear without fabricated jobs or private paths", {
@@ -167,9 +168,11 @@ test_that("CLI exposes withheld sessions and full-screen retry previews", {
   held <- jsonlite::fromJSON(paste(result$stdout, collapse = "\n"))
   expect_equal(held$sub_id, c("01", "01"))
   expect_false("input_directory" %in% names(held))
-  # The CLI runs in a child R process. Use the explicit legacy switch to
-  # exercise retry selection on systems without POSIX Python.
-  cfg$bids_conversion$cohort_publication <- FALSE
+  # Use a prepared dataset so this CLI test also runs without POSIX Python.
+  cfg$bids_conversion$preprocessing_start <- "per_participant"
+  dir.create(cfg$metadata$bids_directory, recursive = TRUE, showWarnings = FALSE)
+  writeLines('{"Name":"fixture","BIDSVersion":"1.9.0"}',
+    file.path(cfg$metadata$bids_directory, "dataset_description.json"))
   write_project_config(cfg, overwrite = TRUE)
   result <- run_brain_gnomes_cli(c("retry", root, "--run=one", "--include-withheld",
     "--dry-run", "--format=json"))
@@ -182,14 +185,12 @@ test_that("CLI exposes withheld sessions and full-screen retry previews", {
 test_that("per-participant scheduling is explicit and validation is a report", {
   cfg <- withheld_fixture(withr::local_tempdir())
   mixed <- c("bids_conversion", "fmriprep")
-  cfg$bids_conversion$cohort_publication <- FALSE
   local_mocked_bindings(prompt_input = function(prompt, default, ...) {
     expect_equal(prompt, "When should preprocessing start?")
     expect_equal(default, 1L)
     2L
   })
   cfg <- setup_preprocessing_start(cfg)
-  expect_null(cfg$bids_conversion$cohort_publication)
   expect_equal(cfg$bids_conversion$preprocessing_start, "per_participant")
   expect_error(plan_project(cfg, mixed, quiet = TRUE), "dataset_description.json")
   root <- cfg$metadata$bids_directory
@@ -208,9 +209,6 @@ test_that("per-participant scheduling is explicit and validation is a report", {
   expect_false("bids_validation" %in% active_implicit_stages(cfg, "bids_conversion"))
   cfg$compute_environment$bids_validator <- NULL
   expect_error(plan_project(cfg, mixed, quiet = TRUE), "executable.*bids_validator")
-  cfg$bids_conversion$cohort_publication <- TRUE
-  expect_error(preprocessing_start(cfg, mixed), "Remove bids_conversion")
-  cfg$bids_conversion$cohort_publication <- NULL
   cfg$bids_conversion$preprocessing_start <- "typo"
   expect_error(preprocessing_start(cfg, mixed), "after_all")
 })
@@ -245,6 +243,9 @@ test_that("independent submissions wait for all sessions of only their own parti
     c("bids_conversion", "bids_conversion", "fmriprep", "bids_conversion", "fmriprep", "fmriprep", "bids_validation"))
   expect_null(calls[[1]]$waits)
   expect_equal(calls[[3]]$waits, c("setup", "1", "2"))
+  expect_identical(calls[[1]]$env[["ses_id"]], "a")
+  expect_identical(calls[[2]]$env[["ses_id"]], "b")
+  expect_false("ses_id" %in% names(calls[[3]]$env))
   expect_equal(calls[[5]]$waits, c("setup", "4"))
   expect_equal(calls[[6]]$waits, "setup")
   expect_equal(calls[[7]]$waits, c("1", "2", "4"))

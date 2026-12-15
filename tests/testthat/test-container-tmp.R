@@ -599,6 +599,9 @@ test_that("all HPC container scripts (Slurm and PBS) bind /ctmp, pass both TMPDI
     "if [[ -n \"${TMPDIR:-}\" && -d \"${TMPDIR}\" ]]; then",
     "  echo 'container-scratch' > \"${TMPDIR}/sim_write.tmp\"",
     "fi",
+    'if [[ -n "${heudiconv_container:-}" && -z "${MOCK_EMPTY_CONVERSION:-}" ]]; then',
+    '  echo image > "sub-${sub_id}_T1w.nii.gz"',
+    "fi",
     "# For fsaverage_setup, create the expected destination dir when cp is invoked",
     "if [[ -n \"${MOCK_FSAVG_DEST:-}\" ]]; then",
     "  mkdir -p \"${MOCK_FSAVG_DEST}\"",
@@ -711,6 +714,21 @@ test_that("all HPC container scripts (Slurm and PBS) bind /ctmp, pass both TMPDI
     expect_identical(rec$host_directory, kv$TMPDIR)
     expect_identical(rec$container_mount, "/ctmp")
     expect_identical(rec$cleanup_action, "removed")
+
+    if (startsWith(script_name, "bids_conversion_subject")) {
+      # A successful exit with no image must not release dependent jobs.
+      marker <- file.path(root, paste0(".", script_name, "_complete"))
+      expect_true(file.exists(marker))
+      unlink(c(marker, receipts))
+      empty <- suppressWarnings(system2("bash", shQuote(script_path), stdout = TRUE, stderr = TRUE,
+        env = c(env, "MOCK_EMPTY_CONVERSION=1", "ses_id=empty")))
+      expect_identical(attr(empty, "status"), 1L, info = paste(empty, collapse = "\n"))
+      expect_false(file.exists(marker))
+      retained <- jsonlite::read_json(list.files(rec_dir, pattern = "[.]json$", full.names = TRUE)[1L])
+      expect_equal(retained$payload_exit_code, 0)
+      expect_equal(retained$application_status, 1)
+      expect_identical(retained$cleanup_action, "retained")
+    }
 
     if (startsWith(script_name, "prefetch_templates")) {
       unlink(cap)

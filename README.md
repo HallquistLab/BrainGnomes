@@ -59,7 +59,7 @@ To install a particular tagged release rather than the latest development
 version, supply its tag with `ref`. For example:
 
 ```r
-remotes::install_github("HallquistLab/BrainGnomes", ref = "1.0-2")
+remotes::install_github("HallquistLab/BrainGnomes", ref = "1.1")
 ```
 
 See the [available tags](https://github.com/HallquistLab/BrainGnomes/tags)
@@ -67,14 +67,13 @@ to choose an available tag.
 
 ### Upgrading from the former 1.01 release
 
-The GitHub release formerly labeled `1.01` is now `1.0-1`; the next release
-is `1.0-2`. R compares version components numerically, so it considers the old
-`1.01` version newer than either corrected version. To replace an installation
-that still reports `1.01`, explicitly install the desired published tag:
+R compares version numbers numerically, so it treats the old `1.01` and the
+new `1.1` as equal. If your installed package reports `1.01`, force a reinstall
+and check the literal version in the package description.
 
 ```r
-remotes::install_github("HallquistLab/BrainGnomes", ref = "1.0-2", force = TRUE)
-packageVersion("BrainGnomes")  # 1.0.2 (R normalizes hyphens to dots)
+remotes::install_github("HallquistLab/BrainGnomes", ref = "1.1", force = TRUE)
+packageDescription("BrainGnomes", fields = "Version")  # "1.1"
 ```
 
 ### Use the command-line interface
@@ -369,12 +368,6 @@ the controller's exit code. Conflicting results from the same execution appear
 as `STATUS_CONFLICT`. If both delivery paths fail, SQLite may lag until
 scheduler and output checks establish the outcome.
 
-**Upgrading development builds** — Let workers from earlier builds finish and
-use their original package version to reconcile outstanding `receipts-v1/`
-and TSV files before upgrading. The new reader only imports emergency JSON
-files and submission acknowledgements. Existing historical event tables may
-stay in the database. Workers no longer use them.
-
 ### Check DICOM identities and repeated T1w scans
 
 On a compute node with Singularity or Apptainer, run the check before submitting
@@ -499,12 +492,10 @@ for a separate check. The default schedule also needs Python 3.9 or later
 with POSIX `fcntl` on submission and worker hosts.
 
 **Upgrading an existing project.** Finish active runs before replacing the
-package used by their workers. Remove the old `cohort_publication` field to
-use the default or replace it with `preprocessing_start`. A saved
-`cohort_publication: false` retains the older dataset-wide write lock.
-It does not opt into concurrent writes. A saved `true` also stages conversion
-when requested alone. The new setting affects only runs combining conversion
-with downstream processing.
+package used by their workers. Combined runs now default to `after_all`.
+Check your validator and Python setup, then preview the selected workflow
+before submitting it. Conversion alone keeps its dataset-wide write lock.
+Runs without conversion do not use this setting.
 
 The hidden sibling directory `.<bids-directory-name>.braingnomes/` must be
 shared and on the same filesystem as the canonical BIDS directory. Budget

@@ -99,13 +99,11 @@ validate_project_config <- function(input = getwd(), quiet = FALSE, steps = NULL
         selection <- if (is.null(steps)) NULL else resolve_project_selection(
           scfg, steps, postprocess_streams, extract_streams
         )
-        checkmate::assert_flag(scfg$bids_conversion$cohort_publication, null.ok = TRUE)
         selected <- if (is.null(selection)) enabled_project_steps(scfg) else selection$steps
-        cohort <- uses_cohort_publication(scfg, selected)
-        if (cohort) check_cohort_python_runtime("3.9")
         start <- preprocessing_start(scfg, selected)
+        if (identical(start, "after_all")) check_cohort_python_runtime("3.9")
         if (identical(start, "per_participant")) check_prepared_bids(scfg)
-        if (!is.null(start) && start != "legacy") {
+        if (!is.null(start)) {
           validator <- scfg$compute_environment$bids_validator
           if (!validate_exists(validator) || file.access(validator, 1) != 0) {
             stop("Conversion with preprocessing requires an executable compute_environment/bids_validator. ",
@@ -514,7 +512,7 @@ discover_project_subjects <- function(scfg, steps, subject_filter = NULL, allow_
     if (is.data.frame(subject_filter)) {
       checkmate::assert_names(names(subject_filter), must.include = "sub_id")
       by_cols <- intersect(c("sub_id", "ses_id"), names(subject_filter))
-      subjects <- merge(subjects, subject_filter[, by_cols, drop = FALSE], by = by_cols)
+      subjects <- merge(subjects, unique(subject_filter[, by_cols, drop = FALSE]), by = by_cols)
     } else {
       subjects <- subjects[subjects$sub_id %in% as.character(subject_filter), , drop = FALSE]
     }
@@ -702,8 +700,9 @@ build_project_jobs <- function(scfg, execution) {
   )) > 0L) {
     add_job("prefetch_templates", scope = "project", n_jobs = 1L)
   }
-  cohort <- uses_cohort_publication(scfg, resolved_steps)
-  independent <- identical(preprocessing_start(scfg, resolved_steps), "per_participant")
+  start <- preprocessing_start(scfg, resolved_steps)
+  staged <- identical(start, "after_all")
+  independent <- identical(start, "per_participant")
   for (stage in intersect(
     c("bids_conversion", "mriqc", "fmriprep", "aroma"), resolved_steps
   )) {
@@ -737,7 +736,7 @@ build_project_jobs <- function(scfg, execution) {
         collapse = ","
       )
     }
-    if (cohort && stage != "bids_conversion") {
+    if (staged && stage != "bids_conversion") {
       dependency <- paste(unique(c("bids_release", setdiff(strsplit(dependency, ",")[[1L]], "bids_conversion"))), collapse = ",")
     }
     add_job(
@@ -749,12 +748,10 @@ build_project_jobs <- function(scfg, execution) {
     if (independent && stage == "bids_conversion") {
       add_job("bids_validation", scope = "project", n_jobs = 1L, depends_on = "afterany:bids_conversion")
     }
-    if (cohort && stage == "bids_conversion") {
+    if (staged && stage == "bids_conversion") {
       add_job("bids_publication", scope = "project", n_jobs = 1L, depends_on = "afterany:bids_conversion")
-      if (needs_bids_gate(execution$step_flags)) {
-        add_job("bids_validation", scope = "project", n_jobs = 1L, depends_on = "bids_publication")
-        add_job("bids_release", scope = "project", n_jobs = 1L, depends_on = "afterany:bids_validation")
-      }
+      add_job("bids_validation", scope = "project", n_jobs = 1L, depends_on = "bids_publication")
+      add_job("bids_release", scope = "project", n_jobs = 1L, depends_on = "afterany:bids_validation")
     }
   }
   if ("postprocess" %in% resolved_steps) {

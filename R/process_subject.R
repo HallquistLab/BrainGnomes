@@ -242,7 +242,9 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
     name_tag <- pipeline_step_name_tag(name, pp_stream, ex_stream)
     
     sub_id <- null_empty(sub_cfg$sub_id[row_idx]) # make NULL on empty to avoid env export in submit
-    ses_id <- null_empty(sub_cfg$ses_id[row_idx])
+    # Participant-level workers cover all sessions. Passing the first session
+    # would restrict their output manifest and recovery checks to that visit.
+    ses_id <- if (session_level) null_empty(sub_cfg$ses_id[row_idx])
     has_ses <- !is.null(ses_id)
     # Gate before touching completion markers: streams and sessions cannot be
     # recombined just because they occur elsewhere in the retry request.
@@ -263,7 +265,7 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
       to_log(lg, "debug", "Skipping {name} for {sub_id} because step is not requested.")
       return(job_id)
     }
-    if (name == "bids_conversion" && (independent || needs_dicom_preflight(scfg, name))) {
+    if (name == "bids_conversion") {
       raw <- dicom_input_dirs(sub_cfg)[row_idx]
       if (is.na(raw) || !nzchar(raw)) return(NULL)
     }
@@ -281,7 +283,7 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
     # A previous private conversion can leave an older marker behind. Check
     # its exact publication evidence when switching to direct conversion.
     if (!staged && !isTRUE(scfg$force)) {
-      complete <- if (independent && name == "bids_conversion") {
+      complete <- if (name == "bids_conversion") {
         is_step_complete(scfg, sub_id, ses_id, name)$complete
       } else file_exists
       if (complete) {
@@ -587,7 +589,8 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
 #' @noRd
 heudiconv_options <- function(scfg) {
   options <- scfg$bids_conversion$cli_options
-  if (!length(options) || all(is.na(options))) options <- character()
+  options <- as.character(options)
+  options <- options[!is.na(options) & nzchar(trimws(options))]
   # A second bare --bids overrides --bids notop in HeuDiConv. Preserve an
   # explicit BIDS option so workers can leave curated dataset metadata alone.
   if (isTRUE(attr(scfg, "per_participant", exact = TRUE))) {

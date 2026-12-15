@@ -591,6 +591,34 @@ pending_setup_dependencies <- function(scfg, sequence_id, parent_ids) {
   if (length(remaining)) remaining else NULL
 }
 
+#' Recheck conversion dependencies before submitting an afterany job
+#'
+#' Slurm may forget early conversions during a long submission. Both failed
+#' and successful conversions satisfy afterany. Keep uncertain dependencies.
+#' @param scfg Project configuration.
+#' @param sequence_id Run owning the conversion jobs.
+#' @param parent_ids Conversion job IDs.
+#' @return IDs still requiring a scheduler dependency, or NULL.
+#' @noRd
+pending_conversion_dependencies <- function(scfg, sequence_id, parent_ids) {
+  if (!length(parent_ids) || is.null(sequence_id) ||
+      !isTRUE(scfg$compute_environment$scheduler %in% c("slurm", "sbatch")) ||
+      !checkmate::test_file_exists(scfg$metadata$sqlite_db)) return(parent_ids)
+  con <- tracking_db_connect(scfg$metadata$sqlite_db)
+  on.exit(DBI::dbDisconnect(con))
+  jobs <- DBI::dbGetQuery(con, paste(
+    "SELECT job_id, status FROM job_tracking WHERE sequence_id = ?",
+    "AND stage = 'bids_conversion'"
+  ), params = list(sequence_id))
+  terminal <- c("COMPLETED", "FAILED", "CANCELLED")
+  ids <- intersect(as.character(parent_ids), jobs$job_id[jobs$status %in% terminal])
+  if (!length(ids)) return(parent_ids)
+  accounting <- scheduler_job_status(ids, "slurm")
+  settled <- accounting$job_id[accounting$scheduler_status %in% terminal]
+  remaining <- parent_ids[!parent_ids %in% intersect(ids, settled)]
+  if (length(remaining)) remaining else NULL
+}
+
 #' Schedule subject-level processing
 #' @param scfg A bg_project_cfg object
 #' @param steps Named logical vector of steps
@@ -688,7 +716,8 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
 
   # Resolve once for the entire request, before screening and exact retry
   # filtering. A participant may have only conversion or only downstream work.
-  independent <- identical(preprocessing_start(scfg, steps), "per_participant")
+  start <- preprocessing_start(scfg, steps)
+  independent <- identical(start, "per_participant")
   if (independent) {
     check_prepared_bids(scfg)
     if (is.null(sequence_id)) sequence_id <- uuid::UUIDgenerate()
@@ -701,12 +730,21 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
         work_units$sub_id %in% subject_dirs$sub_id, , drop = FALSE]
     }
   }
-  if (uses_cohort_publication(scfg, steps)) {
+  # Check all targets before dispatch. Staged submissions process one row at a
+  # time, so a duplicate could otherwise silently reuse the first allocation.
+  if (isTRUE(steps["bids_conversion"])) {
+    targets <- subject_dirs[c("sub_id", "ses_id")]
+    targets$ses_id[targets$ses_id %in% ""] <- NA_character_
+    if (anyDuplicated(targets)) {
+      stop("Multiple inputs map to the same BIDS participant and session. Check the directory matching rules.")
+    }
+  }
+  if (identical(start, "after_all")) {
     return(submit_bids_generation(scfg, subject_dirs, steps, sequence_id, parent_ids,
       postprocess_streams, extract_streams, permission_check_cache))
   }
 
-  # Preflight, Flywheel sync or a cohort publication can take longer than
+  # Preflight, Flywheel sync or BIDS validation can take longer than
   # the scheduler retains completed setup jobs. Check once for the cohort.
   if (!preflight_checked || !is.null(attr(scfg, "bids_generation", exact = TRUE))) {
     parent_ids <- pending_setup_dependencies(scfg, sequence_id, parent_ids)
@@ -756,6 +794,7 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
   if (independent) {
     attr(scfg, "cohort_subjects") <- paste(names(subject_dirs), collapse = ",")
     report <- file.path(run_provenance_directory(scfg, sequence_id), "bids-validation.html")
+    conversion_ids <- pending_conversion_dependencies(scfg, sequence_id, conversion_ids)
     run_bids_validation(scfg, outfile = report, wait_jobs = conversion_ids, sequence_id = sequence_id)
   }
 

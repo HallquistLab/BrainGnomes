@@ -1,8 +1,8 @@
-#' Determine whether selected conversions feed a validated generation
+#' Determine whether conversion and downstream work are requested together
 #' @param steps Selected stage names or named logical pipeline stages.
 #' @return Whether a downstream consumer was requested with conversion.
 #' @noRd
-needs_bids_gate <- function(steps) {
+combines_conversion_and_processing <- function(steps) {
   if (is.logical(steps)) steps <- names(steps)[steps]
   "bids_conversion" %in% steps &&
     any(steps %in% c("mriqc", "fmriprep", "aroma", "postprocess", "extract_rois"))
@@ -23,32 +23,11 @@ enabled_project_steps <- function(scfg) {
 #' @return Start policy for combined runs, or NULL for standalone stages.
 #' @noRd
 preprocessing_start <- function(scfg, steps) {
-  if (!needs_bids_gate(steps)) return(NULL)
+  if (!combines_conversion_and_processing(steps)) return(NULL)
   start <- scfg$bids_conversion$preprocessing_start
-  legacy <- scfg$bids_conversion$cohort_publication
-  checkmate::assert_flag(legacy, null.ok = TRUE)
-  if (!is.null(start)) {
-    checkmate::assert_choice(start, c("after_all", "per_participant"))
-    if (!is.null(legacy)) {
-      stop("Remove bids_conversion.cohort_publication when setting bids_conversion.preprocessing_start.",
-        call. = FALSE)
-    }
-    return(start)
-  }
-  # Never turn an old explicit opt-out into permission for concurrent writes.
-  if (isFALSE(legacy)) "legacy" else "after_all"
-}
-
-#' Resolve private staging for the actual request, including partial runs and retries
-#' @param scfg Project configuration.
-#' @param steps Selected stage names or named logical pipeline stages.
-#' @return Whether this request should stage and publish conversions together.
-#' @noRd
-uses_cohort_publication <- function(scfg, steps) {
-  if (is.logical(steps)) steps <- names(steps)[steps]
-  if (!"bids_conversion" %in% steps) return(FALSE)
-  if (needs_bids_gate(steps)) return(identical(preprocessing_start(scfg, steps), "after_all"))
-  isTRUE(scfg$bids_conversion$cohort_publication)
+  if (is.null(start)) return("after_all")
+  checkmate::assert_choice(start, c("after_all", "per_participant"))
+  start
 }
 
 #' Describe the preprocessing schedule in setup and run previews
@@ -60,8 +39,7 @@ preprocessing_start_summary <- function(start) {
   switch(start,
     after_all = "Preprocessing waits for all conversions to finish and the combined BIDS dataset to pass validation.",
     per_participant = paste("Preprocessing starts when each participant's selected sessions are ready.",
-      "Shared metadata stays unchanged. Validation runs after all conversions and does not block preprocessing."),
-    legacy = "This project uses an older setting that locks the BIDS dataset during each conversion."
+      "Shared metadata stays unchanged. Validation runs after all conversions and does not block preprocessing.")
   )
 }
 
@@ -85,7 +63,7 @@ check_prepared_bids <- function(scfg) {
   invisible(NULL)
 }
 
-#' Verify Python runtime required by cohort BIDS publication
+#' Verify the Python runtime needed for private BIDS staging
 #'
 #' Checks that `python3` is available on `PATH` and meets the minimum version
 #' required by `inst/bids_generation.py`.
@@ -163,6 +141,9 @@ submit_generation_controller <- function(plan, phase, parents) {
   scfg <- plan$scfg
   existing <- generation_allocation(scfg$metadata$sqlite_db, plan$generation, phase)
   if (!is.null(existing)) return(existing)
+  if (phase == "bids_publication") {
+    parents <- pending_conversion_dependencies(scfg, plan$generation, parents)
+  }
   phase_cfg <- resolve_stage_job_config(scfg, phase)$merged
   stdout <- file.path(plan$run, paste0(phase, "-%j.out"))
   stderr <- file.path(plan$run, paste0(phase, "-%j.err"))
@@ -187,7 +168,7 @@ submit_generation_controller <- function(plan, phase, parents) {
 
 #' Submit selected raw conversions and freeze the evidence needed by the publisher
 #'
-#' @details Cohort publication builds read-only generation views and reuses
+#' @details The default schedule builds read-only generation views and reuses
 #'   staged conversions using same-filesystem hard links rather than copying
 #'   canonical imaging files. External writers must replace files by rename
 #'   under the canonical BIDS lock or write to a separate BIDS root.
@@ -257,7 +238,7 @@ submit_bids_generation <- function(scfg, subjects, steps, sequence_id, parent_id
   plan <- list(scfg = scfg, subjects = subjects, steps = steps, generation = sequence_id,
     run = run, path = path, root = root, stage = stage,
     units = units, parent_ids = parent_ids, postprocess_streams = postprocess_streams,
-    extract_streams = extract_streams, gated = needs_bids_gate(steps))
+    extract_streams = extract_streams)
   assert_provenance_metadata(plan, "BIDS generation plan")
   tmp <- tempfile(".bids-generation-", tmpdir = run)
   on.exit(unlink(tmp), add = TRUE)
@@ -328,7 +309,7 @@ run_generation_controller <- function(plan, phase) {
       }
       input <- file.path(plan$run, "publish-input.json")
       jsonlite::write_json(list(root = plan$root, generation = plan$generation,
-        overwrite = isTRUE(scfg$bids_conversion$overwrite), gated = plan$gated, units = plan$units),
+        overwrite = isTRUE(scfg$bids_conversion$overwrite), units = plan$units),
         input, auto_unbox = TRUE, null = "null")
       tool <- system.file("bids_generation.py", package = "BrainGnomes")
       status <- system2("python3", c(shQuote(tool), "publish", shQuote(input)))
@@ -343,7 +324,6 @@ run_generation_controller <- function(plan, phase) {
   if (length(result$rejected)) warning("BIDS inputs quarantined for sub-",
     paste(names(result$rejected), collapse = ", sub-"), ". See publication.json.", call. = FALSE)
   if (!length(result$eligible)) stop("No selected participants were eligible for publication")
-  if (!plan$gated) return(invisible(NULL))
   scfg$metadata$bids_directory <- result$dataset
   attr(scfg, "conversion_stage") <- NULL
   attr(scfg, "bids_generation") <- plan$generation

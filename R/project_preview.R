@@ -19,7 +19,7 @@ build_project_preview <- function(scfg, execution, jobs) {
   steps <- if (is.null(execution$steps)) jobs$stage else execution$steps
   start <- preprocessing_start(scfg, steps)
   independent <- identical(start, "per_participant")
-  cohort <- uses_cohort_publication(scfg, steps)
+  staged <- identical(start, "after_all")
   preflight <- needs_dicom_preflight(scfg, steps)
   # Join a configured root with optional subject/session IDs, returning a path
   # or NA for an unspecified root. Missing settings must not turn into
@@ -106,15 +106,15 @@ build_project_preview <- function(scfg, execution, jobs) {
         if (completed && !execution$force) "Completion marker exists and force is FALSE." else
         if (execution$force) "Force is TRUE; existing completion markers will not skip this unit." else
           "No completion marker; subject to input and preflight checks at submission."
-      if (stage == "bids_conversion" && !deferred && (cohort || independent)) {
+      if (stage == "bids_conversion" && !deferred) {
         if (is.na(input) || !nzchar(input)) {
           action <- "would_skip"
-          reason <- if (cohort) "Existing BIDS input participates in publication without a raw conversion." else
+          reason <- if (staged) "Existing BIDS input participates in publication without a raw conversion." else
             "No raw DICOM input for this unit."
         } else if (!execution$force) {
           evidence <- is_step_complete(scfg, sub_id, ses_id, "bids_conversion")
           action <- if (evidence$complete) "would_skip" else "would_submit"
-          reason <- if (independent) {
+          reason <- if (!staged) {
             if (evidence$complete) "Converted BIDS input is available." else "No completed conversion was confirmed."
           } else if (evidence$complete) "Published BIDS input is available." else
             "No matching published conversion was confirmed."

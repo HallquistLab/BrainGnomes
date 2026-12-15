@@ -125,7 +125,7 @@ log_message DEBUG "Exit status of fmriprep is $cmd_status, success is $success"
 if [[ $success -eq 0 ]]; then
   cleanup_fail_marker "$complete_file"
   [[ $debug_pipeline -eq 0 ]] && bg_complete_marker "$complete_file" "$out_dir"
-  bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED"
+  bg_report_status --job_id "$PBS_JOBID" --sqlite_db "$sqlite_db" --status "COMPLETED" --output_dir "$out_dir"
   log_message INFO "Finished fmriprep for subject $sub_id $ses_str (time elapsed: $(time_elapsed))"
 else
   fail_file="${complete_file%_complete}_fail"

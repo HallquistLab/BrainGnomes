@@ -155,19 +155,14 @@ inspect_dicom_units <- function(scfg, subjects, mode) {
 screen_pending_dicoms <- function(scfg, subjects, steps, sequence_id, work_units) {
   mode <- dicom_preflight_mode(scfg)
   paths <- dicom_input_dirs(subjects)
-  cohort <- uses_cohort_publication(scfg, steps)
+  start <- preprocessing_start(scfg, steps)
   pending <- which(!is.na(paths) & nzchar(paths))
   pending <- pending[vapply(pending, function(i) {
     sub <- subjects$sub_id[i]
     ses <- subjects$ses_id[i]
     if (!retry_includes_unit(work_units, "bids_conversion", sub, ses)) return(FALSE)
     if (isTRUE(scfg$force)) return(TRUE)
-    if (cohort || isTRUE(attr(scfg, "per_participant"))) {
-      return(!is_step_complete(scfg, sub, ses, "bids_conversion")$complete)
-    }
-    suffix <- if (!is.na(ses) && nzchar(ses)) paste0("_ses-", ses) else ""
-    !checkmate::test_file_exists(file.path(scfg$metadata$log_directory, paste0("sub-", sub),
-      paste0(".bids_conversion_sub-", sub, suffix, "_complete")))
+    !is_step_complete(scfg, sub, ses, "bids_conversion")$complete
   }, logical(1))]
   if (!length(pending)) return(subjects)
 
@@ -175,7 +170,7 @@ screen_pending_dicoms <- function(scfg, subjects, steps, sequence_id, work_units
   failed <- report$status == "quarantine"
   substitute <- rep(FALSE, length(pending))
   allowed <- scfg$bids_conversion$preflight_existing_bids
-  if (cohort && needs_bids_gate(steps) && length(allowed) && is.null(work_units)) {
+  if (identical(start, "after_all") && length(allowed) && is.null(work_units)) {
     checkmate::assert_character(allowed, any.missing = FALSE)
     bids <- ifelse(is.na(report$ses_id), subjects$bids_sub_dir[pending], subjects$bids_ses_dir[pending])
     substitute <- failed & report$sub_id %in% allowed & !is.na(bids) & dir.exists(bids) &
@@ -186,7 +181,7 @@ screen_pending_dicoms <- function(scfg, subjects, steps, sequence_id, work_units
 
   # A downstream consumer can read every session of the participant.
   blocked <- pending[failed & !substitute]
-  keep <- if (needs_bids_gate(steps)) {
+  keep <- if (!is.null(start)) {
     !subjects$sub_id %in% subjects$sub_id[blocked]
   } else {
     !seq_len(nrow(subjects)) %in% blocked

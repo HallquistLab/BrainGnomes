@@ -198,13 +198,11 @@ active_implicit_stages <- function(scfg, steps) {
       ("flywheel_sync" %in% steps && length(setdiff(steps, "flywheel_sync")) > 0L)) {
     out <- c(out, "submit_subjects")
   }
-  if (identical(preprocessing_start(scfg, steps), "per_participant")) {
+  start <- preprocessing_start(scfg, steps)
+  if (identical(start, "after_all")) {
+    out <- c(out, "bids_publication", "bids_validation", "bids_release")
+  } else if (identical(start, "per_participant")) {
     out <- c(out, "bids_validation")
-  } else if (uses_cohort_publication(scfg, steps)) {
-    out <- c(out, "bids_publication")
-    if (needs_bids_gate(steps)) {
-      out <- c(out, "bids_validation", "bids_release")
-    }
   }
   if ("postprocess" %in% steps) out <- c(out, "postprocess_sentinel")
   unique(out)

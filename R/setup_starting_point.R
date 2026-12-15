@@ -203,7 +203,6 @@ setup_preprocessing_start <- function(scfg) {
   choice <- prompt_input(prompt = "When should preprocessing start?", type = "integer",
     lower = 1L, upper = 2L, len = 1L, default = if (identical(current, "per_participant")) 2L else 1L)
   scfg$bids_conversion$preprocessing_start <- c("after_all", "per_participant")[choice]
-  scfg$bids_conversion$cohort_publication <- NULL
   scfg
 }
 

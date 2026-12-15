@@ -578,6 +578,14 @@ bg_report_status() {
   "$rscript_bin" "$upd_job_status_path" "$@"
 }
 
+# HeuDiConv can exit successfully when the heuristic selects no images.
+# Inspect the requested participant/session only, before marking it complete.
+bg_conversion_has_image() {
+  local images
+  images=$(find "$1" -type f \( -name '*.nii' -o -name '*.nii.gz' \) -size +0c -print) || return 1
+  [[ -n "$images" ]]
+}
+
 # Lock an already-open file descriptor, including on hosts without flock(1).
 bg_lock_fd() {
   if command -v flock >/dev/null 2>&1; then
