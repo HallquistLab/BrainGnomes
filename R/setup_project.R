@@ -216,6 +216,10 @@ setup_project <- function(input = NULL, fields = NULL, project_name = NULL,
   scfg <- setup_aroma(scfg, fields)
   scfg <- setup_postprocess_streams(scfg, fields)
   scfg <- setup_extract_streams(scfg, fields)
+  if (is.null(fields) && needs_bids_gate(enabled_project_steps(scfg)) &&
+      is.null(scfg$bids_conversion$preprocessing_start) && is.null(scfg$bids_conversion$cohort_publication)) {
+    scfg <- setup_preprocessing_start(scfg)
+  }
   scfg <- setup_bids_validation(scfg, fields)
   scfg <- setup_compute_environment(scfg, fields)
   if (!is.null(fields)) {
@@ -749,12 +753,11 @@ setup_bids_validation <- function(scfg, fields=NULL) {
       
       The validator can be run quickly, and produces an HTML report that summarizes any warnings or errors.
       Saying yes configures a standalone report with run_bids_validation().
-      By default, runs combining conversion and downstream processing require a
-      validator even if you decline the standalone report. They automatically
-      validate one published dataset before releasing downstream jobs.
+      Runs combining conversion and preprocessing automatically check the dataset
+      once, even if you decline the standalone report.
       "),
       heading = "BIDS validation",
-      prompt = "Enable BIDS validation?",
+      prompt = "Configure standalone BIDS validation?",
       type = "flag",
       default = if (is.null(scfg$bids_validation$enable)) TRUE else isTRUE(scfg$bids_validation$enable)
     )
@@ -980,6 +983,7 @@ setup_bids_conversion <- function(scfg, fields = NULL) {
   }
 
   if (isFALSE(scfg$bids_conversion$enable)) return(scfg)
+  if ("bids_conversion/preprocessing_start" %in% fields) scfg <- setup_preprocessing_start(scfg)
 
   # prompt for heudiconv container at this step
   if (!validate_exists(scfg$compute_environment$heudiconv_container) && !"compute_environment/heudiconv_container" %in% fields) {
@@ -1217,8 +1221,8 @@ setup_compute_environment <- function(scfg = list(), fields = NULL) {
     if (isTRUE(scfg$fmriprep$enable) && !validate_exists(scfg$compute_environment$fmriprep_container)) fields <- c(fields, "compute_environment/fmriprep_container")
     if (isTRUE(scfg$bids_conversion$enable) && !validate_exists(scfg$compute_environment$heudiconv_container)) fields <- c(fields, "compute_environment/heudiconv_container")
     enabled <- enabled_project_steps(scfg)
-    gated <- uses_cohort_publication(scfg, enabled) && needs_bids_gate(enabled)
-    if ((gated || isTRUE(scfg$bids_validation$enable)) && !validate_exists(scfg$compute_environment$bids_validator)) {
+    start <- preprocessing_start(scfg, enabled)
+    if (((!is.null(start) && start != "legacy") || isTRUE(scfg$bids_validation$enable)) && !validate_exists(scfg$compute_environment$bids_validator)) {
       fields <- c(fields, "compute_environment/bids_validator")
     }
     if (isTRUE(scfg$flywheel_sync$enable) && !validate_exists(scfg$compute_environment$flywheel)) fields <- c(fields, "compute_environment/flywheel")

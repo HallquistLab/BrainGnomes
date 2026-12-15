@@ -97,12 +97,14 @@ print_extract_dry_run_plan <- function(scfg, streams) {
 #'   are `"flywheel_sync"`, `"bids_conversion"`, `"mriqc"`, `"fmriprep"`,
 #'   `"aroma"`, `"postprocess"`, and `"extract_rois"`. Use `"all"` to run all
 #'   enabled stages. If `NULL`, the user will be prompted for which stages to run.
-#'   By default, conversion with downstream stages uses private staging and one
-#'   validation of the published cohort. This requires Python 3.9 with POSIX
-#'   fcntl and an executable `compute_environment.bids_validator`. Set
-#'   `bids_conversion.cohort_publication` to `FALSE` for legacy conversion or
-#'   `TRUE` to stage conversion-only requests too. Use [run_bids_validation()]
-#'   for standalone validation.
+#'   With conversion and downstream stages together, the default
+#'   `bids_conversion.preprocessing_start` is `after_all`. BrainGnomes waits
+#'   for all conversions and validates the combined dataset before preprocessing.
+#'   This requires Python 3.9 or later with POSIX fcntl. For an existing dataset
+#'   with maintained shared metadata, use `per_participant` to start each
+#'   participant independently and receive a validation report after conversion.
+#'   Both schedules require an executable `compute_environment.bids_validator`.
+#'   Use [run_bids_validation()] for standalone validation.
 #' @param debug Logical. Enable verbose worker debugging and suppress imaging
 #'   commands. Debug mode still submits scheduler jobs and writes tracking/log
 #'   records; use `dry_run = TRUE` for a submission-free preview.
@@ -418,6 +420,9 @@ run_project <- function(scfg = getwd(), steps = NULL, subject_filter = NULL, pos
     return(invisible(plan))
   }
 
+  schedule <- preprocessing_start_summary(preprocessing_start(scfg, steps))
+  if (!is.null(schedule)) cli::cli_alert_info("{schedule}")
+
   # Blockers are resolved before directory preparation or artifact fingerprinting.
   cli::cli_alert_info("Checking the project folders needed for this run...")
   scfg <- setup_project_directories(scfg, check_cache = permission_check_cache)
@@ -681,6 +686,14 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
     return(invisible(msg_df))
   }
 
+  # Resolve once for the entire request, before screening and exact retry
+  # filtering. A participant may have only conversion or only downstream work.
+  independent <- identical(preprocessing_start(scfg, steps), "per_participant")
+  if (independent) {
+    check_prepared_bids(scfg)
+    if (is.null(sequence_id)) sequence_id <- uuid::UUIDgenerate()
+    attr(scfg, "per_participant") <- TRUE
+  }
   if (needs_dicom_preflight(scfg, names(steps)[steps])) {
     subject_dirs <- screen_pending_dicoms(scfg, subject_dirs, steps, sequence_id, work_units)
     if (!is.null(work_units)) {
@@ -712,6 +725,7 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
     "Checking and submitting jobs for {n_subjects} subject{?s}."
   )
 
+  conversion_ids <- NULL
   for (ss in seq_along(subject_dirs)) {
     if (ss %in% progress_points) {
       cli::cli_alert_info(
@@ -728,12 +742,21 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
       subject_postprocess <- unique(units$stream[units$stage == "postprocess"])
       subject_extract <- unique(units$stream[units$stage == "extract_rois"])
     }
-    process_subject(
+    submitted <- process_subject(
       scfg, subject_dirs[[ss]], subject_steps,
       postprocess_streams = subject_postprocess, extract_streams = subject_extract,
       parent_ids = parent_ids, sequence_id = sequence_id,
       permission_check_cache = permission_check_cache
     )
+    if (independent && is.character(submitted) && length(submitted)) {
+      conversion_ids <- c(conversion_ids, submitted)
+    }
+  }
+
+  if (independent) {
+    attr(scfg, "cohort_subjects") <- paste(names(subject_dirs), collapse = ",")
+    report <- file.path(run_provenance_directory(scfg, sequence_id), "bids-validation.html")
+    run_bids_validation(scfg, outfile = report, wait_jobs = conversion_ids, sequence_id = sequence_id)
   }
 
   cli::cli_alert_success(

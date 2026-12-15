@@ -1,7 +1,7 @@
 ---
 title: "BrainGnomes Quickstart"
 author: "Michael Hallquist"
-date: "14 Dec 2026"
+date: "15 Dec 2026"
 output: 
   rmarkdown::html_vignette:
     toc: true
@@ -15,7 +15,7 @@ editor_options:
 
 # Introduction
 
-BrainGnomes is an R package that streamlines the preprocessing and analysis of fMRI data on high-performance computing (HPC) clusters. It serves as a wrapper around common fMRI processing tools such as HeuDiConv (for DICOM-to-BIDS conversion), BIDS Validator, MRIQC (quality control), fMRIPrep (preprocessing pipeline), and ICA-AROMA (automatic removal of motion artifacts), orchestrating their execution in a coherent pipeline. Mixed conversion and downstream runs validate one published cohort by default. Standalone validation is submitted separately through `run_bids_validation()`. The package also provides additional processing steps for preparing fMRI data for analysis, such as spatial smoothing, temporal filtering, and confound regression. BrainGnomes uses containerized software (Singularity images) to ensure reproducible environments for imaging tools and it manages job submission to HPC schedulers (SLURM or TORQUE). In this tutorial, we will walk through the full workflow of setting up and running an fMRI preprocessing study using BrainGnomes. We will cover the three key functions:
+BrainGnomes is an R package that streamlines the preprocessing and analysis of fMRI data on high-performance computing (HPC) clusters. It serves as a wrapper around common fMRI processing tools such as HeuDiConv (for DICOM-to-BIDS conversion), BIDS Validator, MRIQC (quality control), fMRIPrep (preprocessing pipeline), and ICA-AROMA (automatic removal of motion artifacts), orchestrating their execution in a coherent pipeline. By default, preprocessing waits for all conversions and one successful BIDS check. Standalone validation is submitted separately through `run_bids_validation()`. The package also provides additional processing steps for preparing fMRI data for analysis, such as spatial smoothing, temporal filtering, and confound regression. BrainGnomes uses containerized software (Singularity images) to ensure reproducible environments for imaging tools and it manages job submission to HPC schedulers (SLURM or TORQUE). In this tutorial, we will walk through the full workflow of setting up and running an fMRI preprocessing study using BrainGnomes. We will cover the three key functions:
 
 - setup_project(): Initialize a new study configuration (either from scratch or from an existing YAML configuration file)
 - edit_project(): Interactively review and modify the study configuration by sections
@@ -358,14 +358,28 @@ writes out ROI time series and correlation matrices to the project’s `data_roi
 BIDS-style filenames. For more details about ROI reduction choices and
 correlation options, see the [Extracting ROIs vignette](extract_rois.html).
 
-## BIDS validation setup
+## When should preprocessing start?
 
-When you request conversion and downstream stages together, BrainGnomes
-validates the published dataset before releasing any downstream jobs.
-Configure `compute_environment.bids_validator` and Python 3.9 or later with
-POSIX `fcntl`. This applies even when you decline the standalone report.
-Older configurations with `bids_conversion.cohort_publication: false` retain
-legacy behavior. Remove that setting to adopt the default.
+When you select conversion and downstream stages together, setup asks when
+to start preprocessing. Both choices convert participants in parallel.
+
+1. **After all conversions finish** (recommended). BrainGnomes combines
+   successful conversions and validates the dataset before preprocessing
+   starts. This is the default, `bids_conversion.preprocessing_start: after_all`.
+2. **As each participant is ready** (`per_participant`). Preprocessing can
+   start once that participant's selected sessions succeed. Use this for an
+   existing dataset with a `dataset_description.json` where you maintain
+   shared metadata such as the participant table. BrainGnomes sets the
+   software options automatically. Check the validation report after all
+   conversions finish. Preprocessing can start before errors are reported.
+
+Configure `compute_environment.bids_validator` for either choice, even when
+you decline standalone validation. The default also requires Python 3.9 or
+later with POSIX `fcntl`. Use `edit_project()` to change the schedule under
+BIDS Conversion. Remove an older `bids_conversion.cohort_publication: false`
+setting to adopt the default.
+
+## Standalone BIDS validation
 
 Use `run_bids_validation()` for an independent check. Enabling standalone
 validation lets you configure the following settings.

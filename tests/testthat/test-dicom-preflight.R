@@ -172,6 +172,11 @@ test_that("HeuDiConv preserves notop for curated BIDS metadata", {
     cfg$bids_conversion$overwrite <- TRUE
     expect_equal(heudiconv_options(cfg), paste(flag, "-g all --overwrite"))
   }
+  for (flag in c("", "--bids", "-b", "-b notop", "--bids notop", "--bids=notop")) {
+    cfg <- list(bids_conversion = list(cli_options = paste(flag, "-g all"), overwrite = TRUE))
+    attr(cfg, "per_participant") <- TRUE
+    expect_identical(heudiconv_options(cfg), "-g all --bids notop --overwrite")
+  }
   expect_equal(heudiconv_options(list()), "--bids")
   expect_equal(heudiconv_options(list(bids_conversion = list(cli_options = NA_character_))), "--bids")
 })

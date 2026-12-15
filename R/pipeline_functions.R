@@ -162,8 +162,14 @@ get_subject_logger <- function(scfg, sub_id) {
   sub_dir <- file.path(scfg$metadata$log_directory, glue("sub-{sub_id}"))
   if (!checkmate::test_directory_exists(sub_dir)) dir.create(sub_dir, showWarnings = FALSE, recursive = TRUE)
   lg <- lgr::get_logger_glue(c("sub", sub_id))
+  # Subject IDs can recur in different projects within the same R session.
+  log_file <- file.path(sub_dir, glue("sub-{sub_id}_log.txt"))
+  previous <- lg$appenders$subject_logger
+  if (!is.null(previous) && !identical(previous$destination, log_file)) {
+    lg$remove_appender("subject_logger")
+  }
   if (!"subject_logger" %in% names(lg$appenders)) {
-    lg$add_appender(lgr::AppenderFile$new(file.path(sub_dir, glue("sub-{sub_id}_log.txt"))), name = "subject_logger")
+    lg$add_appender(lgr::AppenderFile$new(log_file), name = "subject_logger")
   }
   set_logger_threshold(lg, scfg$log_level)
   return(lg)

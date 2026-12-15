@@ -17,17 +17,72 @@ enabled_project_steps <- function(scfg) {
   stages[vapply(stages, function(stage) isTRUE(scfg[[stage]]$enable), logical(1))]
 }
 
-#' Resolve publication for the actual request, including partial runs and retries
+#' Resolve when preprocessing starts for this request
 #' @param scfg Project configuration.
 #' @param steps Selected stage names or named logical pipeline stages.
-#' @return Whether this request should stage and publish conversions as a cohort.
+#' @return Start policy for combined runs, or NULL for standalone stages.
+#' @noRd
+preprocessing_start <- function(scfg, steps) {
+  if (!needs_bids_gate(steps)) return(NULL)
+  start <- scfg$bids_conversion$preprocessing_start
+  legacy <- scfg$bids_conversion$cohort_publication
+  checkmate::assert_flag(legacy, null.ok = TRUE)
+  if (!is.null(start)) {
+    checkmate::assert_choice(start, c("after_all", "per_participant"))
+    if (!is.null(legacy)) {
+      stop("Remove bids_conversion.cohort_publication when setting bids_conversion.preprocessing_start.",
+        call. = FALSE)
+    }
+    return(start)
+  }
+  # Never turn an old explicit opt-out into permission for concurrent writes.
+  if (isFALSE(legacy)) "legacy" else "after_all"
+}
+
+#' Resolve private staging for the actual request, including partial runs and retries
+#' @param scfg Project configuration.
+#' @param steps Selected stage names or named logical pipeline stages.
+#' @return Whether this request should stage and publish conversions together.
 #' @noRd
 uses_cohort_publication <- function(scfg, steps) {
   if (is.logical(steps)) steps <- names(steps)[steps]
   if (!"bids_conversion" %in% steps) return(FALSE)
-  configured <- scfg$bids_conversion$cohort_publication
-  checkmate::assert_flag(configured, null.ok = TRUE)
-  if (is.null(configured)) needs_bids_gate(steps) else configured
+  if (needs_bids_gate(steps)) return(identical(preprocessing_start(scfg, steps), "after_all"))
+  isTRUE(scfg$bids_conversion$cohort_publication)
+}
+
+#' Describe the preprocessing schedule in setup and run previews
+#' @param start Resolved preprocessing start policy.
+#' @return One user-facing explanation, or NULL for standalone stages.
+#' @noRd
+preprocessing_start_summary <- function(start) {
+  if (is.null(start)) return(NULL)
+  switch(start,
+    after_all = "Preprocessing waits for all conversions to finish and the combined BIDS dataset to pass validation.",
+    per_participant = paste("Preprocessing starts when each participant's selected sessions are ready.",
+      "Shared metadata stays unchanged. Validation runs after all conversions and does not block preprocessing."),
+    legacy = "This project uses an older setting that locks the BIDS dataset during each conversion."
+  )
+}
+
+#' Check that independent conversions have a prepared dataset description
+#' @param scfg Project configuration.
+#' @return NULL invisibly, or an actionable error before scheduling work.
+#' @noRd
+check_prepared_bids <- function(scfg) {
+  path <- file.path(scfg$metadata$bids_directory, "dataset_description.json")
+  description <- if (checkmate::test_file_exists(path, access = "r")) {
+    tryCatch(jsonlite::read_json(path), error = function(e) NULL)
+  }
+  if (!is.list(description) || !all(vapply(c("Name", "BIDSVersion"), function(key) {
+    value <- description[[key]]
+    checkmate::test_string(value) && nzchar(trimws(value))
+  }, logical(1)))) {
+    stop("Starting preprocessing per participant requires an existing BIDS dataset. ",
+      "Supply a readable dataset_description.json with Name and BIDSVersion, ",
+      "or choose preprocessing_start = 'after_all' to build the dataset first.", call. = FALSE)
+  }
+  invisible(NULL)
 }
 
 #' Verify Python runtime required by cohort BIDS publication
@@ -42,7 +97,7 @@ uses_cohort_publication <- function(scfg, steps) {
 check_cohort_python_runtime <- function(min_version = "3.9") {
   py <- unname(Sys.which("python3"))
   if (!nzchar(py)) {
-    stop("Cohort BIDS publication requires python3 (>= ", min_version, ") on PATH.", call. = FALSE)
+    stop("Waiting for all conversions requires python3 (>= ", min_version, ") on PATH.", call. = FALSE)
   }
   out <- suppressWarnings(tryCatch(
     system2(
@@ -56,14 +111,14 @@ check_cohort_python_runtime <- function(min_version = "3.9") {
   version <- if (length(out) >= 1L) trimws(out[[1L]]) else ""
   if ((!is.null(status) && status != 0L) || !grepl("^[0-9]+\\.[0-9]+", version)) {
     stop(
-      "Cohort BIDS publication requires POSIX fcntl and python3 (>= ",
+      "Waiting for all conversions requires POSIX fcntl and python3 (>= ",
       min_version, "): ", paste(out, collapse = " "),
       call. = FALSE
     )
   }
   if (utils::compareVersion(version, min_version) < 0L) {
     stop(
-      "Cohort BIDS publication requires python3 >= ", min_version,
+      "Waiting for all conversions requires python3 >= ", min_version,
       " (found ", version, " at ", py, ").",
       call. = FALSE
     )

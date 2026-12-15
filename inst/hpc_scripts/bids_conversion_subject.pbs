@@ -61,7 +61,11 @@ if [[ -n "${conversion_stage:-}" ]]; then
   fi
   loc_bids_root="$stage/dataset"
 elif [[ $debug_pipeline -eq 0 ]]; then
-  bg_bids_lock "$loc_bids_root" exclusive
+  if [[ "${BG_PER_PARTICIPANT:-0}" == 1 ]]; then
+    bg_bids_lock "$loc_bids_root" participant_write
+  else
+    bg_bids_lock "$loc_bids_root" exclusive
+  fi
 fi
 
 ###

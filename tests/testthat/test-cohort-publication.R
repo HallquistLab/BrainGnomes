@@ -614,3 +614,11 @@ test_that("deferred submission drops only confirmed successful Slurm setup jobs"
   cfg$compute_environment$scheduler <- "torque"
   expect_identical(pending_setup_dependencies(cfg, "run", "1"), "1")
 })
+
+test_that("direct conversion locks one participant and protects previously validated files", {
+  skip_on_os("windows")
+  skip_if(Sys.which("python3") == "" || Sys.which("bash") == "")
+  helper <- system.file("shell_functions", package = "BrainGnomes")
+  fixture <- test_path("fixtures", "bids-participant-overlap.py")
+  expect_equal(system2("python3", shQuote(c(fixture, helper))), 0L)
+})

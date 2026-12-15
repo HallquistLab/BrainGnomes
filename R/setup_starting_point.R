@@ -186,6 +186,27 @@ inspect_setup_project <- function(input = NULL) {
   invisible(scfg)
 }
 
+#' Ask when to start preprocessing after DICOM conversion
+#' @param scfg Project configuration with the chosen stages.
+#' @return Configuration with the selected schedule.
+#' @noRd
+setup_preprocessing_start <- function(scfg) {
+  cli_numbered_values("When should preprocessing start?", c(
+    "After all conversions finish and the BIDS dataset passes validation (recommended)",
+    "As soon as each participant's sessions are ready"
+  ))
+  cli_instruction(paste("Both choices convert participants in parallel.",
+    "Choose 2 only for an existing BIDS dataset where you maintain shared metadata,",
+    "including the participant table. Validation will run after conversion,",
+    "so preprocessing may start before you learn about dataset errors."), before = FALSE)
+  current <- scfg$bids_conversion$preprocessing_start
+  choice <- prompt_input(prompt = "When should preprocessing start?", type = "integer",
+    lower = 1L, upper = 2L, len = 1L, default = if (identical(current, "per_participant")) 2L else 1L)
+  scfg$bids_conversion$preprocessing_start <- c("after_all", "per_participant")[choice]
+  scfg$bids_conversion$cohort_publication <- NULL
+  scfg
+}
+
 #' Summarize configured stages and the next safe workflow actions
 #' @param scfg Completed project configuration.
 #' @return NULL, invisibly, after printing the review summary.
@@ -197,9 +218,8 @@ review_setup_workflow <- function(scfg) {
   if (isTRUE(scfg$bids_validation$enable)) {
     cli::cli_text("Use run_bids_validation(scfg) to request a standalone report.")
   }
-  if (uses_cohort_publication(scfg, enabled) && needs_bids_gate(enabled)) {
-    cli::cli_text("Mixed runs validate the published BIDS dataset before releasing downstream jobs.")
-  }
+  schedule <- preprocessing_start_summary(preprocessing_start(scfg, enabled))
+  if (!is.null(schedule)) cli::cli_text("{schedule}")
   if (length(enabled)) {
     cli_instruction("No jobs have been submitted. After saving, review choices with edit_project(scfg), preview with run_project(scfg, dry_run = TRUE), and submit only when ready with run_project(scfg).")
   } else {

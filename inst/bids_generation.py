@@ -79,7 +79,10 @@ def prepare(stage, root, subject, session):
     while True:
         with dataset_lock(root, state, fcntl.LOCK_SH):
             if not journal.exists():
-                return prepare_from_root(stage, root, state, unit, subject, session)
+                # A direct writer may be replacing this participant's cache.
+                with (state / ("sub-" + subject + ".lock")).open("a+b") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_SH)
+                    return prepare_from_root(stage, root, state, unit, subject, session)
         with dataset_lock(root, state, fcntl.LOCK_EX):
             if journal.exists():
                 finish(root, journal)
@@ -360,8 +363,8 @@ def assemble_participant(rows, root, trial, overwrite):
     return shared, markers
 
 
-def detach_for_legacy_write(root, marker):
-    """Under the shell's exclusive lock, isolate in-place HeuDiConv writes."""
+def detach_for_legacy_write(root, marker, subject=None):
+    """Isolate in-place writes under the matching dataset or participant lock."""
     # Only pay this cost on the first legacy conversion after publication.
     # Keep the marker on failure so a retry finishes any remaining files.
     def detach(tree):
@@ -378,8 +381,17 @@ def detach_for_legacy_write(root, marker):
                 finally:
                     temp.unlink(missing_ok=True)
 
-    detach(root)
-    marker.unlink()
+    if subject is None:
+        detach(root)
+        marker.unlink()
+    else:
+        # Direct conversions leave top-level metadata alone. Other participants
+        # can still share files with published views, so retain the marker.
+        unit = unit_dir(dict(sub_id=subject))
+        for relative in (unit, Path(".heudiconv") / subject, Path("sourcedata") / unit):
+            tree = root / relative
+            if tree.is_dir():
+                detach(tree)
 
 
 def reclaim_backup(backup):
@@ -525,7 +537,8 @@ if __name__ == "__main__":
         prepare(Path(sys.argv[2]), Path(sys.argv[3]).resolve(strict=True), *sys.argv[4:])
     elif sys.argv[1] == "detach":
         root = Path(sys.argv[2]).resolve(strict=True)
-        detach_for_legacy_write(root, root.parent / ("." + root.name + ".braingnomes") / "linked-files")
+        marker = root.parent / ("." + root.name + ".braingnomes") / "linked-files"
+        detach_for_legacy_write(root, marker, *sys.argv[3:])
     elif sys.argv[1] == "ready":
         ready(Path(sys.argv[2]), *sys.argv[3:])
     elif sys.argv[1] == "publish":

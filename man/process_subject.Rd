@@ -33,7 +33,8 @@ all available streams will be run.}
 across repeated submissions.}
 }
 \value{
-A logical value indicating whether the preprocessing was successful
+TRUE for ordinary dispatch, a staged conversion job ID, or the
+conversion IDs needed for the per-participant validation report.
 }
 \description{
 Preprocess a single subject

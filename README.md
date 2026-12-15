@@ -9,7 +9,7 @@
 
 BrainGnomes is an R package for configuring, submitting, and monitoring reproducible fMRI workflows on high-performance computing (HPC) systems. It coordinates containerized neuroimaging tools and scheduler jobs from one project configuration, while retaining logs and job-tracking information for each run.
 
-The package supports the parts of a workflow that you need: optional Flywheel synchronization, DICOM-to-BIDS conversion with HeuDiConv, MRIQC, fMRIPrep, ICA-AROMA, postprocessing, and ROI time-series/connectivity extraction. Mixed runs validate the published BIDS dataset once before downstream processing. Use `run_bids_validation()` for standalone validation. You can begin with raw DICOMs or use it only for later steps when BIDS or fMRIPrep outputs already exist.
+The package supports the parts of a workflow that you need: optional Flywheel synchronization, DICOM-to-BIDS conversion with HeuDiConv, MRIQC, fMRIPrep, ICA-AROMA, postprocessing, and ROI time-series/connectivity extraction. By default, preprocessing waits for all conversions and one successful BIDS validation. Use `run_bids_validation()` for standalone validation. You can begin with raw DICOMs or use it only for later steps when BIDS or fMRIPrep outputs already exist.
 
 ## Is BrainGnomes a good fit?
 
@@ -25,7 +25,7 @@ stage-specific:
 | Any scheduled pipeline stage | SLURM or TORQUE/PBS, Bash, shared readable/writable project storage, and site-specific scheduler settings |
 | Flywheel synchronization | Flywheel CLI (`flyw` or legacy `fw`) and account access |
 | DICOM-to-BIDS conversion | Singularity-compatible HeuDiConv image, source DICOMs, and a study-specific Python heuristic |
-| BIDS validation | BIDS validator executable for standalone validation and cohort publication |
+| BIDS validation | BIDS validator executable for combined runs and standalone checks |
 | MRIQC | Singularity-compatible MRIQC image |
 | fMRIPrep | Singularity-compatible fMRIPrep image, BIDS inputs, TemplateFlow cache, and a FreeSurfer license |
 | ICA-AROMA | Singularity-compatible fMRIPost-AROMA image |
@@ -442,8 +442,8 @@ before submitting, especially if the run also had unrelated job failures.
 Existing BIDS data never automatically replaces a failed raw input. To allow
 a matching existing session for specific participants, set
 `bids_conversion.preflight_existing_bids: ["01", "02"]` with quoted subject IDs.
-This requires cohort publication and downstream processing. The report records
-the existing directory and release requires the cohort validator to succeed.
+This requires the default `after_all` schedule with downstream processing. The
+report records the existing directory. Validation must pass before processing.
 Exact retries and duplicate directory identities cannot use this fallback.
 
 The check runs the trusted project heuristic against an empty output directory.
@@ -451,57 +451,68 @@ It cannot predict decisions based on existing BIDS files or cached conversions,
 or detect failures during dcm2niix conversion. Input, identity and anonymization
 overrides in extra CLI options are unsupported.
 
-### Concurrent BIDS conversion and validation
+### When should preprocessing start?
 
-BrainGnomes now publishes a cohort automatically when you request
-`bids_conversion` together with MRIQC, fMRIPrep, AROMA, postprocessing or
-ROI extraction. Conversions run in private directories. The publisher records
-the generation, job contract and execution in each publication marker. A staged
-conversion needs a matching marker before it can be reused as a published input.
+When a run combines DICOM conversion with MRIQC, fMRIPrep, ICA-AROMA,
+postprocessing or ROI extraction, setup offers two choices. **Both convert
+participants in parallel.** You can change the choice under BIDS Conversion
+in `edit_project()` and preview the schedule with `run_project(..., dry_run = TRUE)`.
 
-**Upgrading an existing project.** Check your YAML before submitting the next
-mixed run. A saved `cohort_publication: false` still selects legacy conversion,
-which locks the shared root while writing. Remove that line to use the new
-default. Conversion alone keeps its previous behavior unless you set
-`cohort_publication: true`. Runs without conversion are unchanged.
+| Choose | When preprocessing can start | Best suited to |
+| --- | --- | --- |
+| `after_all` (default) | After all conversions finish and the combined BIDS dataset passes validation | New datasets and studies that need a consistent, validated view |
+| `per_participant` | After that participant's selected sessions succeed, while others may still be converting | Existing datasets where you maintain the shared metadata |
 
-For mixed runs, configure a validator even if standalone validation is disabled.
-The command must accept the dataset path and `--outfile` and exit unsuccessfully
-on validation errors. Install Python 3.9 or later with POSIX `fcntl` on submission
-and worker hosts. Preview the new job graph with `run_project(..., dry_run = TRUE)`.
-Finish existing runs before switching the package used by their controllers.
+For example, to start preprocessing each participant as soon as possible:
 
 ```yaml
-compute_environment:
-  bids_validator: /path/to/bids-validator
 bids_conversion:
   enable: true
-  # cohort_publication: false  # Optional legacy behavior
+  preprocessing_start: per_participant
 ```
 
-For an existing dataset with curated top-level metadata, set
-`bids_conversion.cli_options` to `"--bids notop"` to keep HeuDiConv from
-generating competing root files in each participant's private directory.
-HeuDiConv also skips participant records in this mode. Supply the dataset
-description and maintain the participant table and shared metadata yourself.
-Check that per-run sidecars contain the required acquisition metadata. Without
-`notop`, the publisher rejects conflicting shared files, including task JSONs
-that differ between scanners or participants.
+**After all conversions.** BrainGnomes converts in private directories,
+excludes participants with failed sessions, merges the successful outputs
+and validates the resulting snapshot once. A validation failure stops all
+downstream work. Shared metadata conflicts, such as different descriptions
+of the same task, require review. The run directory contains
+`bids-generation.rds` with conversion attempts and `publication.json` with
+eligible and excluded participants. A staged conversion needs a matching
+publication marker before it can be reused as a published input.
 
-The publisher waits for all selected conversions to settle and excludes a
-participant if any selected session failed. The run directory contains
-`bids-generation.rds` with the exact attempts, `publication.json` with
-eligible and excluded participants, and the validation report. fMRIPrep uses
-the validated snapshot and skips its internal whole-dataset scan. Standalone
-`run_bids_validation()` continues to validate the configured dataset.
+**Per participant.** BrainGnomes writes directly to each participant's BIDS
+directory and leaves shared metadata alone. Prepare `dataset_description.json`
+with `Name` and `BIDSVersion` first. Maintain any `participants.tsv` and
+shared task descriptions yourself. Use a heuristic that writes only the
+requested participant's files. Sessions for the same participant share a lock.
+A failed conversion blocks that participant's dependent jobs and may leave
+partial output. Other participants can start even though the dataset is
+changing. BrainGnomes checks the whole dataset once after conversion, including
+when a conversion fails. Check `logs/runs/<run-id>/bids-validation.html`
+before using results. Errors may be discovered after preprocessing starts.
+
+BrainGnomes sets the conversion and fMRIPrep options for you. Both schedules
+require an executable `compute_environment.bids_validator`, even when you
+decline standalone validation. It must accept the dataset path and `--outfile`
+and exit unsuccessfully on validation errors. Use `run_bids_validation()`
+for a separate check. The default schedule also needs Python 3.9 or later
+with POSIX `fcntl` on submission and worker hosts.
+
+**Upgrading an existing project.** Finish active runs before replacing the
+package used by their workers. Remove the old `cohort_publication` field to
+use the default or replace it with `preprocessing_start`. A saved
+`cohort_publication: false` retains the older dataset-wide write lock.
+It does not opt into concurrent writes. A saved `true` also stages conversion
+when requested alone. The new setting affects only runs combining conversion
+with downstream processing.
 
 The hidden sibling directory `.<bids-directory-name>.braingnomes/` must be
 shared and on the same filesystem as the canonical BIDS directory. Budget
 space for private conversions, changed files and directory entries. Reader
 views and reusable stages share unchanged files through hard links. Keep
-them through consumption and recovery. Switching back to legacy conversion
-requires Python 3.9 or later and enough space to copy shared files once
-before HeuDiConv can edit them in place. A restarted publisher replays an
+them through consumption and recovery. Switching to direct conversion
+requires Python 3.9 or later and space to copy linked files before editing
+them. The per-participant schedule copies only the affected participant’s files. A restarted publisher replays an
 interrupted swap before opening a new generation. Conflicting metadata and
 symbolic links require review.
 

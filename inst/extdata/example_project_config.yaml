@@ -28,7 +28,9 @@ flywheel_sync:
   enable: false
 bids_conversion:
   enable: false
-  # cohort_publication: false  # Opt out of automatic publication for mixed runs
+  # When combining conversion with preprocessing, wait for the dataset to pass validation.
+  # Use per_participant for an existing dataset with shared metadata you maintain.
+  preprocessing_start: after_all
   dicom_preflight: "off"  # "sample" for screening or "full" for heuristic checks
 bids_validation:
   enable: false

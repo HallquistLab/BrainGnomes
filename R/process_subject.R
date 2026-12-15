@@ -176,7 +176,8 @@ collect_submit_permission_issues <- function(scfg, step_name, sub_id, ses_id = N
 #' @param sequence_id An identifying ID for a set of jobs in a sequence used for job tracking
 #' @param permission_check_cache Optional environment used to memoize write-permission checks
 #'   across repeated submissions.
-#' @return A logical value indicating whether the preprocessing was successful
+#' @return TRUE for ordinary dispatch, a staged conversion job ID, or the
+#'   conversion IDs needed for the per-participant validation report.
 #' @details
 #' When postprocessing is requested without running `fmriprep`, the function verifies
 #' that NIfTI inputs matching the selected streams exist. Existing inputs may be
@@ -209,6 +210,7 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
   expected <- c("bids_conversion", "mriqc", "fmriprep", "aroma", "postprocess", "extract_rois")
   for (ee in expected) if (is.na(steps[ee])) steps[ee] <- FALSE # ensure we have valid logicals for expected fields
   
+  independent <- isTRUE(attr(scfg, "per_participant", exact = TRUE))
   sub_id <- sub_cfg$sub_id[1L]
   bids_sub_dir <- sub_cfg$bids_sub_dir[1L]
 
@@ -261,7 +263,7 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
       to_log(lg, "debug", "Skipping {name} for {sub_id} because step is not requested.")
       return(job_id)
     }
-    if (name == "bids_conversion" && needs_dicom_preflight(scfg, name)) {
+    if (name == "bids_conversion" && (independent || needs_dicom_preflight(scfg, name))) {
       raw <- dicom_input_dirs(sub_cfg)[row_idx]
       if (is.na(raw) || !nzchar(raw)) return(NULL)
     }
@@ -276,11 +278,18 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
     # The cohort controller already checked completion for this conversion.
     # Its publisher owns the canonical markers until the replacement is complete.
     staged <- name == "bids_conversion" && !is.null(attr(scfg, "conversion_stage", exact = TRUE))
-    if (!staged && file_exists && !isTRUE(scfg$force)) {
-      to_log(lg, "info", "Skipping {name_tag} for {sub_id} because {complete_file} already exists and force = FALSE.")
-      return(job_id)
+    # A previous private conversion can leave an older marker behind. Check
+    # its exact publication evidence when switching to direct conversion.
+    if (!staged && !isTRUE(scfg$force)) {
+      complete <- if (independent && name == "bids_conversion") {
+        is_step_complete(scfg, sub_id, ses_id, name)$complete
+      } else file_exists
+      if (complete) {
+        to_log(lg, "info", "Skipping completed {name_tag} for {sub_id} because force = FALSE.")
+        return(job_id)
+      }
     }
-    
+
     # clear existing complete file if we are starting over on this step
     if (!staged && file_exists) {
       to_log(lg, "info", "Removing existing .complete file: {complete_file}")
@@ -305,6 +314,7 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
     if (is.null(log_level_value)) log_level_value <- "INFO"
     env_variables <- c(
       debug_pipeline = scfg$debug,
+      BG_PER_PARTICIPANT = if (independent) "1" else "0",
       pkg_dir = find.package(package = "BrainGnomes"), # location of installed R package
       R_HOME = R.home(), # populate location of R installation so that it can be used by any child R jobs
       log_file = lg$appenders$subject_logger$destination, # write to same file as subject lgr
@@ -413,48 +423,55 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
   if (!is.null(attr(scfg, "conversion_stage", exact = TRUE))) {
     return(submit_step("bids_conversion", parent_ids = parent_ids))
   }
-  bids_conversion_ids <- unlist(lapply(seq_len(n_inputs), function(idx) submit_step("bids_conversion", row_idx = idx, parent_ids = parent_ids)))
-  if (isTRUE(preflight_state$failed)) return(TRUE)
+  # Shared preprocessing setup can proceed concurrently with direct conversion.
+  conversion_parents <- if (!independent) parent_ids
+  bids_conversion_ids <- unlist(lapply(seq_len(n_inputs), function(idx) {
+    submit_step("bids_conversion", row_idx = idx, parent_ids = conversion_parents)
+  }), use.names = FALSE)
+  # A skipped downstream step must not drop an already-submitted conversion
+  # from the final validation dependencies.
+  result <- if (independent) as.character(bids_conversion_ids) else TRUE
+  if (isTRUE(preflight_state$failed)) return(result)
   
   if (isTRUE(steps["bids_conversion"])) {
     if (!is.na(bids_sub_dir)) to_log(lg, "info", "BIDS directory: {bids_sub_dir}")
 
     # Use expected directory as input to subsequent steps, anticipating that conversion completes
     # and the expected directory is created. If conversion fails, the dependent jobs should automatically fail.
-    bids_sub_dir <- file.path(scfg$metadata$bids_directory, glue("sub-{sub_cfg$sub_id[1L]}"))
+    bids_sub_dir <- rep(file.path(scfg$metadata$bids_directory, glue("sub-{sub_cfg$sub_id[1L]}")), n_inputs)
     bids_ses_dir <- if (multi_session) file.path(scfg$metadata$bids_directory, glue("sub-{sub_cfg$sub_id}"), glue("ses-{sub_cfg$ses_id}")) else rep(NA_character_, nrow(sub_cfg))
     
     # When bids_sub_dir and bids_ses_dir exist, do they match these expectations?
     extant_bids <- !is.na(sub_cfg$bids_sub_dir)
     if (!identical(sub_cfg$bids_sub_dir[extant_bids], bids_sub_dir[extant_bids])) {
       to_log(lg, "warn", "Exiting process_subject for {sub_id} because expected BIDS directory does not match: {bids_sub_dir}")
-      return(TRUE)
+      return(result)
     }
     
     extant_bids_ses <- !is.na(sub_cfg$bids_ses_dir)
     if (multi_session && !identical(sub_cfg$bids_ses_dir[extant_bids_ses], bids_ses_dir[extant_bids_ses])) {
       to_log(lg, "warn", "Exiting process_subject for {sub_id} because expected BIDS session directory does not match: {bids_ses_dir[1L]}")
-      return(TRUE)
+      return(result)
     }
     
   } else if (!checkmate::test_directory_exists(bids_sub_dir)) {
     to_log(lg, "warn", "Exiting process_subject for {sub_id} because expected BIDS directory does not exist: {bids_sub_dir}")
-    return(TRUE)
+    return(result)
   }
   
   # N.B. Everything after BIDS conversion depends on the BIDS directory existing
   
   ## Handle MRIQC
   mriqc_id <- submit_step("mriqc", parent_ids = c(parent_ids, bids_conversion_ids))
-  if (isTRUE(preflight_state$failed)) return(TRUE)
+  if (isTRUE(preflight_state$failed)) return(result)
   
   ## Handle fmriprep
   fmriprep_id <- submit_step("fmriprep", parent_ids = c(parent_ids, bids_conversion_ids))
-  if (isTRUE(preflight_state$failed)) return(TRUE)
+  if (isTRUE(preflight_state$failed)) return(result)
   
   ## Handle aroma
   aroma_id <- submit_step("aroma", parent_ids = c(parent_ids, bids_conversion_ids, fmriprep_id))
-  if (isTRUE(preflight_state$failed)) return(TRUE)
+  if (isTRUE(preflight_state$failed)) return(result)
   
   ## Handle postprocessing (session-level, multiple configs)
   postprocess_ids <- c()
@@ -524,7 +541,7 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
         to_log(lg, "warn", "Skipping postprocessing for {sub_id}: no fmriprep NIfTI inputs matched expected patterns in {input_dirs_txt} (patterns: {rx_label})")
       }
 
-      if (!has_inputs) return(TRUE)
+      if (!has_inputs) return(result)
       if (!is.null(fmriprep_check) && !isTRUE(fmriprep_check$complete)) {
         diagnostic <- postprocess_fmriprep_diagnostic(fmriprep_check)
         to_log(lg, diagnostic$level,
@@ -537,7 +554,7 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
         submit_step("postprocess", row_idx = idx, parent_ids = c(parent_ids, bids_conversion_ids, fmriprep_id, aroma_id), pp_stream = pp_nm)
       }))
     }))
-    if (isTRUE(preflight_state$failed)) return(TRUE)
+    if (isTRUE(preflight_state$failed)) return(result)
   }
   
   if (isTRUE(steps["extract_rois"])) {
@@ -560,7 +577,7 @@ process_subject <- function(scfg, sub_cfg = NULL, steps = NULL, postprocess_stre
     
   }
   
-  return(TRUE) # nothing interesting for now
+  invisible(result)
 }
 
 
@@ -573,7 +590,13 @@ heudiconv_options <- function(scfg) {
   if (!length(options) || all(is.na(options))) options <- character()
   # A second bare --bids overrides --bids notop in HeuDiConv. Preserve an
   # explicit BIDS option so workers can leave curated dataset metadata alone.
-  if (!any(grepl("(^|[[:space:]])(-b|--bids)([[:space:]=]|$)", options))) {
+  if (isTRUE(attr(scfg, "per_participant", exact = TRUE))) {
+    # Normalize old hand-written flags before adding the managed option once.
+    options <- gsub("(^|[[:space:]])(-b|--bids)([[:space:]=]+notop)?(?=[[:space:]]|$)",
+      " ", paste(options, collapse = " "), perl = TRUE)
+    options <- trimws(gsub("[[:space:]]+", " ", options))
+    options <- c(options[nzchar(options)], "--bids notop")
+  } else if (!any(grepl("(^|[[:space:]])(-b|--bids)([[:space:]=]|$)", options))) {
     options <- c(options, "--bids")
   }
   if (isTRUE(scfg$bids_conversion$overwrite)) {
@@ -656,6 +679,8 @@ submit_bids_validation <- function(scfg, sub_dir = NULL, outfile = NULL, env_var
   
   env_variables <- c(
     env_variables,
+    BG_VALIDATION_REPORT_ONLY = if (isTRUE(attr(scfg, "per_participant"))) "1" else "0",
+    complete_file = if (isTRUE(attr(scfg, "per_participant"))) paste0(resolved_outfile, "_complete"),
     bids_validator = scfg$compute_environment$bids_validator,
     bids_dir = sub_dir,
     outfile = resolved_outfile
@@ -665,6 +690,7 @@ submit_bids_validation <- function(scfg, sub_dir = NULL, outfile = NULL, env_var
     scheduler = scfg$compute_environment$scheduler,
     sched_args = sched_args, env_variables = env_variables,
     wait_jobs = parent_ids, echo = FALSE,
+    wait_signal = if (isTRUE(attr(scfg, "per_participant"))) "afterany" else "afterok",
     tracking_sqlite_db = tracking_sqlite_db, tracking_args = tracking_args
   )
 
@@ -688,7 +714,8 @@ submit_fmriprep <- function(scfg, sub_dir = NULL, sub_id = NULL, ses_id = NULL, 
   # for the mem request, have fmriprep request a bit less than the job gets itself
   # https://neurostars.org/t/fmriprep-failing-on-hpc-via-singularity/26342/27
   cli_options <- set_cli_options(scfg$fmriprep$cli_options, c(
-    if (!is.null(attr(scfg, "validation_evidence", exact = TRUE))) "--skip-bids-validation",
+    if (isTRUE(attr(scfg, "per_participant")) ||
+        !is.null(attr(scfg, "validation_evidence", exact = TRUE))) "--skip-bids-validation",
     glue("--nthreads {scfg$fmriprep$ncores}"),
     glue("--omp-nthreads {scfg$fmriprep$ncores}"),
     glue("--participant_label {sub_id}"),

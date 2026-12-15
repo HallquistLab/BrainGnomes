@@ -106,6 +106,11 @@ run_dicom_inspector <- function(scfg, units, mode) {
 preflight_dicoms <- function(input = getwd(), subject_filter = NULL, mode = "full") {
   checkmate::assert_choice(mode, c("full", "sample"))
   scfg <- project_config_from_input(input)
+  # Standalone screening follows the configured workflow. Scheduled screening
+  # uses the actual request, which may select conversion alone.
+  if (identical(preprocessing_start(scfg, enabled_project_steps(scfg)), "per_participant")) {
+    attr(scfg, "per_participant") <- TRUE
+  }
   subjects <- discover_project_subjects(scfg, "bids_conversion", subject_filter, allow_empty = FALSE)
   paths <- dicom_input_dirs(subjects)
   selected <- !is.na(paths) & nzchar(paths)
@@ -157,7 +162,9 @@ screen_pending_dicoms <- function(scfg, subjects, steps, sequence_id, work_units
     ses <- subjects$ses_id[i]
     if (!retry_includes_unit(work_units, "bids_conversion", sub, ses)) return(FALSE)
     if (isTRUE(scfg$force)) return(TRUE)
-    if (cohort) return(!is_step_complete(scfg, sub, ses, "bids_conversion")$complete)
+    if (cohort || isTRUE(attr(scfg, "per_participant"))) {
+      return(!is_step_complete(scfg, sub, ses, "bids_conversion")$complete)
+    }
     suffix <- if (!is.na(ses) && nzchar(ses)) paste0("_ses-", ses) else ""
     !checkmate::test_file_exists(file.path(scfg$metadata$log_directory, paste0("sub-", sub),
       paste0(".bids_conversion_sub-", sub, suffix, "_complete")))

@@ -73,12 +73,15 @@
   Dry runs use the same check, and status reports include the publication time.
   Replaying an older failed execution alongside its successful restart no
   longer blocks dependent jobs.
-* Mixed runs now use private HeuDiConv staging, journaled publication and
-  one BIDS validation by default. Configure `compute_environment.bids_validator`
-  even when standalone validation is disabled. An explicit
-  `bids_conversion.cohort_publication: false` keeps legacy conversion.
-  Remove that line from older YAML to adopt the new default. Set it to
-  `true` to stage conversion-only runs as well.
+* Setup now asks when preprocessing should start. Both schedules convert
+  participants in parallel. The default `bids_conversion.preprocessing_start`
+  is `after_all`, which waits for conversions and one successful BIDS check.
+  Choose `per_participant` for an existing dataset with maintained shared
+  metadata. Each participant can then start independently and validation
+  runs once after conversion. BrainGnomes manages the software options.
+  Configure `compute_environment.bids_validator` for both schedules.
+  Replace the old `cohort_publication` field to change schedules. A saved
+  `false` keeps legacy locking and `true` still stages conversion-only runs.
   The publisher merges participant and session tables by ID, preserves
   unrelated HeuDiConv caches, records excluded participants in the run's
   publication report, builds immutable generation views and reuses staged

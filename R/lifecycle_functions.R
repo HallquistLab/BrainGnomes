@@ -103,11 +103,13 @@ validate_project_config <- function(input = getwd(), quiet = FALSE, steps = NULL
         selected <- if (is.null(selection)) enabled_project_steps(scfg) else selection$steps
         cohort <- uses_cohort_publication(scfg, selected)
         if (cohort) check_cohort_python_runtime("3.9")
-        if (cohort && needs_bids_gate(selected)) {
+        start <- preprocessing_start(scfg, selected)
+        if (identical(start, "per_participant")) check_prepared_bids(scfg)
+        if (!is.null(start) && start != "legacy") {
           validator <- scfg$compute_environment$bids_validator
           if (!validate_exists(validator) || file.access(validator, 1) != 0) {
-            stop("A gated cohort run requires an executable compute_environment/bids_validator. ",
-              "Configure the validator or set bids_conversion.cohort_publication to false for legacy conversion.")
+            stop("Conversion with preprocessing requires an executable compute_environment/bids_validator. ",
+              "Configure it even if standalone validation is disabled.")
           }
         }
         validate_project(scfg, quiet = TRUE, correct_problems = FALSE, selection = selection)
@@ -701,6 +703,7 @@ build_project_jobs <- function(scfg, execution) {
     add_job("prefetch_templates", scope = "project", n_jobs = 1L)
   }
   cohort <- uses_cohort_publication(scfg, resolved_steps)
+  independent <- identical(preprocessing_start(scfg, resolved_steps), "per_participant")
   for (stage in intersect(
     c("bids_conversion", "mriqc", "fmriprep", "aroma"), resolved_steps
   )) {
@@ -710,7 +713,7 @@ build_project_jobs <- function(scfg, execution) {
       } else "",
       mriqc = "bids_conversion",
       fmriprep = "bids_conversion",
-      aroma = "fmriprep"
+      aroma = c(if (independent) "bids_conversion", "fmriprep")
     )
     dependency <- paste(
       intersect(dependency_candidates, resolved_steps), collapse = ","
@@ -743,6 +746,9 @@ build_project_jobs <- function(scfg, execution) {
       n_jobs = scope_count(stage),
       depends_on = dependency
     )
+    if (independent && stage == "bids_conversion") {
+      add_job("bids_validation", scope = "project", n_jobs = 1L, depends_on = "afterany:bids_conversion")
+    }
     if (cohort && stage == "bids_conversion") {
       add_job("bids_publication", scope = "project", n_jobs = 1L, depends_on = "afterany:bids_conversion")
       if (needs_bids_gate(execution$step_flags)) {
@@ -754,6 +760,7 @@ build_project_jobs <- function(scfg, execution) {
   if ("postprocess" %in% resolved_steps) {
     for (stream in postprocess_streams) {
       deps <- intersect(c("fmriprep", "aroma"), resolved_steps)
+      if (independent) deps <- c("bids_conversion", deps)
       if ("bids_release" %in% jobs$stage) deps <- c("bids_release", deps)
       add_job(
         "postprocess", stream, "session", scope_count("postprocess", stream),
@@ -764,6 +771,7 @@ build_project_jobs <- function(scfg, execution) {
   if ("extract_rois" %in% resolved_steps) {
     for (stream in extract_streams) {
       deps <- intersect("postprocess", resolved_steps)
+      if (independent) deps <- c("bids_conversion", deps)
       if ("bids_release" %in% jobs$stage) deps <- c("bids_release", deps)
       add_job(
         "extract_rois", stream, "session", scope_count("extract_rois", stream),

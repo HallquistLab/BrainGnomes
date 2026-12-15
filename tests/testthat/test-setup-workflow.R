@@ -88,7 +88,7 @@ setup_workflow_answers <- function(paths, point) {
   )
   # Supply no-denoising choices explicitly rather than implicitly accepting all
   # flags. Tests must notice a newly introduced scientific/setup decision.
-  for (prompt in c("Enable BIDS validation?", "Apply brain mask?", "Apply AROMA denoising?",
+  for (prompt in c("Configure standalone BIDS validation?", "Apply brain mask?", "Apply AROMA denoising?",
     "Do you want to apply temporal filtering to each fMRI run?", "Apply intensity normalization?",
     "Generate confound file?", "Enable scrubbing?", "Apply confound regression?",
     "Filter motion parameters before computing FD?", "Do you want to specify the postprocessing sequence?",
@@ -167,6 +167,9 @@ check_setup_workflow <- function(point, headless = FALSE) {
     fmriprep = c("postprocess", "extract_rois"), custom = c("mriqc", "fmriprep"))
   expect_setequal(supported_project_steps()[vapply(supported_project_steps(),
     function(stage) isTRUE(reloaded[[stage]]$enable), logical(1))], stages)
+  expect_equal(sum(answers$prompts == "When should preprocessing start?"),
+    as.integer(point %in% c("flywheel", "dicom")))
+  if ("bids_conversion" %in% stages) expect_identical(reloaded$bids_conversion$preprocessing_start, "after_all")
   expect_identical("Location of bids-validator program:" %in% answers$prompts,
     point %in% c("flywheel", "dicom"))
   if (point %in% c("flywheel", "dicom", "bids", "fmriprep")) {

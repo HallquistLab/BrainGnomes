@@ -178,3 +178,84 @@ test_that("CLI exposes withheld sessions and full-screen retry previews", {
   expect_identical(unique(plan$request$work_units$sub_id), "01")
   expect_true("submit_subjects" %in% plan$jobs$stage)
 })
+
+test_that("per-participant scheduling is explicit and validation is a report", {
+  cfg <- withheld_fixture(withr::local_tempdir())
+  mixed <- c("bids_conversion", "fmriprep")
+  cfg$bids_conversion$cohort_publication <- FALSE
+  local_mocked_bindings(prompt_input = function(prompt, default, ...) {
+    expect_equal(prompt, "When should preprocessing start?")
+    expect_equal(default, 1L)
+    2L
+  })
+  cfg <- setup_preprocessing_start(cfg)
+  expect_null(cfg$bids_conversion$cohort_publication)
+  expect_equal(cfg$bids_conversion$preprocessing_start, "per_participant")
+  expect_error(plan_project(cfg, mixed, quiet = TRUE), "dataset_description.json")
+  root <- cfg$metadata$bids_directory
+  dir.create(root, recursive = TRUE, showWarnings = FALSE)
+  writeLines("{}", file.path(root, "dataset_description.json"))
+  expect_error(plan_project(cfg, mixed, quiet = TRUE), "Name and BIDSVersion")
+  writeLines('{"Name":"example","BIDSVersion":"1.9.0"}', file.path(root, "dataset_description.json"))
+  plan <- plan_project(cfg, mixed, quiet = TRUE)
+  expect_identical(plan$preview$preprocessing_start, "per_participant")
+  expect_output(print_project_preview(plan$preview), "each participant")
+  expect_equal(plan$jobs$depends_on[plan$jobs$stage == "bids_validation"], "afterany:bids_conversion")
+  expect_match(plan$jobs$depends_on[plan$jobs$stage == "fmriprep"], "bids_conversion")
+  expect_false(any(c("bids_publication", "bids_release") %in% plan$jobs$stage))
+  expect_true("bids_validation" %in% active_implicit_stages(cfg, mixed))
+  expect_false("bids_validation" %in% active_implicit_stages(cfg, "fmriprep"))
+  expect_false("bids_validation" %in% active_implicit_stages(cfg, "bids_conversion"))
+  cfg$compute_environment$bids_validator <- NULL
+  expect_error(plan_project(cfg, mixed, quiet = TRUE), "executable.*bids_validator")
+  cfg$bids_conversion$cohort_publication <- TRUE
+  expect_error(preprocessing_start(cfg, mixed), "Remove bids_conversion")
+  cfg$bids_conversion$cohort_publication <- NULL
+  cfg$bids_conversion$preprocessing_start <- "typo"
+  expect_error(preprocessing_start(cfg, mixed), "after_all")
+})
+
+test_that("independent submissions wait for all sessions of only their own participant", {
+  cfg <- withheld_fixture(withr::local_tempdir())
+  cfg$bids_conversion$preprocessing_start <- "per_participant"
+  cfg$bids_conversion$cli_options <- c("--minmeta", "-b", "--bids=notop")
+  cfg$fmriprep$cli_options <- "--skip-bids-validation"
+  cfg$debug <- FALSE
+  root <- cfg$metadata$bids_directory
+  dir.create(file.path(root, "sub-03"), recursive = TRUE)
+  writeLines('{"Name":"example","BIDSVersion":"1.9.0"}', file.path(root, "dataset_description.json"))
+  subjects <- data.frame(sub_id = c("01", "01", "02", "03"), ses_id = c("a", "b", NA, NA),
+    dicom_sub_dir = c("raw-01", "raw-01", "raw-02", NA), dicom_ses_dir = c("a", "b", NA, NA),
+    bids_sub_dir = c(NA, NA, NA, file.path(root, "sub-03")), bids_ses_dir = NA_character_)
+  previous <- cfg
+  previous$metadata$log_directory <- withr::local_tempdir()
+  get_subject_logger(previous, "01")
+  calls <- list()
+  local_mocked_bindings(cluster_job_submit = function(..., env_variables, tracking_args, wait_jobs,
+      wait_signal = "afterok") {
+    calls[[length(calls) + 1L]] <<- list(stage = tracking_args$stage, waits = wait_jobs,
+      condition = wait_signal, env = env_variables)
+    as.character(length(calls))
+  })
+  steps <- c(bids_conversion = TRUE, fmriprep = TRUE)
+  submit_subjects(cfg, steps, resolved_subjects = subjects, sequence_id = "two",
+    parent_ids = "setup", preflight_checked = TRUE)
+  expect_true(file.exists(file.path(cfg$metadata$log_directory, "bids_validation_log.txt")))
+  expect_identical(vapply(calls, "[[", "", "stage"),
+    c("bids_conversion", "bids_conversion", "fmriprep", "bids_conversion", "fmriprep", "fmriprep", "bids_validation"))
+  expect_null(calls[[1]]$waits)
+  expect_equal(calls[[3]]$waits, c("setup", "1", "2"))
+  expect_equal(calls[[5]]$waits, c("setup", "4"))
+  expect_equal(calls[[6]]$waits, "setup")
+  expect_equal(calls[[7]]$waits, c("1", "2", "4"))
+  expect_equal(calls[[7]]$condition, "afterany")
+  expect_match(calls[[7]]$env[["outfile"]], "bids-validation.html$")
+  expect_equal(calls[[7]]$env[["BG_VALIDATION_REPORT_ONLY"]], "1")
+  expect_equal(calls[[1]]$env[["cli_options"]], "--minmeta --bids notop")
+  expect_equal(dirname(calls[[1]]$env[["log_file"]]), file.path(cfg$metadata$log_directory, "sub-01"))
+  expect_equal(calls[[3]]$env[["BG_PER_PARTICIPANT"]], "1")
+  options <- strsplit(calls[[3]]$env[["cli_options"]], " ", fixed = TRUE)[[1]]
+  expect_equal(sum(options == "--skip-bids-validation"), 1L)
+  expect_null(attr(cfg, "per_participant"))
+  expect_identical(heudiconv_options(cfg), "--minmeta -b --bids=notop")
+})

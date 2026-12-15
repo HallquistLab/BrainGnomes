@@ -77,7 +77,7 @@ edit_project <- function(input = getwd()) {
     )),
     "BIDS Conversion" = list(setup_fn = setup_bids_conversion, prefix = "bids_conversion/", fields = c(
       "enable", "sub_regex", "sub_id_match", "ses_regex", "ses_id_match",
-      "heuristic_file", "overwrite", "clear_cache"
+      "heuristic_file", "overwrite", "clear_cache", "preprocessing_start"
     )),
     "BIDS Validation" = list(setup_fn = setup_bids_validation, prefix = "bids_validation/", fields = c(
       "enable", "outfile"
@@ -232,6 +232,13 @@ edit_project <- function(input = getwd()) {
       old_enable <- isTRUE(scfg[[step_name]]$enable)
 
       field_display <- sapply(fields, function(fld) {
+        if (fld == "preprocessing_start") {
+          current <- preprocessing_start(scfg, c("bids_conversion", "fmriprep"))
+          return(paste("When should preprocessing start?", switch(current,
+            after_all = "[ After all conversions and validation ]",
+            per_participant = "[ As each participant is ready ]",
+            legacy = "[ Legacy locking ]")))
+        }
         val <- get_nested_values(scfg, paste0(prefix, fld))
         sprintf("%s [ %s ]", fld, show_val(val))
       })

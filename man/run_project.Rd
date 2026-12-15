@@ -25,12 +25,14 @@ directory.}
 are \code{"flywheel_sync"}, \code{"bids_conversion"}, \code{"mriqc"}, \code{"fmriprep"},
 \code{"aroma"}, \code{"postprocess"}, and \code{"extract_rois"}. Use \code{"all"} to run all
 enabled stages. If \code{NULL}, the user will be prompted for which stages to run.
-By default, conversion with downstream stages uses private staging and one
-validation of the published cohort. This requires Python 3.9 with POSIX
-fcntl and an executable \code{compute_environment.bids_validator}. Set
-\code{bids_conversion.cohort_publication} to \code{FALSE} for legacy conversion or
-\code{TRUE} to stage conversion-only requests too. Use \code{\link[=run_bids_validation]{run_bids_validation()}}
-for standalone validation.}
+With conversion and downstream stages together, the default
+\code{bids_conversion.preprocessing_start} is \code{after_all}. BrainGnomes waits
+for all conversions and validates the combined dataset before preprocessing.
+This requires Python 3.9 or later with POSIX fcntl. For an existing dataset
+with maintained shared metadata, use \code{per_participant} to start each
+participant independently and receive a validation report after conversion.
+Both schedules require an executable \code{compute_environment.bids_validator}.
+Use \code{\link[=run_bids_validation]{run_bids_validation()}} for standalone validation.}
 
 \item{subject_filter}{Optional character vector or data.frame specifying which
 subjects (and optionally sessions) to process. When omitted and run
