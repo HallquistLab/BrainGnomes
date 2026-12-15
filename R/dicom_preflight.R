@@ -150,7 +150,7 @@ inspect_dicom_units <- function(scfg, subjects, mode) {
 screen_pending_dicoms <- function(scfg, subjects, steps, sequence_id, work_units) {
   mode <- dicom_preflight_mode(scfg)
   paths <- dicom_input_dirs(subjects)
-  cohort <- isTRUE(scfg$bids_conversion$cohort_publication)
+  cohort <- uses_cohort_publication(scfg, steps)
   pending <- which(!is.na(paths) & nzchar(paths))
   pending <- pending[vapply(pending, function(i) {
     sub <- subjects$sub_id[i]
@@ -184,6 +184,7 @@ screen_pending_dicoms <- function(scfg, subjects, steps, sequence_id, work_units
   } else {
     !seq_len(nrow(subjects)) %in% blocked
   }
+  report$run_id <- sequence_id
   report$route <- ifelse(!keep[pending], "withheld",
     ifelse(substitute, "existing_pending_validation", "conversion"))
   run <- file.path(scfg$metadata$log_directory, "runs", sequence_id)

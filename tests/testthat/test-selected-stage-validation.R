@@ -153,6 +153,8 @@ test_that("future output and synchronized input directories stay read-only", {
     ses_regex = NA_character_, ses_id_match = NA_character_, overwrite = FALSE, clear_cache = FALSE,
     heuristic_file = cfg$compute_environment$fmriprep_container, memgb = 4, nhours = 1, ncores = 1)
   cfg$compute_environment$heudiconv_container <- cfg$compute_environment$fmriprep_container
+  cfg$compute_environment$bids_validator <- unname(Sys.which("Rscript"))
+  local_mocked_bindings(check_cohort_python_runtime = function(...) TRUE)
   stages <- c("flywheel_sync", "bids_conversion", "fmriprep")
   report <- validate_project_config(cfg, quiet = TRUE, steps = stages)
   expect_true(report$valid, info = paste(report$issues$field, collapse = ", "))

@@ -306,7 +306,9 @@ diagnosis_top_job <- function(scfg, diagnosis) {
     }
     cli::cli_h2(heading)
     if (nrow(groups) == 0L) {
-      if (nrow(diagnosis$submission_issues) || nrow(diagnosis$active_issues)) {
+      if (NROW(diagnosis$withheld)) {
+        print_withheld_inputs(diagnosis$withheld)
+      } else if (nrow(diagnosis$submission_issues) || nrow(diagnosis$active_issues)) {
         cli::cli_alert_warning("Submission or active-job issues still need review; no failed tracked jobs were found.")
       } else cli::cli_alert_success("No unresolved failed, blocked, or cancelled jobs were found.")
     }
@@ -487,6 +489,10 @@ run_interactive_diagnosis <- function(input, run_id = NULL,
     interactive = FALSE
   )
   cli::cli_inform("Running guided project diagnosis...")
+  if (!nrow(diagnosis$jobs) && NROW(diagnosis$withheld)) {
+    print(diagnosis)
+    return(invisible(diagnosis))
+  }
   if (!diagnosis_review_recovery(diagnosis)) return(invisible(diagnosis))
   if (!nrow(diagnosis$jobs) && nrow(diagnosis$submission_issues)) {
     cli::cli_alert_info("This scope has unresolved submission outcomes and no scheduler-bound jobs to browse.")

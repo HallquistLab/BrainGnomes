@@ -97,8 +97,12 @@ print_extract_dry_run_plan <- function(scfg, streams) {
 #'   are `"flywheel_sync"`, `"bids_conversion"`, `"mriqc"`, `"fmriprep"`,
 #'   `"aroma"`, `"postprocess"`, and `"extract_rois"`. Use `"all"` to run all
 #'   enabled stages. If `NULL`, the user will be prompted for which stages to run.
-#'   BIDS validation is configured with the project but submitted separately
-#'   through [run_bids_validation()]; it is not a `run_project()` stage.
+#'   By default, conversion with downstream stages uses private staging and one
+#'   validation of the published cohort. This requires Python 3.9 with POSIX
+#'   fcntl and an executable `compute_environment.bids_validator`. Set
+#'   `bids_conversion.cohort_publication` to `FALSE` for legacy conversion or
+#'   `TRUE` to stage conversion-only requests too. Use [run_bids_validation()]
+#'   for standalone validation.
 #' @param debug Logical. Enable verbose worker debugging and suppress imaging
 #'   commands. Debug mode still submits scheduler jobs and writes tracking/log
 #'   records; use `dry_run = TRUE` for a submission-free preview.
@@ -684,7 +688,7 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
         work_units$sub_id %in% subject_dirs$sub_id, , drop = FALSE]
     }
   }
-  if (isTRUE(steps["bids_conversion"]) && isTRUE(scfg$bids_conversion$cohort_publication)) {
+  if (uses_cohort_publication(scfg, steps)) {
     return(submit_bids_generation(scfg, subject_dirs, steps, sequence_id, parent_ids,
       postprocess_streams, extract_streams, permission_check_cache))
   }

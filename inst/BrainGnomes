@@ -38,7 +38,7 @@ normalize_options <- function(args, allowed = character(), formats = c("table", 
   }
   flag_options <- c("overwrite", "reuse_template_paths", "deep", "strict", "force",
     "allow_invalid", "debug", "dry_run", "watch", "refresh", "runs", "summary",
-    "failed_only", "interactive", "include_blocked", "yes")
+    "failed_only", "interactive", "include_blocked", "include_withheld", "yes")
   for (key in intersect(names(parsed), c(flag_options, "interval", "tail"))) {
     value <- type.convert(parsed[[key]], as.is = TRUE)
     if (key %in% flag_options && !checkmate::test_flag(value)) {
@@ -79,14 +79,14 @@ format_output <- function(x, format = "table") {
       retrieved_at = x$retrieved_at, overview = x$overview,
       active = x$active, reconciliation = x$reconciliation,
       stages = x$stages, subjects = x$subjects,
-      subject_stages = x$subject_stages, runs = x$runs,
+      withheld = x$withheld, subject_stages = x$subject_stages, runs = x$runs,
       attempts = x$attempts, jobs = x$jobs
     ),
     bg_project_diagnosis = list(
       scope = x$scope, run_id = x$run_id,
       focus = x$focus,
       overview = x$inspection$overview,
-      failures = x$failures, logs = x$logs, jobs = x$jobs
+      withheld = x$withheld, failures = x$failures, logs = x$logs, jobs = x$jobs
     ),
     x
   )
@@ -231,7 +231,7 @@ print_command_help <- function(command, status = 0L) {
       "  --runs                         Alias for --view=runs.\n",
       "  --run=<id|latest>              Limit inspection to one tracked run.\n",
       "  --view=<view>                  overview, stages, subjects, subject-stages,\n",
-      "                                 runs, attempts, jobs, active, reconciliation,\n",
+      "                                 runs, attempts, jobs, withheld, active, reconciliation,\n",
       "                                 or dashboard.\n",
       "  --refresh                      Compare queued/running jobs with the scheduler.\n",
       "  --watch                        Refresh until no tracked jobs are queued/running (table only).\n",
@@ -270,6 +270,7 @@ print_command_help <- function(command, status = 0L) {
       "Preview and correct the underlying problem before submitting the retry.\n\n",
       "Options:\n",
       "  --run=<id|latest>              Source run.\n",
+      "  --include-withheld             Recheck corrected inputs withheld by DICOM preflight.\n",
       "  --include-blocked              Also include downstream jobs blocked by an earlier failure.\n",
       "  --dry-run                      Show the retry plan without submission.\n",
       "  --yes                          Confirm scheduler submission.\n"
@@ -459,7 +460,7 @@ command_status <- function(values) {
   view <- gsub("-", "_", tolower(view), fixed = TRUE)
   allowed_views <- c(
     "dashboard", "overview", "stages", "subjects", "subject_stages",
-    "runs", "attempts", "jobs", "active", "reconciliation"
+    "runs", "attempts", "jobs", "withheld", "active", "reconciliation"
   )
   if (!view %in% allowed_views) usage_error(paste0("Unknown status view: ", view))
   if (view == "dashboard" && format != "table") view <- "overview"
@@ -481,6 +482,7 @@ command_status <- function(values) {
       subjects = inspection$subjects,
       subject_stages = inspection$subject_stages,
       runs = inspection$runs,
+      withheld = inspection$withheld,
       attempts = inspection$attempts,
       jobs = inspection$jobs,
       active = inspection$active,
@@ -564,11 +566,12 @@ command_diagnose <- function(values) {
 command_retry <- function(values) {
   args <- project_cli_arguments(values)
   input <- args$input
-  opts <- normalize_options(args$options, c("run", "include_blocked", "dry_run", "yes", "format"))
+  opts <- normalize_options(args$options, c("run", "include_blocked", "include_withheld", "dry_run", "yes", "format"))
   dry_run <- is_flag(opts$dry_run)
   if (!dry_run && !is_flag(opts$yes)) usage_error("retry requires --dry-run or --yes.")
   result <- BrainGnomes::retry_project_run(
     input, or_else(opts$run, "latest"), include_blocked = is_flag(opts$include_blocked),
+    include_withheld = is_flag(opts$include_withheld),
     dry_run = dry_run
   )
   format_output(result, or_else(opts$format, "table"))

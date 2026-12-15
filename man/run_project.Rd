@@ -25,8 +25,12 @@ directory.}
 are \code{"flywheel_sync"}, \code{"bids_conversion"}, \code{"mriqc"}, \code{"fmriprep"},
 \code{"aroma"}, \code{"postprocess"}, and \code{"extract_rois"}. Use \code{"all"} to run all
 enabled stages. If \code{NULL}, the user will be prompted for which stages to run.
-BIDS validation is configured with the project but submitted separately
-through \code{\link[=run_bids_validation]{run_bids_validation()}}; it is not a \code{run_project()} stage.}
+By default, conversion with downstream stages uses private staging and one
+validation of the published cohort. This requires Python 3.9 with POSIX
+fcntl and an executable \code{compute_environment.bids_validator}. Set
+\code{bids_conversion.cohort_publication} to \code{FALSE} for legacy conversion or
+\code{TRUE} to stage conversion-only requests too. Use \code{\link[=run_bids_validation]{run_bids_validation()}}
+for standalone validation.}
 
 \item{subject_filter}{Optional character vector or data.frame specifying which
 subjects (and optionally sessions) to process. When omitted and run

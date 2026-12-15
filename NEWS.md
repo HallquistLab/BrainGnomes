@@ -6,6 +6,11 @@
 * Preserve explicit HeuDiConv `--bids notop` and `-b notop` settings during
   preflight and conversion so projects can manage their own root metadata.
 
+* Inspect DICOM exclusions in `inspect_project()$withheld`,
+  `diagnose_project()$withheld` or CLI status with `--view=withheld`.
+  After correcting the input, preview a retry with `include_withheld = TRUE`
+  or `--include-withheld` to repeat full screening and restore downstream work.
+
 * Use `preflight_dicoms()` to identify conflicting HeuDiConv study sessions,
   possible repeat T1w scans and heuristic mapping failures before conversion.
   Set `bids_conversion.dicom_preflight` to `"sample"` or `"full"` to check
@@ -68,8 +73,12 @@
   Dry runs use the same check, and status reports include the publication time.
   Replaying an older failed execution alongside its successful restart no
   longer blocks dependent jobs.
-* Set `bids_conversion.cohort_publication: true` for private HeuDiConv staging,
-  journaled publication and a single validation gate for mixed cohort runs.
+* Mixed runs now use private HeuDiConv staging, journaled publication and
+  one BIDS validation by default. Configure `compute_environment.bids_validator`
+  even when standalone validation is disabled. An explicit
+  `bids_conversion.cohort_publication: false` keeps legacy conversion.
+  Remove that line from older YAML to adopt the new default. Set it to
+  `true` to stage conversion-only runs as well.
   The publisher merges participant and session tables by ID, preserves
   unrelated HeuDiConv caches, records excluded participants in the run's
   publication report, builds immutable generation views and reuses staged

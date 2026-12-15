@@ -9,7 +9,7 @@
 
 BrainGnomes is an R package for configuring, submitting, and monitoring reproducible fMRI workflows on high-performance computing (HPC) systems. It coordinates containerized neuroimaging tools and scheduler jobs from one project configuration, while retaining logs and job-tracking information for each run.
 
-The package supports the parts of a workflow that you need: optional Flywheel synchronization, DICOM-to-BIDS conversion with HeuDiConv, MRIQC, fMRIPrep, ICA-AROMA, postprocessing, and ROI time-series/connectivity extraction. Use `run_bids_validation()` for standalone validation, or enable cohort publication to validate a mixed run’s snapshot before downstream processing. You can begin with raw DICOMs or use it only for later steps when BIDS or fMRIPrep outputs already exist.
+The package supports the parts of a workflow that you need: optional Flywheel synchronization, DICOM-to-BIDS conversion with HeuDiConv, MRIQC, fMRIPrep, ICA-AROMA, postprocessing, and ROI time-series/connectivity extraction. Mixed runs validate the published BIDS dataset once before downstream processing. Use `run_bids_validation()` for standalone validation. You can begin with raw DICOMs or use it only for later steps when BIDS or fMRIPrep outputs already exist.
 
 ## Is BrainGnomes a good fit?
 
@@ -425,6 +425,20 @@ Other participants proceed. Sample findings and repeat warnings alone do not
 block submission. Two actual input directories resolving to the same configured
 subject and session are blocked in either mode.
 
+Use `inspect_project(scfg, run_id)$withheld` or
+`BrainGnomes status /project/my_study --view=withheld` to see excluded
+sessions and their issue codes. The overview counts affected participants in
+`n_withheld`. A withheld session has no scheduler job. The current project
+view follows subsequent conversion attempts, while the original run retains
+its exclusions. `diagnose_project()` includes the same table.
+
+After correcting the inputs or heuristic, preview the original run with
+`retry_project_run(scfg, run_id, include_withheld = TRUE)` or
+`BrainGnomes retry /project/my_study --run=RUN_ID --include-withheld --dry-run`.
+This adds unresolved exclusions to ordinary failed-job retries. It repeats
+full screening and restores the affected downstream work. Check the scope
+before submitting, especially if the run also had unrelated job failures.
+
 Existing BIDS data never automatically replaces a failed raw input. To allow
 a matching existing session for specific participants, set
 `bids_conversion.preflight_existing_bids: ["01", "02"]` with quoted subject IDs.
@@ -439,19 +453,30 @@ overrides in extra CLI options are unsupported.
 
 ### Concurrent BIDS conversion and validation
 
-Set `bids_conversion.cohort_publication` in the project YAML to opt into
-cohort publication during rollout. With this setting, conversions can run in
-parallel in private directories. The publisher records the generation, job
-contract and execution in each publication marker. A staged conversion needs
-a matching marker before it can be reused as a published input. The legacy route takes an exclusive lock
-while a conversion writes to the shared BIDS root. Cohort publication requires
-Python 3.9 or later with the POSIX `fcntl` module on worker and publisher
-nodes. Shell readers use `flock` when available and Python otherwise.
+BrainGnomes now publishes a cohort automatically when you request
+`bids_conversion` together with MRIQC, fMRIPrep, AROMA, postprocessing or
+ROI extraction. Conversions run in private directories. The publisher records
+the generation, job contract and execution in each publication marker. A staged
+conversion needs a matching marker before it can be reused as a published input.
+
+**Upgrading an existing project.** Check your YAML before submitting the next
+mixed run. A saved `cohort_publication: false` still selects legacy conversion,
+which locks the shared root while writing. Remove that line to use the new
+default. Conversion alone keeps its previous behavior unless you set
+`cohort_publication: true`. Runs without conversion are unchanged.
+
+For mixed runs, configure a validator even if standalone validation is disabled.
+The command must accept the dataset path and `--outfile` and exit unsuccessfully
+on validation errors. Install Python 3.9 or later with POSIX `fcntl` on submission
+and worker hosts. Preview the new job graph with `run_project(..., dry_run = TRUE)`.
+Finish existing runs before switching the package used by their controllers.
 
 ```yaml
+compute_environment:
+  bids_validator: /path/to/bids-validator
 bids_conversion:
   enable: true
-  cohort_publication: true
+  # cohort_publication: false  # Optional legacy behavior
 ```
 
 For an existing dataset with curated top-level metadata, set
@@ -463,8 +488,6 @@ Check that per-run sidecars contain the required acquisition metadata. Without
 `notop`, the publisher rejects conflicting shared files, including task JSONs
 that differ between scanners or participants.
 
-Use the usual `run_project()` entry point. A run combining conversion with
-downstream work requires an executable `compute_environment.bids_validator`.
 The publisher waits for all selected conversions to settle and excludes a
 participant if any selected session failed. The run directory contains
 `bids-generation.rds` with the exact attempts, `publication.json` with

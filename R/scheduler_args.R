@@ -198,11 +198,9 @@ active_implicit_stages <- function(scfg, steps) {
       ("flywheel_sync" %in% steps && length(setdiff(steps, "flywheel_sync")) > 0L)) {
     out <- c(out, "submit_subjects")
   }
-  cohort <- "bids_conversion" %in% steps && isTRUE(scfg$bids_conversion$cohort_publication)
-  if (cohort) {
+  if (uses_cohort_publication(scfg, steps)) {
     out <- c(out, "bids_publication")
-    step_flags <- stats::setNames(rep(TRUE, length(steps)), steps)
-    if (needs_bids_gate(step_flags)) {
+    if (needs_bids_gate(steps)) {
       out <- c(out, "bids_validation", "bids_release")
     }
   }

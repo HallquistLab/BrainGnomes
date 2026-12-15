@@ -28,7 +28,7 @@ flywheel_sync:
   enable: false
 bids_conversion:
   enable: false
-  cohort_publication: false
+  # cohort_publication: false  # Opt out of automatic publication for mixed runs
   dicom_preflight: "off"  # "sample" for screening or "full" for heuristic checks
 bids_validation:
   enable: false

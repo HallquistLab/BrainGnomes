@@ -56,6 +56,7 @@ diagnosis_active_issues <- function(inspection, job_id = NULL, subject_id = NULL
 #' @return Diagnosis invisibly, with bounded issue tables in the console.
 #' @noRd
 print_diagnosis_recovery <- function(diagnosis) {
+  print_withheld_inputs(diagnosis$withheld)
   if (nrow(diagnosis$submission_issues)) {
     cli::cli_alert_warning("{nrow(diagnosis$submission_issues)} submission outcome(s) need attention.")
     columns <- c("contract_id", "scheduler_job_id", "sub_id", "stage", "submission_state", "action")
@@ -78,7 +79,7 @@ print_diagnosis_recovery <- function(diagnosis) {
 #' @return TRUE to browse jobs, FALSE to return the diagnosis without mutations.
 #' @noRd
 diagnosis_review_recovery <- function(diagnosis) {
-  has_issues <- nrow(diagnosis$submission_issues) > 0L || nrow(diagnosis$active_issues) > 0L
+  has_issues <- NROW(diagnosis$withheld) > 0L || nrow(diagnosis$submission_issues) > 0L || nrow(diagnosis$active_issues) > 0L
   has_report <- !is.null(diagnosis$submission_preflight)
   if (!has_issues && !has_report) return(TRUE)
   repeat {

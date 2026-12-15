@@ -8,7 +8,8 @@ retry_project_run(
   input = getwd(),
   run_id = "latest",
   include_blocked = FALSE,
-  dry_run = TRUE
+  dry_run = TRUE,
+  include_withheld = FALSE
 )
 }
 \arguments{
@@ -24,6 +25,11 @@ required job failed. They are excluded by default.}
 
 \item{dry_run}{If \code{TRUE}, return a plan without submitting jobs. If \code{FALSE},
 submit the new run immediately.}
+
+\item{include_withheld}{Also retry inputs withheld by DICOM preflight after
+correcting the input or heuristic. This repeats full screening and selects
+the original affected sessions and downstream stages and streams. Sessions
+superseded by newer attempts are excluded. Review partial recoveries manually.}
 }
 \value{
 A \code{bg_project_plan} for a dry run or \code{bg_project_run} after submission.

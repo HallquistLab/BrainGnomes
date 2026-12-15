@@ -53,7 +53,7 @@ test_that("ten participants traverse conversion, publication, validation and gat
     templateflow_home = dirs[6], scratch_directory = dirs[4], sqlite_db = db),
     compute_environment = list(scheduler = "slurm", bids_validator = file.path(bin, "validator"),
       heudiconv_container = file.path(root, "image.sif"), fmriprep_container = file.path(root, "image.sif")),
-    bids_conversion = c(resource, list(cohort_publication = TRUE, heuristic_file = file.path(root, "heuristic.py"))),
+    bids_conversion = c(resource, list(heuristic_file = file.path(root, "heuristic.py"))),
     fmriprep = c(resource, list(output_spaces = "MNI152NLin6Asym", fs_license_file = file.path(root, "license"))),
     bids_validation = resource, debug = FALSE), class = "bg_project_cfg")
   subjects <- data.frame(sub_id = ids, ses_id = NA_character_,

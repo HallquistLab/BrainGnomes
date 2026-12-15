@@ -192,11 +192,13 @@ inspect_setup_project <- function(input = NULL) {
 #' @noRd
 review_setup_workflow <- function(scfg) {
   cli_setup_section("Review your workflow")
-  stages <- supported_project_steps()
-  enabled <- stages[vapply(stages, function(stage) isTRUE(scfg[[stage]]$enable), logical(1))]
+  enabled <- enabled_project_steps(scfg)
   cli::cli_text("Enabled stages: {if (length(enabled)) paste(enabled, collapse = ', ') else 'none'}.")
   if (isTRUE(scfg$bids_validation$enable)) {
-    cli::cli_text("BIDS validation is configured separately; submit it with run_bids_validation(scfg).")
+    cli::cli_text("Use run_bids_validation(scfg) to request a standalone report.")
+  }
+  if (uses_cohort_publication(scfg, enabled) && needs_bids_gate(enabled)) {
+    cli::cli_text("Mixed runs validate the published BIDS dataset before releasing downstream jobs.")
   }
   if (length(enabled)) {
     cli_instruction("No jobs have been submitted. After saving, review choices with edit_project(scfg), preview with run_project(scfg, dry_run = TRUE), and submit only when ready with run_project(scfg).")

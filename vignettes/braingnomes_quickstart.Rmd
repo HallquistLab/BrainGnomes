@@ -15,7 +15,7 @@ editor_options:
 
 # Introduction
 
-BrainGnomes is an R package that streamlines the preprocessing and analysis of fMRI data on high-performance computing (HPC) clusters. It serves as a wrapper around common fMRI processing tools such as HeuDiConv (for DICOM-to-BIDS conversion), BIDS Validator, MRIQC (quality control), fMRIPrep (preprocessing pipeline), and ICA-AROMA (automatic removal of motion artifacts), orchestrating their execution in a coherent pipeline. BIDS validation is configured with the project but submitted separately through `run_bids_validation()`. The package also provides additional processing steps for preparing fMRI data for analysis, such as spatial smoothing, temporal filtering, and confound regression. BrainGnomes uses containerized software (Singularity images) to ensure reproducible environments for imaging tools and it manages job submission to HPC schedulers (SLURM or TORQUE). In this tutorial, we will walk through the full workflow of setting up and running an fMRI preprocessing study using BrainGnomes. We will cover the three key functions:
+BrainGnomes is an R package that streamlines the preprocessing and analysis of fMRI data on high-performance computing (HPC) clusters. It serves as a wrapper around common fMRI processing tools such as HeuDiConv (for DICOM-to-BIDS conversion), BIDS Validator, MRIQC (quality control), fMRIPrep (preprocessing pipeline), and ICA-AROMA (automatic removal of motion artifacts), orchestrating their execution in a coherent pipeline. Mixed conversion and downstream runs validate one published cohort by default. Standalone validation is submitted separately through `run_bids_validation()`. The package also provides additional processing steps for preparing fMRI data for analysis, such as spatial smoothing, temporal filtering, and confound regression. BrainGnomes uses containerized software (Singularity images) to ensure reproducible environments for imaging tools and it manages job submission to HPC schedulers (SLURM or TORQUE). In this tutorial, we will walk through the full workflow of setting up and running an fMRI preprocessing study using BrainGnomes. We will cover the three key functions:
 
 - setup_project(): Initialize a new study configuration (either from scratch or from an existing YAML configuration file)
 - edit_project(): Interactively review and modify the study configuration by sections
@@ -94,7 +94,7 @@ Before using `BrainGnomes`, identify the requirements for the stages you plan to
 | Any scheduled stage | SLURM or TORQUE/PBS, Bash, and accessible project, scratch, and log storage |
 | Flywheel synchronization | Flywheel CLI (`flyw` or legacy `fw`) and account access |
 | DICOM-to-BIDS conversion | HeuDiConv container, DICOM inputs, and a study heuristic |
-| BIDS validation | BIDS validator; submitted separately through `run_bids_validation()` |
+| BIDS validation | An executable BIDS validator for mixed runs and standalone checks |
 | MRIQC | MRIQC container |
 | fMRIPrep | fMRIPrep container, BIDS inputs, TemplateFlow cache, and FreeSurfer license |
 | ICA-AROMA | fMRIPost-AROMA container |
@@ -360,7 +360,15 @@ correlation options, see the [Extracting ROIs vignette](extract_rois.html).
 
 ## BIDS validation setup
 
-BIDS validation is configured with the project, but it is not a `run_project()` stage. Submit it separately through `run_bids_validation()` whenever validation of the BIDS directory is desired, usually after BIDS conversion. Saying yes to the prompt `Enable BIDS validation? (yes/no; Press enter to accept default: yes)` records the validator settings for that later submission. You will be asked for:
+When you request conversion and downstream stages together, BrainGnomes
+validates the published dataset before releasing any downstream jobs.
+Configure `compute_environment.bids_validator` and Python 3.9 or later with
+POSIX `fcntl`. This applies even when you decline the standalone report.
+Older configurations with `bids_conversion.cohort_publication: false` retain
+legacy behavior. Remove that setting to adopt the default.
+
+Use `run_bids_validation()` for an independent check. Enabling standalone
+validation lets you configure the following settings.
 
 1. Location of the bids-validator program 
 2. Resource requirements: Defaults for BrainGnomes bids-validator are 32 GB RAM, 2 hours, and 1 core.
@@ -415,8 +423,8 @@ run <- run_project(
 
 The available submitted stages are `"flywheel_sync"`, `"bids_conversion"`,
 `"mriqc"`, `"fmriprep"`, `"aroma"`, `"postprocess"`, and `"extract_rois"`.
-BIDS validation is configured with the project but scheduled independently
-through `run_bids_validation()`.
+The validation job in a mixed run is automatic. For an independent check, use
+`run_bids_validation()`.
 
 Every live run automatically checks pending tracking metadata for the resolved
 request before directory preparation, container fingerprinting, or job

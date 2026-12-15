@@ -1,10 +1,33 @@
 #' Determine whether selected conversions feed a validated generation
-#' @param steps Named logical pipeline stages.
+#' @param steps Selected stage names or named logical pipeline stages.
 #' @return Whether a downstream consumer was requested with conversion.
 #' @noRd
 needs_bids_gate <- function(steps) {
-  isTRUE(steps["bids_conversion"]) &&
-    any(names(steps)[steps] %in% c("mriqc", "fmriprep", "aroma", "postprocess", "extract_rois"))
+  if (is.logical(steps)) steps <- names(steps)[steps]
+  "bids_conversion" %in% steps &&
+    any(steps %in% c("mriqc", "fmriprep", "aroma", "postprocess", "extract_rois"))
+}
+
+#' List active stages for setup and whole-configuration validation
+#' @param scfg Project configuration.
+#' @return Enabled pipeline stage names, possibly empty.
+#' @noRd
+enabled_project_steps <- function(scfg) {
+  stages <- supported_project_steps()
+  stages[vapply(stages, function(stage) isTRUE(scfg[[stage]]$enable), logical(1))]
+}
+
+#' Resolve publication for the actual request, including partial runs and retries
+#' @param scfg Project configuration.
+#' @param steps Selected stage names or named logical pipeline stages.
+#' @return Whether this request should stage and publish conversions as a cohort.
+#' @noRd
+uses_cohort_publication <- function(scfg, steps) {
+  if (is.logical(steps)) steps <- names(steps)[steps]
+  if (!"bids_conversion" %in% steps) return(FALSE)
+  configured <- scfg$bids_conversion$cohort_publication
+  checkmate::assert_flag(configured, null.ok = TRUE)
+  if (is.null(configured)) needs_bids_gate(steps) else configured
 }
 
 #' Verify Python runtime required by cohort BIDS publication

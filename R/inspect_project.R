@@ -439,7 +439,7 @@
 
 .build_project_inspection <- function(scfg, jobs, scope = "project", run_id = NULL,
                                       subject_id = NULL, refresh = FALSE,
-                                      all_runs = NULL, preflight = NULL) {
+                                      all_runs = NULL, preflight = NULL, exclusions = NULL) {
   retrieved_at <- Sys.time()
   submissions <- inspect_job_submissions(scfg$metadata$sqlite_db)
   if (nrow(submissions) && identical(scope, "run")) {
@@ -451,6 +451,11 @@
   jobs <- .annotate_tracked_jobs(jobs)
   if (is.null(all_runs)) all_runs <- .project_runs_from_jobs(jobs)
   all_runs <- project_runs_with_submissions(all_runs, submissions, jobs)
+  if (is.null(exclusions)) exclusions <- project_withheld_inputs(scfg, all_runs$run_id, jobs, subject_id)
+  withheld <- exclusions$current
+  history <- unique(exclusions$history[c("run_id", "sub_id")])
+  all_runs$n_withheld <- tabulate(match(history$run_id, all_runs$run_id), nbins = nrow(all_runs))
+  all_runs$status[all_runs$n_withheld > 0L & all_runs$status == "COMPLETED"] <- "WITHHELD"
   attempts <- .aggregate_job_attempts(jobs)
   attempts <- .mark_current_attempts(attempts, all_runs, run_scope = identical(scope, "run"))
   current <- attempts[attempts$is_current, , drop = FALSE]
@@ -471,6 +476,12 @@
     current[!is.na(current$sub_id), , drop = FALSE], c("sub_id", "ses_id")
   )
   overview <- .inspection_overview(current, jobs, all_runs, scope, run_id)
+  subjects <- withheld_subject_summary(subjects, withheld)
+  overview$n_withheld <- length(unique(withheld$sub_id))
+  if (nrow(withheld)) {
+    overview$n_subjects <- length(unique(subjects$sub_id))
+    if (overview$overall_status %in% c("COMPLETED", "EMPTY")) overview$overall_status <- "WITHHELD"
+  }
   overview$n_unconfirmed_submissions <- if (nrow(submissions)) {
     sum(submissions$submission_state %in% c("SUBMITTING", "UNKNOWN") |
       (submissions$submission_state == "ACCEPTED" & !submission_bindings_present(submissions, jobs)))
@@ -538,6 +549,7 @@
     reconciliation = active_health$reconciliation,
     stages = stages,
     subjects = subjects,
+    withheld = withheld,
     subject_stages = subject_stages,
     runs = runs,
     attempts = attempts,
@@ -572,7 +584,10 @@
 #' @return A `bg_project_inspection` object. Its `overview`, `stages`,
 #'   `active`, `reconciliation`, `subjects`, `subject_stages`, `runs`,
 #'   `attempts`, `submissions`, and `jobs` elements are data frames suitable for programmatic
-#'   queries.
+#'   queries. The `withheld` table lists DICOM inputs excluded before scheduling,
+#'   with run, subject, session and issue code. `overview$n_withheld` counts
+#'   distinct affected participants. Unscheduled sessions have no job or attempt.
+#'   Use `summary(x, by = "withheld")` or select a historical run to review them.
 #'   `submission_preflight` contains the saved report for the selected run (or
 #'   latest tracked run in project scope), preferring the controller's final
 #'   report over the initial deferred assessment. It is historical evidence,
@@ -655,6 +670,8 @@ inspect_project <- function(input = getwd(), run_id = NULL,
       jobs <- all_jobs[all_jobs$sequence_id == resolved, , drop = FALSE]
     }
   }
+  ids <- if (is.null(resolved)) all_runs$run_id else resolved
+  exclusions <- project_withheld_inputs(scfg, ids, jobs, subject_id)
   if (!is.null(subject_id)) {
     jobs <- jobs[!is.na(jobs$sub_id) & jobs$sub_id == subject_id, , drop = FALSE]
     matching_submissions <- FALSE
@@ -663,7 +680,7 @@ inspect_project <- function(input = getwd(), run_id = NULL,
       if (!is.null(resolved)) eligible <- eligible & !is.na(submissions$run_id) & submissions$run_id == resolved
       matching_submissions <- any(eligible)
     }
-    if (nrow(jobs) == 0L && !matching_submissions) {
+    if (nrow(jobs) == 0L && !matching_submissions && !nrow(exclusions$history)) {
       report_run <- if (!is.null(resolved)) resolved else if (nrow(all_runs)) all_runs$run_id[[1L]] else NULL
       preflight <- scope_submission_preflight(read_run_submission_preflight(scfg, report_run), subject_id)
       if (is.null(preflight) || !nrow(preflight$blockers)) {
@@ -673,16 +690,26 @@ inspect_project <- function(input = getwd(), run_id = NULL,
     }
   }
   scoped_runs <- .project_runs_from_jobs(jobs)
+  # Subject-only inspection can have a real controller run and no subject job.
+  missing <- setdiff(exclusions$history$run_id, scoped_runs$run_id)
+  if (length(missing)) {
+    extra <- all_runs[all_runs$run_id %in% missing, , drop = FALSE]
+    extra[grep("^n_", names(extra))] <- 0L
+    extra$status <- "WITHHELD"
+    scoped_runs <- rbind(scoped_runs, extra)
+    scoped_runs <- scoped_runs[order(match(scoped_runs$run_id, ids)), , drop = FALSE]
+  }
 
   .build_project_inspection(
     scfg, jobs, scope = scope, run_id = resolved,
-    subject_id = subject_id, refresh = refresh, all_runs = scoped_runs, preflight = preflight
+    subject_id = subject_id, refresh = refresh, all_runs = scoped_runs, preflight = preflight,
+    exclusions = exclusions
   )
 }
 
 #' @export
 summary.bg_project_inspection <- function(object,
-                                          by = c("run", "stage", "subject", "subject_stage", "runs", "attempt", "job", "active", "reconciliation"),
+                                          by = c("run", "stage", "subject", "subject_stage", "runs", "attempt", "job", "active", "reconciliation", "withheld"),
                                           ...) {
   by <- match.arg(by)
   switch(by,
@@ -694,6 +721,7 @@ summary.bg_project_inspection <- function(object,
     attempt = object$attempts,
     job = object$jobs,
     active = object$active,
+    withheld = object$withheld,
     reconciliation = object$reconciliation
   )
 }
@@ -744,6 +772,7 @@ print.bg_project_inspection <- function(x, ..., max_subjects = 12L,
   if (!is.null(overview$n_prior_active_jobs) && overview$n_prior_active_jobs > 0L) {
     cli::cli_alert_warning("{overview$n_prior_active_jobs} older attempt allocation(s) still lack confirmed termination. Review x$active before retrying; newer completed work does not clear these records.")
   }
+  print_withheld_inputs(x$withheld)
   print_saved_submission_preflight(x$submission_preflight)
 
   if (nrow(x$active) > 0L && max_active > 0L) {
@@ -769,7 +798,7 @@ print.bg_project_inspection <- function(x, ..., max_subjects = 12L,
 
   attention <- x$subjects[x$subjects$status != "COMPLETED", , drop = FALSE]
   if (nrow(attention) > 0L && max_subjects > 0L) {
-    priority <- match(attention$status, c("FAILED", "BLOCKED", "RUNNING", "QUEUED", "CANCELLED", "UNKNOWN"))
+    priority <- match(attention$status, c("FAILED", "BLOCKED", "WITHHELD", "RUNNING", "QUEUED", "CANCELLED", "UNKNOWN"))
     attention <- attention[order(priority, attention$sub_id, attention$ses_id, na.last = TRUE), , drop = FALSE]
     shown <- utils::head(attention, max_subjects)
     cli::cli_h3("Subjects needing attention or still active")
@@ -777,9 +806,9 @@ print.bg_project_inspection <- function(x, ..., max_subjects = 12L,
     if (nrow(attention) > nrow(shown)) {
       cli::cli_alert_info("{nrow(attention) - nrow(shown)} additional subject row{?s} omitted from this display.")
     }
-  } else if (nrow(x$subjects) > 0L && overview$n_unconfirmed_submissions == 0L && overview$n_rejected_submissions == 0L) {
+  } else if (!nrow(attention) && nrow(x$subjects) > 0L && overview$n_unconfirmed_submissions == 0L && overview$n_rejected_submissions == 0L) {
     cli::cli_alert_success("All currently tracked subject work is complete.")
-  } else if (overview$n_units == 0L && overview$n_unconfirmed_submissions == 0L) {
+  } else if (!nrow(x$withheld) && overview$n_units == 0L && overview$n_unconfirmed_submissions == 0L) {
     cli::cli_alert_info("No tracked work was found for this scope.")
   }
   cli::cli_alert_info(

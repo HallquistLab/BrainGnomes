@@ -66,6 +66,7 @@ setup_workflow_answers <- function(paths, point) {
     "Do you want to include fMRIPrep as part of your preprocessing pipeline?" = point != "fmriprep",
     "Run MRIQC?" = point == "custom", "Run ICA-AROMA?" = FALSE,
     "Enable postprocessing?" = point == "fmriprep", "Perform ROI extraction?" = point == "fmriprep",
+    "Location of bids-validator program:" = unname(Sys.which("Rscript")),
     "Location of Flywheel CLI:" = paths$container,
     "Location of fmriprep container:" = paths$container,
     "Location of heudiconv container:" = paths$container,
@@ -140,6 +141,7 @@ check_setup_workflow <- function(point, headless = FALSE) {
   answers <- setup_workflow_answers(paths, point)
   local_mocked_bindings(system2 = setup_workflow_system2, .package = "base")
   local_mocked_bindings(
+    check_cohort_python_runtime = function(...) TRUE,
     prompt_input = answers$prompt, menu_safe = answers$menu, select_list_safe = answers$select,
     # Empty terminal lines finish optional CLI arguments/resolution entry.
     getline = function(...) "", discover_cli_path = function(...) "",
@@ -165,6 +167,8 @@ check_setup_workflow <- function(point, headless = FALSE) {
     fmriprep = c("postprocess", "extract_rois"), custom = c("mriqc", "fmriprep"))
   expect_setequal(supported_project_steps()[vapply(supported_project_steps(),
     function(stage) isTRUE(reloaded[[stage]]$enable), logical(1))], stages)
+  expect_identical("Location of bids-validator program:" %in% answers$prompts,
+    point %in% c("flywheel", "dicom"))
   if (point %in% c("flywheel", "dicom", "bids", "fmriprep")) {
     expect_false("Run Flywheel sync?" %in% answers$prompts)
     expect_false("Run BIDS conversion?" %in% answers$prompts)

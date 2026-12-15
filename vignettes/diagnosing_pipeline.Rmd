@@ -479,6 +479,27 @@ scheduler support rather than deleting tracking rows or starting in a new
 directory to evade the guard. Keep the configured log directory's `runs/`
 tree together with SQLite when backing up or moving a project.
 
+## Recover inputs withheld before submission
+
+Inspect `inspect_project(scfg, run_id)$withheld` for the subject, session
+and reason. A single conflicting session can withhold the whole participant
+when a downstream stage will read all sessions. These rows have no scheduler
+job ID. `diagnose_project(scfg, run_id, interactive = FALSE)$withheld`
+shows them separately from failed jobs. The original run keeps this history
+after a newer conversion supersedes the exclusion in project status.
+
+After fixing the raw inputs or heuristic, use the original run ID to preview
+the retry. It includes ordinary failed jobs and repeats full DICOM screening
+for the corrected inputs. Review the exact sessions and streams before
+submitting the plan.
+
+```{r retry-withheld, eval=FALSE}
+status <- inspect_project(scfg, run_id)
+summary(status, by = "withheld")
+retry <- retry_project_run(scfg, run_id, include_withheld = TRUE)
+retry$request$work_units
+```
+
 ## Keep input and environment problems separate
 
 A BIDS-root `heudiconv.lock` blocks relevant work. BrainGnomes does not remove
