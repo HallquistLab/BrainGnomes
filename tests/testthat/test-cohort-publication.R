@@ -90,7 +90,7 @@ test_that("publication preserves sessions, freezes readers and quarantines faile
 
 test_that("failed generation validation releases no consumers", {
   run <- withr::local_tempdir()
-  plan <- list(scfg = list(metadata = list()), gated = TRUE, generation = "run1", run = run)
+  plan <- list(scfg = list(metadata = list()), generation = "run1", run = run)
   write_json_atomic(list(generation = "run1", eligible = "A", dataset = run), file.path(run, "publication.json"))
   launches <- 0L
   local_mocked_bindings(submit_subjects = function(...) launches <<- launches + 1L)
@@ -108,7 +108,7 @@ test_that("cohort graph freezes exact conversions and retains BIDS-only and comp
   root <- withr::local_tempdir()
   dir.create(file.path(root, "bids"))
   scfg <- structure(list(metadata = list(bids_directory = file.path(root, "bids"),
-    log_directory = root), bids_conversion = list(cohort_publication = TRUE)), class = "bg_project_cfg")
+    log_directory = root), bids_conversion = list(enable = TRUE)), class = "bg_project_cfg")
   subjects <- data.frame(sub_id = c("raw", "done", "bids"), ses_id = NA_character_,
     dicom_sub_dir = c(root, root, NA), dicom_ses_dir = NA_character_,
     bids_sub_dir = c(NA, root, root), bids_ses_dir = NA_character_)
@@ -127,7 +127,6 @@ test_that("cohort graph freezes exact conversions and retains BIDS-only and comp
   expect_identical(captured$phase, "bids_publication")
   expect_identical(captured$plan$units[[1]]$attempt, "exact-uuid")
   expect_identical(vapply(captured$plan$units, "[[", "", "route"), c("conversion", "existing", "existing"))
-  expect_true(captured$plan$gated)
   # Re-entering the deferred submitter must use its previous exact attempts.
   local_mocked_bindings(process_subject = function(...) stop("Duplicate conversion"))
   submit_subjects(scfg, c(bids_conversion = TRUE, fmriprep = TRUE), resolved_subjects = subjects,
@@ -268,7 +267,6 @@ test_that("generation controller records scheduler metadata and batches pending 
   }
   plan$root <- root
   plan$stage <- file.path(root, "stage")
-  plan$gated <- FALSE
   local_mocked_bindings(
     reconcile_tracked_jobs = function(sqlite_db, ..., jobs = NULL) {
       reconcile_calls[[length(reconcile_calls) + 1L]] <<- jobs
@@ -281,7 +279,7 @@ test_that("generation controller records scheduler metadata and batches pending 
   expect_equal(nrow(reconcile_calls[[1L]]), 2L)
 })
 
-test_that("debug mode works end-to-end under cohort_publication without mutating BIDS or authorizing real runs", {
+test_that("debug mode works end-to-end with staged conversions without mutating BIDS or authorizing real runs", {
   skip_on_os("windows")
   skip_if(Sys.which("bash") == "")
   root <- withr::local_tempdir()
@@ -380,7 +378,7 @@ test_that("debug mode works end-to-end under cohort_publication without mutating
   )
   plan <- list(
     scfg = scfg, subjects = subjects, steps = c(bids_conversion = TRUE, fmriprep = TRUE),
-    generation = "dbg1", run = run_dir, root = bids_dir, gated = TRUE,
+    generation = "dbg1", run = run_dir, root = bids_dir,
     parent_ids = NULL, postprocess_streams = NULL, extract_streams = NULL
   )
   val_submitted <- FALSE
@@ -425,7 +423,7 @@ test_that("cohort stages integrate with resources, preview, inspect_project, and
       templateflow_home = file.path(root, "tf")
     ),
     compute_environment = list(scheduler = "slurm"),
-    bids_conversion = list(enable = TRUE, cohort_publication = TRUE, ncores = 1, memgb = 8, nhours = 1),
+    bids_conversion = list(enable = TRUE, ncores = 1, memgb = 8, nhours = 1),
     bids_validation = list(memgb = 6),
     fmriprep = list(enable = TRUE, ncores = 4, memgb = 16, nhours = 6)
   ), class = "bg_project_cfg")
@@ -472,7 +470,7 @@ test_that("cohort stages integrate with resources, preview, inspect_project, and
   # Preflight Python >= 3.9 checks (both direct helper and validate_project_config)
   local_mocked_bindings(Sys.which = function(x) setNames("", x), .package = "base")
   expect_error(check_cohort_python_runtime("3.9"), "requires python3")
-  val_missing <- validate_project_config(scfg, quiet = TRUE, steps = "bids_conversion")
+  val_missing <- validate_project_config(scfg, quiet = TRUE, steps = execution$steps)
   expect_false(val_missing$valid)
   expect_true(any(grepl("requires python3", val_missing$issues$message, fixed = TRUE)))
 
@@ -589,4 +587,56 @@ test_that("BIDS readers hold the canonical lock without flock and honor debug mo
   view_res <- system2("bash", shQuote(c(view_script, helper, view_dir, evidence)), stdout = TRUE, stderr = TRUE)
   expect_identical(view_res, paste0(view_dir, ":", view_dir, ":ro"))
   expect_false(dir.exists(file.path(build_dir, ".dataset.braingnomes")))
+})
+
+test_that("deferred submission drops only confirmed successful Slurm setup jobs", {
+  db <- tempfile()
+  create_tracking_db(db)
+  cfg <- list(metadata = list(sqlite_db = db), compute_environment = list(scheduler = "slurm"))
+  for (id in c("1", "2", "3", "4")) {
+    stage <- if (id == "1") "fsaverage_setup" else "prefetch_templates"
+    insert_tracked_job(db, id, list(job_name = stage, stage = stage,
+      sequence_id = if (id == "4") "other" else "run", scheduler = "slurm",
+      status = if (id == "3") "RUNNING" else "COMPLETED"))
+  }
+  states <- c("COMPLETED", "RUNNING", "COMPLETED")
+  local_mocked_bindings(scheduler_job_status = function(job_ids, scheduler) {
+    data.frame(job_id = job_ids, scheduler_status = states[as.integer(job_ids)])
+  })
+  expect_identical(pending_setup_dependencies(cfg, "run", c("1", "2", "3", "4")), c("2", "3", "4"))
+  expect_null(pending_setup_dependencies(cfg, "run", "1"))
+  states[1] <- "UNAVAILABLE"
+  expect_identical(pending_setup_dependencies(cfg, "run", "1"), "1")
+  states[1] <- "FAILED"
+  expect_error(pending_setup_dependencies(cfg, "run", "1"), "required setup job failed")
+  cfg$compute_environment$scheduler <- "torque"
+  expect_identical(pending_setup_dependencies(cfg, "run", "1"), "1")
+})
+
+test_that("afterany joins keep unconfirmed and unrelated Slurm conversions", {
+  db <- tempfile()
+  create_tracking_db(db)
+  cfg <- list(metadata = list(sqlite_db = db), compute_environment = list(scheduler = "slurm"))
+  statuses <- c("COMPLETED", "FAILED", "RUNNING", "CANCELLED", "COMPLETED", "COMPLETED")
+  for (i in seq_along(statuses)) {
+    insert_tracked_job(db, as.character(i), list(job_name = "convert", stage = "bids_conversion",
+      sequence_id = if (i == 6) "other" else "run", scheduler = "slurm", status = statuses[i]))
+  }
+  local_mocked_bindings(scheduler_job_status = function(job_ids, scheduler) {
+    states <- c("COMPLETED", "FAILED", "COMPLETED", "RUNNING", "UNAVAILABLE", "COMPLETED")
+    data.frame(job_id = job_ids, scheduler_status = states[as.integer(job_ids)])
+  })
+  ids <- as.character(seq_along(statuses))
+  expect_identical(pending_conversion_dependencies(cfg, "run", ids), ids[3:6])
+  expect_null(pending_conversion_dependencies(cfg, "run", ids[1:2]))
+  cfg$compute_environment$scheduler <- "torque"
+  expect_identical(pending_conversion_dependencies(cfg, "run", ids), ids)
+})
+
+test_that("direct conversion locks one participant and protects previously validated files", {
+  skip_on_os("windows")
+  skip_if(Sys.which("python3") == "" || Sys.which("bash") == "")
+  helper <- system.file("shell_functions", package = "BrainGnomes")
+  fixture <- test_path("fixtures", "bids-participant-overlap.py")
+  expect_equal(system2("python3", shQuote(c(fixture, helper))), 0L)
 })

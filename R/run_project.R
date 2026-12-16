@@ -97,8 +97,14 @@ print_extract_dry_run_plan <- function(scfg, streams) {
 #'   are `"flywheel_sync"`, `"bids_conversion"`, `"mriqc"`, `"fmriprep"`,
 #'   `"aroma"`, `"postprocess"`, and `"extract_rois"`. Use `"all"` to run all
 #'   enabled stages. If `NULL`, the user will be prompted for which stages to run.
-#'   BIDS validation is configured with the project but submitted separately
-#'   through [run_bids_validation()]; it is not a `run_project()` stage.
+#'   With conversion and downstream stages together, the default
+#'   `bids_conversion.preprocessing_start` is `after_all`. BrainGnomes waits
+#'   for all conversions and validates the combined dataset before preprocessing.
+#'   This requires Python 3.9 or later with POSIX fcntl. For an existing dataset
+#'   with maintained shared metadata, use `per_participant` to start each
+#'   participant independently and receive a validation report after conversion.
+#'   Both schedules require an executable `compute_environment.bids_validator`.
+#'   Use [run_bids_validation()] for standalone validation.
 #' @param debug Logical. Enable verbose worker debugging and suppress imaging
 #'   commands. Debug mode still submits scheduler jobs and writes tracking/log
 #'   records; use `dry_run = TRUE` for a submission-free preview.
@@ -414,6 +420,9 @@ run_project <- function(scfg = getwd(), steps = NULL, subject_filter = NULL, pos
     return(invisible(plan))
   }
 
+  schedule <- preprocessing_start_summary(preprocessing_start(scfg, steps))
+  if (!is.null(schedule)) cli::cli_alert_info("{schedule}")
+
   # Blockers are resolved before directory preparation or artifact fingerprinting.
   cli::cli_alert_info("Checking the project folders needed for this run...")
   scfg <- setup_project_directories(scfg, check_cache = permission_check_cache)
@@ -547,6 +556,69 @@ run_project <- function(scfg = getwd(), steps = NULL, subject_filter = NULL, pos
   )))
 }
 
+#' Check shared setup jobs again after deferred submission
+#'
+#' Slurm can forget an allocation after MinJobAge even though sacct still
+#' records its outcome. Drop an afterok edge only when both the worker and
+#' Slurm confirmed success for this run. Leave uncertain edges to Slurm.
+#' @param scfg Project configuration.
+#' @param sequence_id Run owning the setup jobs.
+#' @param parent_ids Shared dependencies from the original submission.
+#' @return Remaining dependency IDs, or NULL if all have completed.
+#' @noRd
+pending_setup_dependencies <- function(scfg, sequence_id, parent_ids) {
+  if (!length(parent_ids) || is.null(sequence_id) ||
+      !isTRUE(scfg$compute_environment$scheduler %in% c("slurm", "sbatch"))) {
+    return(parent_ids)
+  }
+  con <- tracking_db_connect(scfg$metadata$sqlite_db)
+  on.exit(DBI::dbDisconnect(con), add = TRUE)
+  setup <- DBI::dbGetQuery(con, paste(
+    "SELECT job_id, status FROM job_tracking WHERE sequence_id = ?",
+    "AND stage IN ('fsaverage_setup', 'prefetch_templates')"
+  ), params = list(sequence_id))
+  ids <- intersect(as.character(parent_ids), setup$job_id)
+  if (!length(ids)) return(parent_ids)
+  accounting <- scheduler_job_status(ids, "slurm")
+  failed <- c("FAILED", "CANCELLED")
+  if (any(accounting$scheduler_status %in% failed) ||
+      any(setup$job_id %in% ids & setup$status %in% failed)) {
+    stop("A required setup job failed or was cancelled. Check fsaverage_setup and prefetch_templates.")
+  }
+  complete <- intersect(setup$job_id[setup$status == "COMPLETED"],
+    accounting$job_id[accounting$scheduler_status == "COMPLETED"])
+  remaining <- parent_ids[!parent_ids %in% complete]
+  if (length(remaining)) remaining else NULL
+}
+
+#' Recheck conversion dependencies before submitting an afterany job
+#'
+#' Slurm may forget early conversions during a long submission. Both failed
+#' and successful conversions satisfy afterany. Keep uncertain dependencies.
+#' @param scfg Project configuration.
+#' @param sequence_id Run owning the conversion jobs.
+#' @param parent_ids Conversion job IDs.
+#' @return IDs still requiring a scheduler dependency, or NULL.
+#' @noRd
+pending_conversion_dependencies <- function(scfg, sequence_id, parent_ids) {
+  if (!length(parent_ids) || is.null(sequence_id) ||
+      !isTRUE(scfg$compute_environment$scheduler %in% c("slurm", "sbatch")) ||
+      !checkmate::test_file_exists(scfg$metadata$sqlite_db)) return(parent_ids)
+  con <- tracking_db_connect(scfg$metadata$sqlite_db)
+  on.exit(DBI::dbDisconnect(con))
+  jobs <- DBI::dbGetQuery(con, paste(
+    "SELECT job_id, status FROM job_tracking WHERE sequence_id = ?",
+    "AND stage = 'bids_conversion'"
+  ), params = list(sequence_id))
+  terminal <- c("COMPLETED", "FAILED", "CANCELLED")
+  ids <- intersect(as.character(parent_ids), jobs$job_id[jobs$status %in% terminal])
+  if (!length(ids)) return(parent_ids)
+  accounting <- scheduler_job_status(ids, "slurm")
+  settled <- accounting$job_id[accounting$scheduler_status %in% terminal]
+  remaining <- parent_ids[!parent_ids %in% intersect(ids, settled)]
+  if (length(remaining)) remaining else NULL
+}
+
 #' Schedule subject-level processing
 #' @param scfg A bg_project_cfg object
 #' @param steps Named logical vector of steps
@@ -594,6 +666,9 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
     stop("No subject/session inputs match the requested run.", call. = FALSE)
   }
 
+  if (isTRUE(steps["bids_conversion"])) {
+    check_conversion_targets(subject_dirs, duplicates = !needs_dicom_preflight(scfg, names(steps)[steps]))
+  }
   if (!dry_run && !preflight_checked) {
     # Deferred controllers must check the realized scope, including newly
     # synchronized subjects and sessions, before touching completion markers.
@@ -642,16 +717,34 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
     return(invisible(msg_df))
   }
 
+  # Resolve once for the entire request, before screening and exact retry
+  # filtering. A participant may have only conversion or only downstream work.
+  start <- preprocessing_start(scfg, steps)
+  independent <- identical(start, "per_participant")
+  if (independent) {
+    check_prepared_bids(scfg)
+    if (is.null(sequence_id)) sequence_id <- uuid::UUIDgenerate()
+    attr(scfg, "per_participant") <- TRUE
+  }
   if (needs_dicom_preflight(scfg, names(steps)[steps])) {
     subject_dirs <- screen_pending_dicoms(scfg, subject_dirs, steps, sequence_id, work_units)
     if (!is.null(work_units)) {
       attr(scfg, "retry_work_units") <- work_units[is.na(work_units$sub_id) |
         work_units$sub_id %in% subject_dirs$sub_id, , drop = FALSE]
     }
+    # Screening may have quarantined duplicates. Check the remaining selection
+    # before staging splits it into individual submission requests.
+    check_conversion_targets(subject_dirs)
   }
-  if (isTRUE(steps["bids_conversion"]) && isTRUE(scfg$bids_conversion$cohort_publication)) {
+  if (identical(start, "after_all")) {
     return(submit_bids_generation(scfg, subject_dirs, steps, sequence_id, parent_ids,
       postprocess_streams, extract_streams, permission_check_cache))
+  }
+
+  # Preflight, Flywheel sync or BIDS validation can take longer than
+  # the scheduler retains completed setup jobs. Check once for the cohort.
+  if (!preflight_checked || !is.null(attr(scfg, "bids_generation", exact = TRUE))) {
+    parent_ids <- pending_setup_dependencies(scfg, sequence_id, parent_ids)
   }
 
   # split data.frame by subject (some steps are subject-level, some are session-level)
@@ -667,6 +760,7 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
     "Checking and submitting jobs for {n_subjects} subject{?s}."
   )
 
+  conversion_ids <- NULL
   for (ss in seq_along(subject_dirs)) {
     if (ss %in% progress_points) {
       cli::cli_alert_info(
@@ -683,12 +777,22 @@ submit_subjects <- function(scfg, steps, subject_filter = NULL,
       subject_postprocess <- unique(units$stream[units$stage == "postprocess"])
       subject_extract <- unique(units$stream[units$stage == "extract_rois"])
     }
-    process_subject(
+    submitted <- process_subject(
       scfg, subject_dirs[[ss]], subject_steps,
       postprocess_streams = subject_postprocess, extract_streams = subject_extract,
       parent_ids = parent_ids, sequence_id = sequence_id,
       permission_check_cache = permission_check_cache
     )
+    if (independent && is.character(submitted) && length(submitted)) {
+      conversion_ids <- c(conversion_ids, submitted)
+    }
+  }
+
+  if (independent) {
+    attr(scfg, "cohort_subjects") <- paste(names(subject_dirs), collapse = ",")
+    report <- file.path(run_provenance_directory(scfg, sequence_id), "bids-validation.html")
+    conversion_ids <- pending_conversion_dependencies(scfg, sequence_id, conversion_ids)
+    run_bids_validation(scfg, outfile = report, wait_jobs = conversion_ids, sequence_id = sequence_id)
   }
 
   cli::cli_alert_success(
@@ -759,6 +863,7 @@ submit_flywheel_sync <- function(scfg, lg = NULL, sequence_id = NULL) {
     flywheel_cmd = scfg$compute_environment$flywheel,
     # The scheduler separates environment entries with commas. Encode the NUL-delimited
     # argv so commas, spaces and shell metacharacters survive the trip to Bash.
+    flywheel_argc = length(args),
     flywheel_argv = gsub("\n", "", jsonlite::base64_enc(writeBin(enc2utf8(args), raw())), fixed = TRUE),
     flywheel_builtin_rules = export && !any(grepl("^--rule-set(=|$)", options))
   )

@@ -68,6 +68,8 @@ run_bg_and_wait "$cmd_pid" success
 if [[ $success -eq 0 ]]; then
   if [[ $debug_pipeline -eq 1 ]]; then
     log_message INFO "Debug mode: skipping validation evidence"
+  elif [[ "${BG_VALIDATION_REPORT_ONLY:-0}" == 1 ]]; then
+    log_message INFO "Saved validation report at $outfile"
   elif [[ -n "${generation_evidence:-}" ]]; then
     temp=$(mktemp "${generation_evidence}.XXXXXXXX")
     printf '%s\n' "$generation_id" > "$temp"

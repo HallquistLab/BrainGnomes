@@ -41,6 +41,23 @@ test_that("standalone discovery filters raw sessions and surfaces repeat series"
   expect_true("submit_subjects" %in% active_implicit_stages(cfg, "bids_conversion"))
 })
 
+test_that("directory collisions are caught before dispatch even with screening off", {
+  cfg <- dicom_project(withr::local_tempdir())
+  cfg$bids_conversion$dicom_preflight <- "off"
+  selection <- data.frame(sub_id = c("02", "02"))
+  expect_equal(nrow(discover_project_subjects(cfg, "bids_conversion", selection)), 1L)
+  overlapping <- data.frame(sub_id = c("02", "02"), ses_id = c("", "b"))
+  expect_error(check_conversion_targets(overlapping), "sessionless")
+  overlapping$ses_id <- c("a", "..")
+  expect_error(check_conversion_targets(overlapping), "letters and digits")
+  dir.create(file.path(cfg$metadata$dicom_directory, "raw-02-repeat"))
+  subjects <- discover_project_subjects(cfg, "bids_conversion", selection)
+  expect_equal(nrow(subjects), 2L)
+  expect_error(submit_subjects(cfg, c(bids_conversion = TRUE, fmriprep = TRUE),
+    resolved_subjects = subjects, sequence_id = "one", preflight_checked = TRUE),
+    "Multiple inputs map to the same BIDS")
+})
+
 test_that("quarantine is private, scoped and requires explicit validated BIDS substitution", {
   cfg <- dicom_project(withr::local_tempdir())
   cfg$force <- TRUE
@@ -56,7 +73,6 @@ test_that("quarantine is private, scoped and requires explicit validated BIDS su
   expect_equal(report$route, c("withheld", "conversion", "conversion"))
   expect_error(screen_pending_dicoms(cfg, subjects[1, ], steps, "one", NULL), "withheld all")
   steps["fmriprep"] <- TRUE
-  cfg$bids_conversion$cohort_publication <- TRUE
   result <- screen_pending_dicoms(cfg, subjects, steps, "one", NULL)
   expect_equal(result$sub_id, c("02", "03"))
   cfg$bids_conversion$preflight_existing_bids <- "01"
@@ -67,7 +83,7 @@ test_that("quarantine is private, scoped and requires explicit validated BIDS su
   report <- jsonlite::read_json(path, simplifyVector = TRUE)
   expect_equal(report$route[1], "existing_pending_validation")
   expect_equal(report$existing_bids_directory[1], result$bids_ses_dir[1])
-  cfg$bids_conversion$cohort_publication <- FALSE
+  cfg$bids_conversion$preprocessing_start <- "per_participant"
   expect_equal(screen_pending_dicoms(cfg, subjects, steps, "one", NULL)$sub_id, c("02", "03"))
 })
 
@@ -87,6 +103,11 @@ test_that("preflight honors exact retries, completion markers and duplicate dire
   directory <- file.path(cfg$metadata$log_directory, "sub-01")
   dir.create(directory)
   file.create(file.path(directory, ".bids_conversion_sub-01_ses-b_complete"))
+  # A stale marker without its output directory must not bypass screening.
+  screen_pending_dicoms(cfg, subjects, steps, "one", retry)
+  expect_equal(seen$ses_id, "b")
+  seen <- NULL
+  dir.create(file.path(cfg$metadata$bids_directory, "sub-01", "ses-b"))
   screen_pending_dicoms(cfg, subjects, steps, "one", retry)
   expect_null(seen)
   dir.create(file.path(cfg$metadata$dicom_directory, "raw-02-copy"))
@@ -131,7 +152,6 @@ test_that("the container request is read-only and uses shared conversion argumen
 
 test_that("post-sync discovery screens new inputs before dispatching a gated generation", {
   cfg <- dicom_project(withr::local_tempdir())
-  cfg$bids_conversion$cohort_publication <- TRUE
   cfg$force <- TRUE
   snapshot <- list(scfg = cfg, steps = c(flywheel_sync = TRUE, bids_conversion = TRUE, mriqc = TRUE),
     sequence_id = "one", subject_filter = c("01", "04"))
@@ -163,4 +183,26 @@ test_that("synthetic DICOM headers pass the real HeuDiConv image checks", {
     "-B", paste0(dirname(script), ":/inspector:ro"), "-B", paste0(dirname(fixture), ":/fixtures:ro"),
     image, "python", "-B", "/fixtures/preflight_image.py", "/inspector/dicom_preflight.py")
   expect_equal(system2(runtime, container_shell_words(args)), 0L)
+})
+
+test_that("HeuDiConv preserves notop for curated BIDS metadata", {
+  for (flag in c("--bids notop", "-b notop", "--bids=notop")) {
+    cfg <- list(bids_conversion = list(cli_options = paste(flag, "-g all")))
+    expect_equal(heudiconv_options(cfg), paste(flag, "-g all"))
+    cfg$bids_conversion$overwrite <- TRUE
+    expect_equal(heudiconv_options(cfg), paste(flag, "-g all --overwrite"))
+  }
+  for (flag in c("", "--bids", "-b", "-b notop", "--bids notop", "--bids=notop")) {
+    cfg <- list(bids_conversion = list(cli_options = paste(flag, "-g all"), overwrite = TRUE))
+    attr(cfg, "per_participant") <- TRUE
+    # The CLI merger may move --overwrite before the managed BIDS option.
+    options <- heudiconv_options(cfg)
+    expect_match(options, "--bids notop", fixed = TRUE)
+    expect_equal(strsplit(options, " ", fixed = TRUE)[[1L]] |> sort(),
+      sort(c("-g", "all", "--overwrite", "--bids", "notop")))
+  }
+  expect_equal(heudiconv_options(list()), "--bids")
+  expect_equal(heudiconv_options(list(bids_conversion = list(cli_options = "", overwrite = TRUE))),
+    "--bids --overwrite")
+  expect_equal(heudiconv_options(list(bids_conversion = list(cli_options = NA_character_))), "--bids")
 })

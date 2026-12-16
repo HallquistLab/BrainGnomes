@@ -69,6 +69,14 @@ retry_subject_scope <- function(subjects, units, allow_missing = FALSE) {
       rows <- rows & if (is.na(unit$ses_id)) is.na(subjects$ses_id) else
         !is.na(subjects$ses_id) & subjects$ses_id == unit$ses_id
     }
+    # A stale BIDS directory can still match a missing raw session. Never
+    # treat that directory as a valid input for an exact conversion retry.
+    if (unit$stage == "bids_conversion" && !allow_missing && any(rows)) {
+      raw <- dicom_input_dirs(subjects)[rows]
+      if (!any(!is.na(raw) & nzchar(raw))) {
+        stop("Missing DICOM input for conversion retry of sub-", unit$sub_id, call. = FALSE)
+      }
+    }
     if (!any(rows) && !allow_missing) {
       stop("No inputs found for retry unit: ", paste(unit, collapse = "/"),
         ". The retry scope has not been expanded.", call. = FALSE)

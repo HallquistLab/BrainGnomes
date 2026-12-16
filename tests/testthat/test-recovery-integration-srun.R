@@ -43,9 +43,19 @@ test_that("real Slurm accounting recovers failed and cancelled tracked allocatio
       Sys.sleep(2)
     }
   }
-  failed <- cluster_job_submit("exit 7", scheduler = "slurm", sched_args = args,
+  # A sealed worker now reports exit 7 itself. Exercise that behavior first.
+  reported <- cluster_job_submit("exit 7", scheduler = "slurm", sched_args = args,
     echo = FALSE, fail_on_error = TRUE, tracking_sqlite_db = db, tracking_args = tracking)
+  submitted <- c(submitted, as.character(reported))
+  await_state(as.character(reported), "FAILED")
+  expect_identical(get_tracked_job_status(as.character(reported), sqlite_db = db)$status, "FAILED")
+
+  # A separate Slurm job with no worker wrapper models a lost terminal update.
+  # Record only its submission so reconciliation must use actual accounting.
+  failed <- cluster_job_submit("exit 7", scheduler = "slurm", sched_args = args,
+    echo = FALSE, fail_on_error = TRUE)
   submitted <- c(submitted, as.character(failed))
+  insert_tracked_job(db, as.character(failed), c(tracking, list(scheduler = "slurm", status = "QUEUED")))
   await_state(as.character(failed), "FAILED")
   accounting <- slurm_job_status(as.character(failed), sacct_format = "jobid%100,state%40,exitcode")
   expect_identical(accounting$ExitCode, "7:0")

@@ -1,10 +1,73 @@
-# BrainGnomes (development version)
+# BrainGnomes 1.1 (2026-12-15)
+
+## Upgrading
+
+* Finish active runs before updating. For runs combining conversion and
+  processing, configure an executable `compute_environment.bids_validator`
+  even when standalone validation is disabled. The default schedule needs
+  Python 3.9 or later with POSIX file locking. Preview the schedule using
+  `run_project(..., dry_run = TRUE)`.
+* If you installed the former `1.01` release, force a reinstall. R considers
+  version numbers `1.01` and `1.1` equal.
+
+## Conversion and validation
+
+* Check participant and session labels before dispatch. A participant cannot
+  have both sessionless and session-specific conversion targets in one run.
+  The `withheld` view now includes participants excluded at publication,
+  even when their individual conversion jobs succeeded.
+
+* Setup now asks when preprocessing should start. Both schedules convert
+  participants in parallel. The default `bids_conversion.preprocessing_start`
+  is `after_all`, which waits for conversions and one successful BIDS check.
+  Choose `per_participant` for an existing dataset with maintained shared
+  metadata. Each participant can then start independently and validation
+  runs once after conversion. BrainGnomes manages the software options.
+
+* Conversion checks for a nonempty NIfTI in the requested participant or
+  session before marking success. Missing outputs invalidate stale completion
+  markers. Duplicate conversion targets are detected before dispatch.
+  Multi-session fMRIPrep jobs track the whole participant, and PBS workers
+  now record output directories for verification just as Slurm workers do.
+
+* The publisher merges participant and session tables by ID, preserves
+  unrelated HeuDiConv caches, records excluded participants in the run's
+  publication report, builds immutable generation views and reuses staged
+  conversions via same-filesystem hard links (avoiding bulk copies of canonical
+  imaging data), omits `.heudiconv` caches from reader views, and reclaims
+  completed swap backups automatically. Private staging requires POSIX
+  locking and Python 3.9 or later. Direct conversion first copies shared
+  files before editing them. External writers must replace files by rename
+  under the canonical lock or use a separate root.
+
+* Preserve explicit HeuDiConv `--bids notop` and `-b notop` settings during
+  preflight and conversion so projects can manage their own root metadata.
+
+* Inspect DICOM exclusions in `inspect_project()$withheld`,
+  `diagnose_project()$withheld` or CLI status with `--view=withheld`.
+  After correcting the input, preview a retry with `include_withheld = TRUE`
+  or `--include-withheld` to repeat full screening and restore downstream work.
 
 * Use `preflight_dicoms()` to identify conflicting HeuDiConv study sessions,
   possible repeat T1w scans and heuristic mapping failures before conversion.
   Set `bids_conversion.dicom_preflight` to `"sample"` or `"full"` to check
   pending conversions on a compute node, including after Flywheel sync.
   Full checks withhold failed inputs and their dependents from submission.
+
+## Scheduling and job tracking
+
+* fMRIPrep and AROMA check the success message from the current invocation,
+  so a stale scheduler log cannot make a failed restart look successful.
+  Missing participant output directories and cancelled jobs invalidate stale
+  markers in previews and submissions for MRIQC, fMRIPrep and AROMA.
+* Reject PBS options that hide the job ID or wait for interactive or blocking
+  execution. Flywheel workers reject incomplete argument transfers.
+
+* Deferred Slurm submissions recheck setup and conversion jobs in accounting
+  and the project database. Completed setup jobs and settled conversions can
+  drop out of Slurm's active records without blocking subsequent submissions.
+* Job attempt numbering now retries busy SQLite reads instead of silently
+  resetting the attempt count.
 
 * Dependent Slurm submissions now include `--kill-on-invalid-dep=yes` by
   default (unless explicitly overridden in `sched_args`) so Slurm
@@ -54,25 +117,14 @@
   exponential backoff for up to 40 seconds per update. Signal handlers cap
   retries at five seconds. Inspection shows committed records and warns about
   pending emergency JSON files. Reconciliation removes files after commit.
-  Drain earlier development builds and reconcile their pending receipts with
-  the original version before upgrading.
 * Scheduler repairs and postprocessing sentinels check execution identity so
   delayed reports cannot finalize a newer restart. Staged BIDS conversions
   require an exact publication marker before the pipeline can reuse them.
   Dry runs use the same check, and status reports include the publication time.
   Replaying an older failed execution alongside its successful restart no
   longer blocks dependent jobs.
-* Set `bids_conversion.cohort_publication: true` for private HeuDiConv staging,
-  journaled publication and a single validation gate for mixed cohort runs.
-  The publisher merges participant and session tables by ID, preserves
-  unrelated HeuDiConv caches, records excluded participants in the run's
-  publication report, builds immutable generation views and reuses staged
-  conversions via same-filesystem hard links (avoiding bulk copies of canonical
-  imaging data), omits `.heudiconv` caches from reader views, and reclaims
-  completed swap backups automatically. Cohort publication requires POSIX
-  locking and Python 3.9 or later. Legacy conversion first copies shared
-  files before editing them. External writers must replace files by rename
-  under the canonical lock or use a separate root.
+
+## Data transfer
 
 * Download DICOMs with the new Flywheel CLI (`flyw export run`) on Slurm and
   PBS. Projects configured with legacy `fw`, including 23.0.0, continue to

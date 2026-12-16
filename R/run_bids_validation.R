@@ -1,8 +1,9 @@
 #' Run BIDS validation on the project BIDS directory
 #'
-#' Submit validation independently for the configured BIDS dataset. A mixed run
-#' with cohort publication enabled also uses this function to validate its
-#' published dataset snapshot before releasing downstream work.
+#' Submit validation independently for the configured BIDS dataset.
+#' Runs combining conversion and preprocessing also use this function once.
+#' By default validation must succeed before preprocessing starts. With
+#' `preprocessing_start = "per_participant"` the report is informational.
 #'
 #' @param scfg A `bg_project_cfg` object, YAML configuration file, or project
 #'   directory containing `project_config.yaml`. Defaults to the current working
@@ -38,6 +39,11 @@ run_bids_validation <- function(scfg = getwd(), outfile = NULL, wait_jobs = NULL
 
   log_file <- file.path(scfg$metadata$log_directory, "bids_validation_log.txt")
   lg <- lgr::get_logger_glue("bids_validation")
+  # The logger persists across projects in an interactive R session.
+  previous <- lg$appenders$bids_validation_log
+  if (!is.null(previous) && !identical(previous$destination, log_file)) {
+    lg$remove_appender("bids_validation_log")
+  }
   if (!"bids_validation_log" %in% names(lg$appenders)) {
     lg$add_appender(lgr::AppenderFile$new(log_file), name = "bids_validation_log")
   }
@@ -79,7 +85,7 @@ run_bids_validation <- function(scfg = getwd(), outfile = NULL, wait_jobs = NULL
     stderr_log = unname(env_variables["stderr_log"])
   )
   
-  if (!is.null(attr(scfg, "bids_generation", exact = TRUE))) {
+  if (!is.null(attr(scfg, "bids_generation", exact = TRUE)) || isTRUE(attr(scfg, "per_participant"))) {
     tracking_args$unit_key <- paste(tracking_args$unit_key, sequence_id, sep = "::")
     tracking_args$cohort_subjects <- attr(scfg, "cohort_subjects", exact = TRUE)
   }

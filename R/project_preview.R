@@ -14,6 +14,13 @@ build_project_preview <- function(scfg, execution, jobs) {
     stringsAsFactors = FALSE
   )
   roots <- scfg$metadata
+  # A preview assembled from a job table alone still knows which stages
+  # are selected. Resolve publication and screening once for the whole plan.
+  steps <- if (is.null(execution$steps)) jobs$stage else execution$steps
+  start <- preprocessing_start(scfg, steps)
+  independent <- identical(start, "per_participant")
+  staged <- identical(start, "after_all")
+  preflight <- needs_dicom_preflight(scfg, steps)
   # Join a configured root with optional subject/session IDs, returning a path
   # or NA for an unspecified root. Missing settings must not turn into
   # plausible relative paths such as "sub-01" under the current directory.
@@ -99,18 +106,30 @@ build_project_preview <- function(scfg, execution, jobs) {
         if (completed && !execution$force) "Completion marker exists and force is FALSE." else
         if (execution$force) "Force is TRUE; existing completion markers will not skip this unit." else
           "No completion marker; subject to input and preflight checks at submission."
-      if (stage == "bids_conversion" && !deferred && isTRUE(scfg$bids_conversion$cohort_publication)) {
+      if (completed && !execution$force && !deferred && stage %in% c("mriqc", "fmriprep", "aroma")) {
+        if (!is_step_complete(scfg, sub_id, step_name = stage, verify_manifest = FALSE)$complete) {
+          action <- "would_submit"
+          reason <- "The completion marker lacks a matching output directory or valid tracking evidence."
+        }
+      }
+      if (stage == "bids_conversion" && !deferred) {
         if (is.na(input) || !nzchar(input)) {
           action <- "would_skip"
-          reason <- "Existing BIDS input participates in publication without a raw conversion."
+          reason <- if (staged) "Existing BIDS input participates in publication without a raw conversion." else
+            "No raw DICOM input for this unit."
         } else if (!execution$force) {
           evidence <- is_step_complete(scfg, sub_id, ses_id, "bids_conversion")
           action <- if (evidence$complete) "would_skip" else "would_submit"
-          reason <- if (evidence$complete) "Published BIDS input is available." else
+          reason <- if (!staged) {
+            if (evidence$complete) "Converted BIDS input is available." else "No completed conversion was confirmed."
+          } else if (evidence$complete) "Published BIDS input is available." else
             "No matching published conversion was confirmed."
         }
       }
-      if (needs_dicom_preflight(scfg, execution$steps)) {
+      if (independent && stage == "bids_validation") {
+        reason <- "Report on the whole dataset after conversion, even if some participants failed."
+      }
+      if (preflight) {
         if (stage == "submit_subjects") {
           reason <- paste("DICOM preflight before subject submission, mode", dicom_preflight_mode(scfg))
         } else if (stage == "bids_conversion" && !deferred && (is.na(input) || !nzchar(input))) {
@@ -166,6 +185,7 @@ build_project_preview <- function(scfg, execution, jobs) {
   }
   list(
     scheduler = value_or_default(scfg$compute_environment$scheduler, NA_character_),
+    preprocessing_start = start,
     counts = list(
       would_submit = sum(work$action == "would_submit"),
       would_skip = sum(work$action == "would_skip"),
@@ -189,6 +209,8 @@ build_project_preview <- function(scfg, execution, jobs) {
 #' @noRd
 print_project_preview <- function(preview, limit = 20L) {
   cat("\nConcrete work preview (scheduler: ", preview$scheduler, ")\n", sep = "")
+  schedule <- preprocessing_start_summary(preview$preprocessing_start)
+  if (!is.null(schedule)) cat(schedule, "\n")
   counts <- preview$counts
   cat("Would submit: ", counts$would_submit, "; would skip: ", counts$would_skip,
     "; project checks: ", counts$project_checks, "; deferred rows: ", counts$deferred, ".\n", sep = "")

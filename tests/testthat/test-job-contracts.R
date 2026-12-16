@@ -344,6 +344,24 @@ test_that("one logical unit shares an attempt across its component jobs", {
   expect_identical(next_job_contract_attempt(db, key, "run-two"), 2L)
 })
 
+test_that("busy attempt lookups retry and unrelated errors stop submission", {
+  db <- tempfile(fileext = ".sqlite")
+  create_tracking_db(db)
+  key <- "subject::01::A::postprocess::rest_clean"
+  insert_tracked_job(db, "6001", list(sequence_id = "run-one", unit_key = key, attempt = 2L))
+  connect <- tracking_db_connect
+  calls <- 0L
+  local_mocked_bindings(tracking_db_connect = function(...) {
+    calls <<- calls + 1L
+    if (calls == 1L) stop("database is locked")
+    if (calls > 2L) stop("unable to open database file")
+    connect(...)
+  })
+  expect_message(attempt <- next_job_contract_attempt(db, key, "run-two"), "SQLite busy")
+  expect_identical(attempt, 3L)
+  expect_error(next_job_contract_attempt(db, key, "run-two"), "unable to open")
+})
+
 test_that("deferred scope realization is recorded before downstream work", {
   fixture <- make_contract_project()
   on.exit(unlink(fixture$root, recursive = TRUE, force = TRUE), add = TRUE)

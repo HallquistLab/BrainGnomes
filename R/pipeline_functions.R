@@ -129,7 +129,13 @@ setup_job <- function(scfg, job_name = NULL, defaults = NULL, fields = NULL) {
   }
 
   if (glue("{job_name}/cli_options") %in% fields) {
-    scfg[[job_name]]$cli_options <- build_cli_args(args = scfg[[job_name]]$cli_options, instruct = glue("Specify any other {job_name} command line arguments. Press Enter when done."))
+    instructions <- if (job_name %in% c("bids_conversion", "fmriprep")) {
+      glue("Press Enter to continue. BrainGnomes handles the options for conversion and validation. ",
+        "Advanced users can add other {job_name} arguments here.")
+    } else {
+      glue("Specify any other {job_name} command line arguments. Press Enter when done.")
+    }
+    scfg[[job_name]]$cli_options <- build_cli_args(args = scfg[[job_name]]$cli_options, instruct = instructions)
   }
 
   if (glue("{job_name}/sched_args") %in% fields) {
@@ -162,8 +168,14 @@ get_subject_logger <- function(scfg, sub_id) {
   sub_dir <- file.path(scfg$metadata$log_directory, glue("sub-{sub_id}"))
   if (!checkmate::test_directory_exists(sub_dir)) dir.create(sub_dir, showWarnings = FALSE, recursive = TRUE)
   lg <- lgr::get_logger_glue(c("sub", sub_id))
+  # Subject IDs can recur in different projects within the same R session.
+  log_file <- file.path(sub_dir, glue("sub-{sub_id}_log.txt"))
+  previous <- lg$appenders$subject_logger
+  if (!is.null(previous) && !identical(previous$destination, log_file)) {
+    lg$remove_appender("subject_logger")
+  }
   if (!"subject_logger" %in% names(lg$appenders)) {
-    lg$add_appender(lgr::AppenderFile$new(file.path(sub_dir, glue("sub-{sub_id}_log.txt"))), name = "subject_logger")
+    lg$add_appender(lgr::AppenderFile$new(log_file), name = "subject_logger")
   }
   set_logger_threshold(lg, scfg$log_level)
   return(lg)
@@ -380,7 +392,7 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
           "conversion_stage" %in% job$execution$environment$name
       }
       if (staged) {
-        if (result$db_status %in% c("FAILED", "FAILED_BY_EXT")) {
+        if (result$db_status %in% c("FAILED", "FAILED_BY_EXT", "CANCELLED")) {
           result$verification_source <- "db_status_failed"
           return(result)
         }
@@ -428,7 +440,7 @@ is_step_complete <- function(scfg, sub_id, ses_id = NULL,
         result$verification_source <- if (dir_exists) "db_status_dir_exists" else "db_status_dir_missing"
       }
       return(result)
-    } else if (result$db_status %in% c("FAILED", "FAILED_BY_EXT")) {
+    } else if (result$db_status %in% c("FAILED", "FAILED_BY_EXT", "CANCELLED")) {
       # DB shows failure
       result$complete <- FALSE
       result$verification_source <- "db_status_failed"

@@ -845,6 +845,8 @@ test_that("is_step_complete respects FAILED DB status", {
   res <- is_step_complete(scfg, sub_id = sub, step_name = "fmriprep")
   expect_false(res$complete)
   expect_equal(res$verification_source, "db_status_failed")
+  update_tracked_job_status(sqlite_db, "job_failed", "CANCELLED")
+  expect_false(is_step_complete(scfg, sub_id = sub, step_name = "fmriprep")$complete)
 })
 
 test_that("is_step_complete falls back to complete file for STARTED jobs", {

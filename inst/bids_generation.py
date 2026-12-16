@@ -79,7 +79,10 @@ def prepare(stage, root, subject, session):
     while True:
         with dataset_lock(root, state, fcntl.LOCK_SH):
             if not journal.exists():
-                return prepare_from_root(stage, root, state, unit, subject, session)
+                # A direct writer may be replacing this participant's cache.
+                with (state / ("sub-" + subject + ".lock")).open("a+b") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_SH)
+                    return prepare_from_root(stage, root, state, unit, subject, session)
         with dataset_lock(root, state, fcntl.LOCK_EX):
             if journal.exists():
                 finish(root, journal)
@@ -360,9 +363,9 @@ def assemble_participant(rows, root, trial, overwrite):
     return shared, markers
 
 
-def detach_for_legacy_write(root, marker):
-    """Under the shell's exclusive lock, isolate in-place HeuDiConv writes."""
-    # Only pay this cost on the first legacy conversion after publication.
+def detach_for_legacy_write(root, marker, subject=None):
+    """Isolate in-place writes under the matching dataset or participant lock."""
+    # Copy only files still linked to a staged output or a validated view.
     # Keep the marker on failure so a retry finishes any remaining files.
     def detach(tree):
         for path in tree.iterdir():
@@ -378,8 +381,17 @@ def detach_for_legacy_write(root, marker):
                 finally:
                     temp.unlink(missing_ok=True)
 
-    detach(root)
-    marker.unlink()
+    if subject is None:
+        detach(root)
+        marker.unlink()
+    else:
+        # Direct conversions leave top-level metadata alone. Other participants
+        # can still share files with published views, so retain the marker.
+        unit = unit_dir(dict(sub_id=subject))
+        for relative in (unit, Path(".heudiconv") / subject, Path("sourcedata") / unit):
+            tree = root / relative
+            if tree.is_dir():
+                detach(tree)
 
 
 def reclaim_backup(backup):
@@ -396,7 +408,6 @@ def finish(root, journal):
     record = json.loads(journal.read_text())
     work = Path(record["work"])
     backup = work / "backup"
-    # Mark even ungated publications, which can share files with reusable stages.
     # Create this before the first swap, including on journal replay.
     (journal.parent / "linked-files").touch()
     backup.mkdir(exist_ok=True)
@@ -497,16 +508,15 @@ def publish(plan, run):
             shutil.rmtree(trial)
             eligible.append(subject)
             markers.extend(completed)
-        # A conversion-only run still needs publication but has no dataset reader.
         # Build the immutable generation view with same-filesystem hard links
         # (zero byte copies) and omit .heudiconv caches and root validation markers
         # that downstream BIDS readers never consume. External writers must
         # lock the root and replace files by rename or use a separate root.
         skip_view = {".bids_validation_complete", ".bids_validation_fail", ".heudiconv"}
-        for item in root.iterdir() if plan.get("gated", True) else ():
+        for item in root.iterdir():
             if item.name not in skip_view and not (changes / item.name).exists():
                 clone(item, view / item.name)
-        for item in changes.iterdir() if plan.get("gated", True) else ():
+        for item in changes.iterdir():
             if item.name not in skip_view:
                 clone(item, view / item.name)
         result = dict(work=str(work), dataset=str(view), eligible=eligible, rejected=rejected,
@@ -525,7 +535,8 @@ if __name__ == "__main__":
         prepare(Path(sys.argv[2]), Path(sys.argv[3]).resolve(strict=True), *sys.argv[4:])
     elif sys.argv[1] == "detach":
         root = Path(sys.argv[2]).resolve(strict=True)
-        detach_for_legacy_write(root, root.parent / ("." + root.name + ".braingnomes") / "linked-files")
+        marker = root.parent / ("." + root.name + ".braingnomes") / "linked-files"
+        detach_for_legacy_write(root, marker, *sys.argv[3:])
     elif sys.argv[1] == "ready":
         ready(Path(sys.argv[2]), *sys.argv[3:])
     elif sys.argv[1] == "publish":

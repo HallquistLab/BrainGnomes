@@ -121,12 +121,32 @@ run_flywheel_transfer() {
   local -a args=()
   while IFS= read -r -d '' arg; do
     args+=("$arg")
-  done < <(printf '%s' "$flywheel_argv" | base64 -d)
-  [[ ${#args[@]} -gt 0 ]] || return 1
+  done < <(printf '%s' "$flywheel_argv" | base64 -d && printf 'decoded\0')
+  # A process substitution hides the decoder's exit status. Require both
+  # a successful decode and the exact number of complete NUL-delimited words.
+  if [[ ! "$flywheel_argc" =~ ^[1-9][0-9]*$ || ${#args[@]} -ne $((flywheel_argc + 1)) ||
+        "${args[flywheel_argc]}" != decoded ]]; then
+    printf 'Incomplete Flywheel command arguments.\n' >&2
+    return 1
+  fi
+  unset 'args[flywheel_argc]'
   if [[ "$flywheel_builtin_rules" == TRUE ]]; then
     args+=(--rule-set "$pkg_dir/extdata/flywheel_dicom.yaml")
   fi
   rel ${rel_flag:+"$rel_flag"} "$flywheel_cmd" "${args[@]}"
+}
+
+# Stream the application output to the scheduler and keep an invocation-local
+# copy for the success check. PBS may spool stdout until the job exits, and a
+# Slurm requeue may append to an earlier execution's log. Preserve the process
+# exit code separately from the application's success message.
+bg_log_application() {
+  if [[ "${debug_pipeline:-0}" == 1 ]]; then
+    rel "$@"
+    return $?
+  fi
+  rel "$@" | tee "$bg_ctmp_host_dir/application.stdout"
+  return "${PIPESTATUS[0]}"
 }
 
 run_bg_and_wait() {
@@ -578,10 +598,54 @@ bg_report_status() {
   "$rscript_bin" "$upd_job_status_path" "$@"
 }
 
+# HeuDiConv can exit successfully when the heuristic selects no images.
+# Inspect the requested participant/session only, before marking it complete.
+bg_conversion_has_image() {
+  local images
+  images=$(find "$1" -type f \( -name '*.nii' -o -name '*.nii.gz' \) -size +0c -print) || return 1
+  [[ -n "$images" ]]
+}
+
+# Lock an already-open file descriptor, including on hosts without flock(1).
+bg_lock_fd() {
+  if command -v flock >/dev/null 2>&1; then
+    if [[ "$2" == exclusive ]]; then
+      flock -x "$1"
+    else
+      flock -s "$1"
+    fi
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX if sys.argv[2] == "exclusive" else fcntl.LOCK_SH)' "$1" "$2"
+  else
+    printf 'BIDS lock coordination requires flock or python3.\n' >&2
+    return 1
+  fi
+}
+
+# Whole-dataset readers can overlap each other, as can participant writers.
+# Serialize admission only, so the two groups never see each other mid-write.
+# Descriptor 7 keeps group membership until worker exit. Participant readers
+# can overlap both groups and only need the lock on their own participant.
+bg_bids_join_group() {
+  local state=$1 own=readers other=writers
+  if [[ "$2" == participant_write ]]; then own=writers; other=readers; fi
+  exec 6>>"$state/admission" || return 1
+  bg_lock_fd 6 exclusive || return 1
+  exec 8>>"$state/$other" || return 1
+  bg_lock_fd 8 exclusive || return 1
+  exec 7<>"$state/$own" || return 1
+  bg_lock_fd 7 shared || return 1
+  exec 8>&- 6>&-
+}
+
 # Cooperating readers and writers lock the same canonical filesystem object.
 # Refuse to expose an incomplete transaction until the publisher replays it.
 bg_bids_lock() {
   local root state
+  case "$2" in
+    shared|exclusive|participant_read|participant_write) ;;
+    *) return 1 ;;
+  esac
   [[ -d "$1" ]] || return 1
   root=$(CDPATH= cd -P -- "$1" && pwd -P) || return 1
   state="$(dirname -- "$root")/.$(basename -- "$root").braingnomes"
@@ -599,21 +663,27 @@ bg_bids_lock() {
       exec 9<"$state/lock" || return 1
     fi
   fi
-  if command -v flock >/dev/null 2>&1; then
-    if [[ "$2" == exclusive ]]; then
-      flock -x 9 || return 1
-    else
-      flock -s 9 || return 1
-    fi
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import fcntl, sys; fcntl.flock(9, fcntl.LOCK_EX if sys.argv[1] == "exclusive" else fcntl.LOCK_SH)' "$2" || return 1
-  else
-    printf 'Neither flock nor python3 is available for BIDS lock coordination at %s\n' "$state" >&2
-    return 1
-  fi
+  bg_lock_fd 9 "$2" || return 1
   if [[ -e "$state/publication.json" ]]; then
     printf 'BIDS publication journal requires recovery at %s\n' "$state" >&2
     return 1
+  fi
+  # Immutable external datasets can still be read without a writable state.
+  if [[ "$2" == participant_write || ( "$2" == shared && -w "$state" ) ]]; then
+    bg_bids_join_group "$state" "$2" || return 1
+  fi
+  if [[ "$2" == participant_write || "$2" == participant_read ]]; then
+    [[ "${sub_id:-}" =~ ^[a-zA-Z0-9]+$ ]] || return 1
+    exec 8<>"$state/sub-$sub_id.lock" || return 1
+    if [[ "$2" == participant_write ]]; then
+      bg_lock_fd 8 exclusive || return 1
+      [[ -r "$root/dataset_description.json" ]] || return 1
+      if [[ -e "$state/linked-files" ]]; then
+        python3 "$pkg_dir/bids_generation.py" detach "$root" "$sub_id" || return 1
+      fi
+    else
+      bg_lock_fd 8 shared || return 1
+    fi
   fi
   # Legacy HeuDiConv may edit shared inodes in place. Detach once while
   # holding the writer lock, before creating output or clearing any cache.
@@ -647,8 +717,13 @@ bg_bids_reader() {
     bg_bids_bind="$1:$1:ro"
     return 0
   fi
-  bg_bids_lock "$1" shared || return 1
-  bg_bids_bind=$1
+  if [[ "${BG_PER_PARTICIPANT:-0}" == 1 ]]; then
+    bg_bids_lock "$1" participant_read || return 1
+    bg_bids_bind="$1:$1:ro"
+  else
+    bg_bids_lock "$1" shared || return 1
+    bg_bids_bind=$1
+  fi
 }
 
 # ---------------------------------------------------------------------------

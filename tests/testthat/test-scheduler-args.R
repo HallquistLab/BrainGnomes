@@ -31,7 +31,10 @@ make_sched_test_cfg <- function(root, scheduler = "slurm",
   container <- dummy_file("containers/app.sif")
   license <- dummy_file("license.txt")
   heuristic <- dummy_file("heuristic.py")
-  validator <- dummy_file("bin/bids-validator", executable = TRUE)
+  # On Windows an extensionless shell script fails file.access(path, 1)
+  # even after chmod. This fixture checks the path without running it.
+  validator <- if (.Platform$OS.type == "windows") unname(Sys.which("Rscript")) else
+    dummy_file("bin/bids-validator", executable = TRUE)
   flywheel <- dummy_file("bin/flyw", executable = TRUE)
 
   cfg$compute_environment$fmriprep_container <- container
@@ -53,7 +56,7 @@ make_sched_test_cfg <- function(root, scheduler = "slurm",
     cli_options = NA_character_, sched_args = NA_character_
   )
   cfg$bids_conversion <- list(
-    enable = TRUE, cohort_publication = TRUE,
+    enable = TRUE,
     sub_regex = "^sub-([0-9]+)$", sub_id_match = "([0-9]+)",
     ses_regex = NA_character_, ses_id_match = NA_character_,
     heuristic_file = heuristic, overwrite = FALSE, clear_cache = FALSE,
@@ -386,7 +389,8 @@ test_that("implicit stages register in load, validation, preview, and merge defa
 
   yaml_path <- write_project_config(cfg, overwrite = TRUE)
   loaded <- load_project(yaml_path, validate = TRUE)
-  expect_true(attr(loaded, "validation")$valid)
+  expect_true(attr(loaded, "validation")$valid,
+    info = paste(capture.output(print(attr(loaded, "validation")$issues)), collapse = "\n"))
   # Legacy fsaverage migrated cleanly into fsaverage_setup
   expect_false("fsaverage" %in% names(loaded))
   expect_equal(loaded$fsaverage_setup$memgb, 12)
@@ -812,6 +816,13 @@ test_that("scheduler options preserve repetitions, precedence and job acknowledg
     expect_error(normalize_submission_sched_args(bad, "slurm"), "Missing value")
   }
   expect_error(normalize_submission_sched_args("-q -v X=1", "torque"), "Missing value")
+  for (bad in c("-z", "-I", "-Vz", "-W block=true", "-Wgroup_list=lab,block=TRUE")) {
+    expect_error(normalize_submission_sched_args(bad, "torque"), "controller-owned")
+  }
+  expect_identical(normalize_submission_sched_args("-Vh", "torque", env = character())$args,
+                   normalize_submission_sched_args("-V -h", "torque", env = character())$args)
+  expect_identical(normalize_submission_sched_args("-W block=false", "torque", env = character())$args,
+                   c("-W", "block=false"))
   for (bad in c("-Q", "--quiet", "--test-only", "--wait")) {
     expect_error(normalize_submission_sched_args(bad, "slurm"), "controller-owned")
   }

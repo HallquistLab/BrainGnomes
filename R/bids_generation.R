@@ -1,13 +1,69 @@
-#' Determine whether selected conversions feed a validated generation
-#' @param steps Named logical pipeline stages.
+#' Determine whether conversion and downstream work are requested together
+#' @param steps Selected stage names or named logical pipeline stages.
 #' @return Whether a downstream consumer was requested with conversion.
 #' @noRd
-needs_bids_gate <- function(steps) {
-  isTRUE(steps["bids_conversion"]) &&
-    any(names(steps)[steps] %in% c("mriqc", "fmriprep", "aroma", "postprocess", "extract_rois"))
+combines_conversion_and_processing <- function(steps) {
+  if (is.logical(steps)) steps <- names(steps)[steps]
+  "bids_conversion" %in% steps &&
+    any(steps %in% c("mriqc", "fmriprep", "aroma", "postprocess", "extract_rois"))
 }
 
-#' Verify Python runtime required by cohort BIDS publication
+#' List active stages for setup and whole-configuration validation
+#' @param scfg Project configuration.
+#' @return Enabled pipeline stage names, possibly empty.
+#' @noRd
+enabled_project_steps <- function(scfg) {
+  stages <- supported_project_steps()
+  stages[vapply(stages, function(stage) isTRUE(scfg[[stage]]$enable), logical(1))]
+}
+
+#' Resolve when preprocessing starts for this request
+#' @param scfg Project configuration.
+#' @param steps Selected stage names or named logical pipeline stages.
+#' @return Start policy for combined runs, or NULL for standalone stages.
+#' @noRd
+preprocessing_start <- function(scfg, steps) {
+  if (!combines_conversion_and_processing(steps)) return(NULL)
+  start <- scfg$bids_conversion$preprocessing_start
+  if (is.null(start)) return("after_all")
+  checkmate::assert_choice(start, c("after_all", "per_participant"))
+  start
+}
+
+#' Describe the preprocessing schedule in setup and run previews
+#' @param start Resolved preprocessing start policy.
+#' @return One user-facing explanation, or NULL for standalone stages.
+#' @noRd
+preprocessing_start_summary <- function(start) {
+  if (is.null(start)) return(NULL)
+  switch(start,
+    after_all = "Preprocessing waits for all conversions to finish and the combined BIDS dataset to pass validation.",
+    per_participant = paste("Preprocessing starts when each participant's selected sessions are ready.",
+      "Shared metadata stays unchanged. Validation runs after all conversions and does not block preprocessing.")
+  )
+}
+
+#' Check that independent conversions have a prepared dataset description
+#' @param scfg Project configuration.
+#' @return NULL invisibly, or an actionable error before scheduling work.
+#' @noRd
+check_prepared_bids <- function(scfg) {
+  path <- file.path(scfg$metadata$bids_directory, "dataset_description.json")
+  description <- if (checkmate::test_file_exists(path, access = "r")) {
+    tryCatch(jsonlite::read_json(path), error = function(e) NULL)
+  }
+  if (!is.list(description) || !all(vapply(c("Name", "BIDSVersion"), function(key) {
+    value <- description[[key]]
+    checkmate::test_string(value) && nzchar(trimws(value))
+  }, logical(1)))) {
+    stop("Starting preprocessing per participant requires an existing BIDS dataset. ",
+      "Supply a readable dataset_description.json with Name and BIDSVersion, ",
+      "or choose preprocessing_start = 'after_all' to build the dataset first.", call. = FALSE)
+  }
+  invisible(NULL)
+}
+
+#' Verify the Python runtime needed for private BIDS staging
 #'
 #' Checks that `python3` is available on `PATH` and meets the minimum version
 #' required by `inst/bids_generation.py`.
@@ -19,7 +75,7 @@ needs_bids_gate <- function(steps) {
 check_cohort_python_runtime <- function(min_version = "3.9") {
   py <- unname(Sys.which("python3"))
   if (!nzchar(py)) {
-    stop("Cohort BIDS publication requires python3 (>= ", min_version, ") on PATH.", call. = FALSE)
+    stop("Waiting for all conversions requires python3 (>= ", min_version, ") on PATH.", call. = FALSE)
   }
   out <- suppressWarnings(tryCatch(
     system2(
@@ -33,14 +89,14 @@ check_cohort_python_runtime <- function(min_version = "3.9") {
   version <- if (length(out) >= 1L) trimws(out[[1L]]) else ""
   if ((!is.null(status) && status != 0L) || !grepl("^[0-9]+\\.[0-9]+", version)) {
     stop(
-      "Cohort BIDS publication requires POSIX fcntl and python3 (>= ",
+      "Waiting for all conversions requires POSIX fcntl and python3 (>= ",
       min_version, "): ", paste(out, collapse = " "),
       call. = FALSE
     )
   }
   if (utils::compareVersion(version, min_version) < 0L) {
     stop(
-      "Cohort BIDS publication requires python3 >= ", min_version,
+      "Waiting for all conversions requires python3 >= ", min_version,
       " (found ", version, " at ", py, ").",
       call. = FALSE
     )
@@ -85,6 +141,9 @@ submit_generation_controller <- function(plan, phase, parents) {
   scfg <- plan$scfg
   existing <- generation_allocation(scfg$metadata$sqlite_db, plan$generation, phase)
   if (!is.null(existing)) return(existing)
+  if (phase == "bids_publication") {
+    parents <- pending_conversion_dependencies(scfg, plan$generation, parents)
+  }
   phase_cfg <- resolve_stage_job_config(scfg, phase)$merged
   stdout <- file.path(plan$run, paste0(phase, "-%j.out"))
   stderr <- file.path(plan$run, paste0(phase, "-%j.err"))
@@ -109,7 +168,7 @@ submit_generation_controller <- function(plan, phase, parents) {
 
 #' Submit selected raw conversions and freeze the evidence needed by the publisher
 #'
-#' @details Cohort publication builds read-only generation views and reuses
+#' @details The default schedule builds read-only generation views and reuses
 #'   staged conversions using same-filesystem hard links rather than copying
 #'   canonical imaging files. External writers must replace files by rename
 #'   under the canonical BIDS lock or write to a separate BIDS root.
@@ -179,7 +238,7 @@ submit_bids_generation <- function(scfg, subjects, steps, sequence_id, parent_id
   plan <- list(scfg = scfg, subjects = subjects, steps = steps, generation = sequence_id,
     run = run, path = path, root = root, stage = stage,
     units = units, parent_ids = parent_ids, postprocess_streams = postprocess_streams,
-    extract_streams = extract_streams, gated = needs_bids_gate(steps))
+    extract_streams = extract_streams)
   assert_provenance_metadata(plan, "BIDS generation plan")
   tmp <- tempfile(".bids-generation-", tmpdir = run)
   on.exit(unlink(tmp), add = TRUE)
@@ -250,7 +309,7 @@ run_generation_controller <- function(plan, phase) {
       }
       input <- file.path(plan$run, "publish-input.json")
       jsonlite::write_json(list(root = plan$root, generation = plan$generation,
-        overwrite = isTRUE(scfg$bids_conversion$overwrite), gated = plan$gated, units = plan$units),
+        overwrite = isTRUE(scfg$bids_conversion$overwrite), units = plan$units),
         input, auto_unbox = TRUE, null = "null")
       tool <- system.file("bids_generation.py", package = "BrainGnomes")
       status <- system2("python3", c(shQuote(tool), "publish", shQuote(input)))
@@ -265,7 +324,6 @@ run_generation_controller <- function(plan, phase) {
   if (length(result$rejected)) warning("BIDS inputs quarantined for sub-",
     paste(names(result$rejected), collapse = ", sub-"), ". See publication.json.", call. = FALSE)
   if (!length(result$eligible)) stop("No selected participants were eligible for publication")
-  if (!plan$gated) return(invisible(NULL))
   scfg$metadata$bids_directory <- result$dataset
   attr(scfg, "conversion_stage") <- NULL
   attr(scfg, "bids_generation") <- plan$generation

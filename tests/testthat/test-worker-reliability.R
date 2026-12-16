@@ -372,7 +372,6 @@ test_that("scheduler submission distinguishes a private conversion from an in-pl
   scfg_no_logs <- list(metadata = list(sqlite_db = db, bids_directory = root))
   expect_identical(is_step_complete(scfg_no_logs, "01", step_name = "bids_conversion")$verification_source,
     "awaiting_publication")
-  scfg$bids_conversion <- list(cohort_publication = TRUE)
   execution <- list(scope_deferred = FALSE, force = FALSE,
     subjects = data.frame(sub_id = "01", ses_id = NA_character_, dicom_sub_dir = root))
   jobs <- data.frame(stage = "bids_conversion", scope = "session", stream = NA_character_,
@@ -399,7 +398,7 @@ test_that("a single orphaned directory is insufficient to establish a successful
   job <- race_allocation(db, "729", stage = "bids_conversion", staged = 1L)
   update_tracked_job_status(db, job$id, "COMPLETED")
   plan <- list(scfg = list(metadata = list(sqlite_db = db)), root = root, run = root, stage = root,
-    generation = "run", gated = FALSE, units = list(list(sub_id = "01", route = "conversion",
+    generation = "run", units = list(list(sub_id = "01", route = "conversion",
       attempt = job$contract_id)))
   dir.create(file.path(root, job$contract_id, "old"), recursive = TRUE)
   local_mocked_bindings(system2 = function(...) 1L, .package = "base")

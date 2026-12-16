@@ -46,24 +46,26 @@ next_job_contract_attempt <- function(sqlite_db, unit_key, sequence_id) {
       !checkmate::test_string(unit_key) || !checkmate::test_string(sequence_id)) {
     return(1L)
   }
-  value <- suppressWarnings(tryCatch({
-      con <- DBI::dbConnect(RSQLite::SQLite(), sqlite_db, flags = RSQLite::SQLITE_RO, synchronous = NULL)
-      on.exit(DBI::dbDisconnect(con), add = TRUE)
-      records <- "SELECT attempt, sequence_id, unit_key FROM job_tracking"
-      if (DBI::dbExistsTable(con, "job_submission_attempts")) {
-        records <- paste(records, "UNION ALL SELECT attempt, run_id AS sequence_id, unit_key FROM job_submission_attempts")
-      }
-      DBI::dbGetQuery(con,
-        paste(
-          "SELECT COALESCE(MAX(attempt), 0) AS max_attempt,",
-          "MAX(CASE WHEN sequence_id = ? THEN attempt END) AS run_attempt",
-          "FROM (", records, ") WHERE unit_key = ?"
-        ),
-        params = list(sequence_id, unit_key)
-      )
-    },
-    error = function(e) NULL
-  ))
+  # A busy database cannot tell us that this is the first attempt. Retry the
+  # whole read and only default to one for a new or pre-contract database.
+  value <- retry_sqlite_busy(function() {
+    con <- tracking_db_connect(sqlite_db, busy_timeout = 0.25)
+    on.exit(DBI::dbDisconnect(con))
+    fields <- DBI::dbGetQuery(con, "PRAGMA table_info(job_tracking)")$name
+    if (!all(c("attempt", "sequence_id", "unit_key") %in% fields)) return(NULL)
+    records <- "SELECT attempt, sequence_id, unit_key FROM job_tracking"
+    if (DBI::dbExistsTable(con, "job_submission_attempts")) {
+      records <- paste(records, "UNION ALL SELECT attempt, run_id AS sequence_id, unit_key FROM job_submission_attempts")
+    }
+    DBI::dbGetQuery(con,
+      paste(
+        "SELECT COALESCE(MAX(attempt), 0) AS max_attempt,",
+        "MAX(CASE WHEN sequence_id = ? THEN attempt END) AS run_attempt",
+        "FROM (", records, ") WHERE unit_key = ?"
+      ),
+      params = list(sequence_id, unit_key)
+    )
+  })
   if (!is.data.frame(value) || nrow(value) == 0L) return(1L)
   if (!is.na(value$run_attempt[[1L]])) {
     return(as.integer(value$run_attempt[[1L]]))

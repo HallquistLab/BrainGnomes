@@ -99,18 +99,15 @@ validate_project_config <- function(input = getwd(), quiet = FALSE, steps = NULL
         selection <- if (is.null(steps)) NULL else resolve_project_selection(
           scfg, steps, postprocess_streams, extract_streams
         )
-        checkmate::assert_flag(scfg$bids_conversion$cohort_publication, null.ok = TRUE)
-        cohort_conversion <- isTRUE(scfg$bids_conversion$cohort_publication) &&
-          ((!is.null(selection) && "bids_conversion" %in% selection$steps) ||
-           (is.null(selection) && isTRUE(scfg$bids_conversion$enable)))
-        if (cohort_conversion) {
-          check_cohort_python_runtime("3.9")
-        }
-        if (!is.null(selection) && isTRUE(scfg$bids_conversion$cohort_publication) &&
-            needs_bids_gate(setNames(rep(TRUE, length(selection$steps)), selection$steps))) {
+        selected <- if (is.null(selection)) enabled_project_steps(scfg) else selection$steps
+        start <- preprocessing_start(scfg, selected)
+        if (identical(start, "after_all")) check_cohort_python_runtime("3.9")
+        if (identical(start, "per_participant")) check_prepared_bids(scfg)
+        if (!is.null(start)) {
           validator <- scfg$compute_environment$bids_validator
           if (!validate_exists(validator) || file.access(validator, 1) != 0) {
-            stop("A gated cohort run requires an executable compute_environment/bids_validator.")
+            stop("Conversion with preprocessing requires an executable compute_environment/bids_validator. ",
+              "Configure it even if standalone validation is disabled.")
           }
         }
         validate_project(scfg, quiet = TRUE, correct_problems = FALSE, selection = selection)
@@ -452,12 +449,12 @@ write_project_config <- function(input, file = NULL, overwrite = FALSE) {
 resolve_project_steps <- function(scfg, steps = NULL) {
   supported <- supported_project_steps()
   if (is.null(steps)) {
-    steps <- supported[vapply(supported, function(step) isTRUE(scfg[[step]]$enable), logical(1))]
+    steps <- enabled_project_steps(scfg)
   }
   steps <- unique(tolower(trimws(as.character(steps))))
   steps <- steps[!is.na(steps) & nzchar(steps)]
   if ("all" %in% steps) {
-    steps <- supported[vapply(supported, function(step) isTRUE(scfg[[step]]$enable), logical(1))]
+    steps <- enabled_project_steps(scfg)
   }
   unknown <- setdiff(steps, supported)
   if (length(unknown) > 0L) {
@@ -515,7 +512,7 @@ discover_project_subjects <- function(scfg, steps, subject_filter = NULL, allow_
     if (is.data.frame(subject_filter)) {
       checkmate::assert_names(names(subject_filter), must.include = "sub_id")
       by_cols <- intersect(c("sub_id", "ses_id"), names(subject_filter))
-      subjects <- merge(subjects, subject_filter[, by_cols, drop = FALSE], by = by_cols)
+      subjects <- merge(subjects, unique(subject_filter[, by_cols, drop = FALSE]), by = by_cols)
     } else {
       subjects <- subjects[subjects$sub_id %in% as.character(subject_filter), , drop = FALSE]
     }
@@ -622,6 +619,9 @@ resolve_project_execution <- function(scfg, steps, subject_filter = NULL,
   }
 
   subjects <- retry_subject_scope(subjects, work_units, allow_missing = scope_deferred)
+  if (!scope_deferred && "bids_conversion" %in% selection$steps) {
+    check_conversion_targets(subjects, duplicates = !needs_dicom_preflight(scfg, selection$steps))
+  }
   structure(c(unclass(selection), list(
     work_units = work_units,
     subject_filter = subject_filter,
@@ -703,6 +703,9 @@ build_project_jobs <- function(scfg, execution) {
   )) > 0L) {
     add_job("prefetch_templates", scope = "project", n_jobs = 1L)
   }
+  start <- preprocessing_start(scfg, resolved_steps)
+  staged <- identical(start, "after_all")
+  independent <- identical(start, "per_participant")
   for (stage in intersect(
     c("bids_conversion", "mriqc", "fmriprep", "aroma"), resolved_steps
   )) {
@@ -712,7 +715,7 @@ build_project_jobs <- function(scfg, execution) {
       } else "",
       mriqc = "bids_conversion",
       fmriprep = "bids_conversion",
-      aroma = "fmriprep"
+      aroma = c(if (independent) "bids_conversion", "fmriprep")
     )
     dependency <- paste(
       intersect(dependency_candidates, resolved_steps), collapse = ","
@@ -736,8 +739,7 @@ build_project_jobs <- function(scfg, execution) {
         collapse = ","
       )
     }
-    cohort <- "bids_conversion" %in% resolved_steps && isTRUE(scfg$bids_conversion$cohort_publication)
-    if (cohort && stage != "bids_conversion") {
+    if (staged && stage != "bids_conversion") {
       dependency <- paste(unique(c("bids_release", setdiff(strsplit(dependency, ",")[[1L]], "bids_conversion"))), collapse = ",")
     }
     add_job(
@@ -746,17 +748,19 @@ build_project_jobs <- function(scfg, execution) {
       n_jobs = scope_count(stage),
       depends_on = dependency
     )
-    if (cohort && stage == "bids_conversion") {
+    if (independent && stage == "bids_conversion") {
+      add_job("bids_validation", scope = "project", n_jobs = 1L, depends_on = "afterany:bids_conversion")
+    }
+    if (staged && stage == "bids_conversion") {
       add_job("bids_publication", scope = "project", n_jobs = 1L, depends_on = "afterany:bids_conversion")
-      if (needs_bids_gate(execution$step_flags)) {
-        add_job("bids_validation", scope = "project", n_jobs = 1L, depends_on = "bids_publication")
-        add_job("bids_release", scope = "project", n_jobs = 1L, depends_on = "afterany:bids_validation")
-      }
+      add_job("bids_validation", scope = "project", n_jobs = 1L, depends_on = "bids_publication")
+      add_job("bids_release", scope = "project", n_jobs = 1L, depends_on = "afterany:bids_validation")
     }
   }
   if ("postprocess" %in% resolved_steps) {
     for (stream in postprocess_streams) {
       deps <- intersect(c("fmriprep", "aroma"), resolved_steps)
+      if (independent) deps <- c("bids_conversion", deps)
       if ("bids_release" %in% jobs$stage) deps <- c("bids_release", deps)
       add_job(
         "postprocess", stream, "session", scope_count("postprocess", stream),
@@ -767,6 +771,7 @@ build_project_jobs <- function(scfg, execution) {
   if ("extract_rois" %in% resolved_steps) {
     for (stream in extract_streams) {
       deps <- intersect("postprocess", resolved_steps)
+      if (independent) deps <- c("bids_conversion", deps)
       if ("bids_release" %in% jobs$stage) deps <- c("bids_release", deps)
       add_job(
         "extract_rois", stream, "session", scope_count("extract_rois", stream),
@@ -982,6 +987,20 @@ submit_project_plan <- function(plan, debug = FALSE, log_level = "INFO") {
   attr(scfg, "retry_work_units") <- normalize_retry_work_units(request$work_units)
   context <- plan$provenance_context
   if (is.null(context)) context <- list()
+  if (isTRUE(context$include_withheld)) {
+    # A saved preview may outlive a separate recovery. Compare the exact
+    # units again before force-submitting any work from this plan.
+    source <- context$parent_run_id
+    held <- withheld_retry_units(scfg, source)
+    current <- retry_request_from_jobs(.get_run_jobs_data(scfg, source),
+      isTRUE(context$include_blocked), held)$work_units
+    planned <- attr(scfg, "retry_work_units", exact = TRUE)
+    if (is.null(planned) || nrow(current) != nrow(planned) ||
+        nrow(unique(rbind(current, planned))) != nrow(planned)) {
+      stop("Retry scope has changed. Preview retry_project_run() again.", call. = FALSE)
+    }
+    if (!is.null(held)) scfg$bids_conversion$dicom_preflight <- "full"
+  }
   attr(scfg, "provenance_context") <- utils::modifyList(context, list(
     interface = if (checkmate::test_string(attr(plan, "source_file"))) {
       "saved_plan"
@@ -1205,6 +1224,9 @@ build_project_diagnosis <- function(input, run_id = NULL,
   }
 
   jobs <- inspection$jobs
+  withheld <- inspection$withheld
+  if (!is.null(job_id)) withheld <- withheld[FALSE, , drop = FALSE]
+  if (!is.null(subject_id)) withheld <- withheld[withheld$sub_id == subject_id, , drop = FALSE]
   submission_issues <- diagnosis_submission_issues(inspection, job_id, subject_id)
   active_issues <- diagnosis_active_issues(inspection, job_id, subject_id)
   preflight <- scope_submission_preflight(inspection$submission_preflight, subject_id, job_id)
@@ -1219,7 +1241,7 @@ build_project_diagnosis <- function(input, run_id = NULL,
   }
   if (!is.null(subject_id)) {
     keep <- !is.na(jobs$sub_id) & jobs$sub_id == subject_id
-    if (!any(keep) && !nrow(submission_issues) && !has_saved_blockers) {
+    if (!any(keep) && !nrow(withheld) && !nrow(submission_issues) && !has_saved_blockers) {
       focus_text <- if (is.null(job_id)) "" else paste0(" for job ", job_id)
       stop("No tracked jobs were found for sub-", subject_id, focus_text, ".", call. = FALSE)
     }
@@ -1248,6 +1270,7 @@ build_project_diagnosis <- function(input, run_id = NULL,
     inspection = inspection,
     jobs = jobs,
     failures = failures,
+    withheld = withheld,
     submission_issues = submission_issues,
     active_issues = active_issues,
     submission_preflight = preflight,
@@ -1259,7 +1282,9 @@ build_project_diagnosis <- function(input, run_id = NULL,
 #'
 #' Reports unresolved failed, cancelled, and blocked work, submission outcomes
 #' requiring review, and recorded scheduler or timing discrepancies. It locates
-#' matching job logs. In an interactive R session, the default opens the guided dependency
+#' matching job logs. The `withheld` table reports DICOM preflight and BIDS publication exclusions
+#' separately from job failures. It is empty for a specific scheduler job.
+#' In an interactive R session, the default opens the guided dependency
 #' and log browser. In a non-interactive session, the default returns a
 #' structured diagnosis of the current project state assembled by
 #' [inspect_project()] across runs. Select a run for a historical post-mortem or
@@ -1356,7 +1381,7 @@ print.bg_project_diagnosis <- function(x, ...) {
   if (nrow(x$failures) > 0L) {
     cli::cli_alert_danger("{nrow(x$failures)} failed, blocked, or cancelled job{?s}.")
     print(x$failures[, intersect(c("job_id", "job_name", "status", "time_ended"), names(x$failures)), drop = FALSE], row.names = FALSE)
-  } else if (!nrow(x$submission_issues) && !nrow(x$active_issues)) {
+  } else if (!nrow(x$withheld) && !nrow(x$submission_issues) && !nrow(x$active_issues)) {
     cli::cli_alert_success("No failed jobs were found.")
   }
   print_diagnosis_recovery(x)
@@ -1438,9 +1463,10 @@ cancel_project_run <- function(input = getwd(), run_id = "latest", dry_run = TRU
 #' Recover exact retry identities from structured and legacy tracking records
 #' @param jobs Source run's tracked jobs, including parent records.
 #' @param include_blocked Include jobs blocked by failed dependencies.
+#' @param withheld Optional exact units withheld during DICOM screening.
 #' @return Run selection and deduplicated work units, excluding setup helpers.
 #' @noRd
-retry_request_from_jobs <- function(jobs, include_blocked = FALSE) {
+retry_request_from_jobs <- function(jobs, include_blocked = FALSE, withheld = NULL) {
   statuses <- c("FAILED", "CANCELLED", if (include_blocked) "FAILED_BY_EXT")
   # Structured identity is authoritative. Legacy names and ancestor records
   # fill missing identity only; arrays and sentinels collapse to their work unit.
@@ -1449,6 +1475,7 @@ retry_request_from_jobs <- function(jobs, include_blocked = FALSE) {
   failed <- failed[failed$stage %in% supported_project_steps(), , drop = FALSE]
   units <- if (nrow(failed)) normalize_retry_work_units(failed) else
     data.frame(stage = character(), stream = character(), sub_id = character(), ses_id = character())
+  if (!is.null(withheld)) units <- normalize_retry_work_units(rbind(units, withheld))
   list(
     steps = unique(units$stage),
     subject_filter = unique(units$sub_id[!is.na(units$sub_id)]),
@@ -1483,6 +1510,10 @@ retry_request_from_jobs <- function(jobs, include_blocked = FALSE) {
 #'   Defaults to the current working directory.
 #' @param run_id Source run ID returned by [run_project()] or listed in
 #'   `inspect_project(input)$runs`. An explicit ID is recommended for retry.
+#' @param include_withheld Also retry inputs withheld by DICOM preflight after
+#'   correcting the input or heuristic. This repeats full screening and selects
+#'   the original affected sessions and downstream stages and streams. Sessions
+#'   superseded by newer attempts are excluded. Review partial recoveries manually.
 #' @param include_blocked Also include downstream jobs marked `FAILED_BY_EXT`.
 #'   These jobs did not fail themselves; they could not run because an earlier
 #'   required job failed. They are excluded by default.
@@ -1506,21 +1537,27 @@ retry_request_from_jobs <- function(jobs, include_blocked = FALSE) {
 #'   [get_run_provenance()] to compare the original and retry runs.
 #' @export
 retry_project_run <- function(input = getwd(), run_id = "latest", include_blocked = FALSE,
-                              dry_run = TRUE) {
+                              dry_run = TRUE, include_withheld = FALSE) {
+  checkmate::assert_flag(include_withheld)
   checkmate::assert_flag(include_blocked)
   checkmate::assert_flag(dry_run)
   scfg <- project_config_from_input(input)
   source_run_id <- resolve_run_id(scfg, run_id)
   jobs <- .get_run_jobs_data(scfg, source_run_id)
-  request <- retry_request_from_jobs(jobs, include_blocked)
+  withheld <- if (include_withheld) withheld_retry_units(scfg, source_run_id)
+  # Recheck corrected raw data. A missing or changed heuristic must never
+  # silently bypass the preflight that originally stopped this participant.
+  if (!is.null(withheld)) scfg$bids_conversion$dicom_preflight <- "full"
+  request <- retry_request_from_jobs(jobs, include_blocked, withheld)
   if (length(request$steps) == 0L) {
-    stop("No retryable failed jobs were found in this run. If only setup/controller jobs failed, use include_blocked = TRUE to recover their blocked work, or run_project() with an explicit selection.", call. = FALSE)
+    stop("No retryable failed jobs were found in this run. For corrected DICOM inputs use include_withheld = TRUE. If only setup/controller jobs failed, use include_blocked = TRUE to recover their blocked work, or run_project() with an explicit selection.", call. = FALSE)
   }
   attr(scfg, "retry_work_units") <- request$work_units
   attr(scfg, "provenance_context") <- list(
     interface = "retry",
     parent_run_id = source_run_id,
-    include_blocked = include_blocked
+    include_blocked = include_blocked,
+    include_withheld = include_withheld
   )
   if (dry_run) {
     return(plan_project(

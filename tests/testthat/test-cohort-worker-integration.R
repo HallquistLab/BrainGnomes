@@ -1,7 +1,9 @@
-test_that("ten participants traverse conversion, publication, validation and gated fMRIPrep", {
+# Run the real sealed workers against a local scheduler and fake containers.
+# Return test expectations for the selected schedule, including a failed unit.
+check_conversion_workers <- function(independent) {
   skip_if(Sys.getenv("BG_TEST_COHORT_WORKERS") != "1", "Set BG_TEST_COHORT_WORKERS=1 for the local scheduler fixture")
   skip_on_os("windows")
-  skip_if(Sys.which("python3") == "", "Cohort publication requires Python 3")
+  skip_if(Sys.which("python3") == "", "Private staging requires Python 3")
   root <- withr::local_tempdir()
   dirs <- file.path(root, c("bids", "logs", "raw", "scratch", "prep", "templates", "bin", "queue"))
   invisible(lapply(dirs, dir.create))
@@ -18,13 +20,18 @@ test_that("ten participants traverse conversion, publication, validation and gat
   writeLines(c("#!/bin/bash", "set -eu",
     "if [[ -n ${loc_sub_dicoms:-} ]]; then",
     "  [[ $sub_id != 03 ]] || exit 19",
+    "  if [[ $BG_PER_PARTICIPANT == 1 ]]; then [[ \" $* \" == *' --bids notop '* ]]; fi",
     "  while [[ $1 != -o ]]; do shift; done",
     "  mkdir -p \"$2/sub-$sub_id/anat\"",
     "  echo generated > \"$2/sub-$sub_id/anat/sub-${sub_id}_T1w.nii\"",
+    "  if [[ $BG_PER_PARTICIPANT == 1 ]]; then exit 0; fi",
     "  printf 'participant_id\\nsub-%s\\n' \"$sub_id\" > \"$2/participants.tsv\"",
     "else",
     "  [[ \" $* \" == *' --skip-bids-validation '* ]]",
-    "  [[ -d \"$loc_bids_root/sub-$sub_id\" && -s \"$generation_evidence\" ]]",
+    "  [[ -d \"$loc_bids_root/sub-$sub_id\" ]]",
+    "  if [[ $BG_PER_PARTICIPANT == 1 ]]; then",
+    "    [[ \" $* \" == *\" $loc_bids_root:$loc_bids_root:ro \"* ]]",
+    "  else [[ -s \"$generation_evidence\" ]]; fi",
     "  echo image > \"$loc_mrproc_root/sub-$sub_id/sub-${sub_id}_desc-preproc_T1w.nii\"",
     "  echo 'fMRIPrep finished successfully!'",
     "fi"), file.path(bin, "singularity"))
@@ -53,7 +60,7 @@ test_that("ten participants traverse conversion, publication, validation and gat
     templateflow_home = dirs[6], scratch_directory = dirs[4], sqlite_db = db),
     compute_environment = list(scheduler = "slurm", bids_validator = file.path(bin, "validator"),
       heudiconv_container = file.path(root, "image.sif"), fmriprep_container = file.path(root, "image.sif")),
-    bids_conversion = c(resource, list(cohort_publication = TRUE, heuristic_file = file.path(root, "heuristic.py"))),
+    bids_conversion = c(resource, list(heuristic_file = file.path(root, "heuristic.py"))),
     fmriprep = c(resource, list(output_spaces = "MNI152NLin6Asym", fs_license_file = file.path(root, "license"))),
     bids_validation = resource, debug = FALSE), class = "bg_project_cfg")
   subjects <- data.frame(sub_id = ids, ses_id = NA_character_,
@@ -61,6 +68,11 @@ test_that("ten participants traverse conversion, publication, validation and gat
     bids_sub_dir = ifelse(dir.exists(bids), bids, NA_character_), bids_ses_dir = NA_character_)
   steps <- c(bids_conversion = TRUE, fmriprep = TRUE, mriqc = FALSE, aroma = FALSE,
     postprocess = FALSE, extract_rois = FALSE)
+  if (independent) {
+    cfg$bids_conversion$preprocessing_start <- "per_participant"
+    writeLines('{"Name":"example","BIDSVersion":"1.9.0"}', file.path(dirs[1], "dataset_description.json"))
+    writeLines("participant_id", file.path(dirs[1], "participants.tsv"))
+  }
   submit_subjects(cfg, steps, resolved_subjects = subjects, sequence_id = "cohort", preflight_checked = TRUE)
   i <- 1L
   codes <- integer()
@@ -75,20 +87,34 @@ test_that("ten participants traverse conversion, publication, validation and gat
     if (length(dep)) {
       terms <- strsplit(dep, ":", fixed = TRUE)[[1]]
       expect_true(all(as.integer(terms[-1]) < i))
-      if (terms[1] == "afterok") expect_true(all(codes[as.integer(terms[-1])] == 0L))
+      if (terms[1] == "afterok" && any(codes[as.integer(terms[-1])] != 0L)) {
+        # Simulate Slurm cancelling only the failed participant's dependent.
+        expect_true(independent)
+        expect_identical(terms[-1], "5")
+        codes[i] <- 99L
+        i <- i + 1L
+        next
+      }
     }
     codes[i] <- system2("bash", shQuote(tail(args, 1)), env = vapply(env, function(pair) {
       key <- sub("=.*", "", pair)
       paste0(key, "=", shQuote(sub("^[^=]*=", "", pair)))
     }, ""), stdout = stdout, stderr = stderr)
-    if (codes[i] != 0L && i != 3L) {
+    if (codes[i] != 0L && i != (if (independent) 5L else 3L)) {
       stop("Unexpected fixture worker failure: ", paste(tail(readLines(stderr), 20), collapse = "\n"))
     }
     i <- i + 1L
   }
-  expect_equal(codes[3], 19L)
+  expect_equal(codes[if (independent) 5L else 3L], 19L)
   expect_equal(length(readLines(file.path(queue, "validations"))), 1L)
   expect_setequal(list.dirs(dirs[5], recursive = FALSE, full.names = FALSE), paste0("sub-", ids[-3]))
+  if (independent) {
+    expect_identical(readLines(file.path(dirs[1], "participants.tsv")), "participant_id")
+    expect_true(file.exists(file.path(dirs[2], "runs/cohort/bids-validation.html")))
+    expect_false(file.exists(file.path(dirs[1], ".bids_validation_complete")))
+    expect_false(file.exists(file.path(dirs[2], "runs/cohort/publication.json")))
+    return(invisible(NULL))
+  }
   report <- jsonlite::read_json(file.path(dirs[2], "runs/cohort/publication.json"), simplifyVector = TRUE)
   expect_setequal(report$eligible, ids[-3])
   expect_false(dir.exists(file.path(report$work, ".dataset.braingnomes")))
@@ -97,4 +123,12 @@ test_that("ten participants traverse conversion, publication, validation and gat
   unlink(file.path(dirs[2], "sub-01", ".bids_conversion_sub-01_complete"))
   expect_identical(is_step_complete(cfg, "01", step_name = "bids_conversion")$verification_source,
                    "awaiting_publication")
+}
+
+test_that("ten participants traverse conversion, publication, validation and gated fMRIPrep", {
+  check_conversion_workers(FALSE)
+})
+
+test_that("participant workers convert directly and report validation after a failure", {
+  check_conversion_workers(TRUE)
 })

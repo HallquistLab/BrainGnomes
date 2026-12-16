@@ -165,6 +165,12 @@ test_that("Slurm and PBS workers run the selected Flywheel CLI with literal argu
       updates <- readLines(env$job_updates)
       expect_match(tail(updates, 1L), if (custom_rules) "FAILED --cascade" else "COMPLETED")
       actual <- readLines(env$cli_args)
+      # Keep a decodable prefix. A truncated export must never launch the CLI.
+      unlink(env$cli_args)
+      env$flywheel_argv <- substr(env$flywheel_argv, 1L, 32L)
+      status <- withr::with_envvar(unlist(env), system2("bash", shQuote(script), stdout = FALSE, stderr = FALSE))
+      expect_false(status == 0L)
+      expect_false(file.exists(env$cli_args))
       if (cli == "fw") {
         expect_match(actual[7], "--save-audit-logs", fixed = TRUE)
         expect_match(actual[8], "flywheel_sync_audit_.*[.]csv$")

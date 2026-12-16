@@ -106,6 +106,11 @@ run_dicom_inspector <- function(scfg, units, mode) {
 preflight_dicoms <- function(input = getwd(), subject_filter = NULL, mode = "full") {
   checkmate::assert_choice(mode, c("full", "sample"))
   scfg <- project_config_from_input(input)
+  # Standalone screening follows the configured workflow. Scheduled screening
+  # uses the actual request, which may select conversion alone.
+  if (identical(preprocessing_start(scfg, enabled_project_steps(scfg)), "per_participant")) {
+    attr(scfg, "per_participant") <- TRUE
+  }
   subjects <- discover_project_subjects(scfg, "bids_conversion", subject_filter, allow_empty = FALSE)
   paths <- dicom_input_dirs(subjects)
   selected <- !is.na(paths) & nzchar(paths)
@@ -150,17 +155,14 @@ inspect_dicom_units <- function(scfg, subjects, mode) {
 screen_pending_dicoms <- function(scfg, subjects, steps, sequence_id, work_units) {
   mode <- dicom_preflight_mode(scfg)
   paths <- dicom_input_dirs(subjects)
-  cohort <- isTRUE(scfg$bids_conversion$cohort_publication)
+  start <- preprocessing_start(scfg, steps)
   pending <- which(!is.na(paths) & nzchar(paths))
   pending <- pending[vapply(pending, function(i) {
     sub <- subjects$sub_id[i]
     ses <- subjects$ses_id[i]
     if (!retry_includes_unit(work_units, "bids_conversion", sub, ses)) return(FALSE)
     if (isTRUE(scfg$force)) return(TRUE)
-    if (cohort) return(!is_step_complete(scfg, sub, ses, "bids_conversion")$complete)
-    suffix <- if (!is.na(ses) && nzchar(ses)) paste0("_ses-", ses) else ""
-    !checkmate::test_file_exists(file.path(scfg$metadata$log_directory, paste0("sub-", sub),
-      paste0(".bids_conversion_sub-", sub, suffix, "_complete")))
+    !is_step_complete(scfg, sub, ses, "bids_conversion")$complete
   }, logical(1))]
   if (!length(pending)) return(subjects)
 
@@ -168,7 +170,7 @@ screen_pending_dicoms <- function(scfg, subjects, steps, sequence_id, work_units
   failed <- report$status == "quarantine"
   substitute <- rep(FALSE, length(pending))
   allowed <- scfg$bids_conversion$preflight_existing_bids
-  if (cohort && needs_bids_gate(steps) && length(allowed) && is.null(work_units)) {
+  if (identical(start, "after_all") && length(allowed) && is.null(work_units)) {
     checkmate::assert_character(allowed, any.missing = FALSE)
     bids <- ifelse(is.na(report$ses_id), subjects$bids_sub_dir[pending], subjects$bids_ses_dir[pending])
     substitute <- failed & report$sub_id %in% allowed & !is.na(bids) & dir.exists(bids) &
@@ -179,11 +181,12 @@ screen_pending_dicoms <- function(scfg, subjects, steps, sequence_id, work_units
 
   # A downstream consumer can read every session of the participant.
   blocked <- pending[failed & !substitute]
-  keep <- if (needs_bids_gate(steps)) {
+  keep <- if (!is.null(start)) {
     !subjects$sub_id %in% subjects$sub_id[blocked]
   } else {
     !seq_len(nrow(subjects)) %in% blocked
   }
+  report$run_id <- sequence_id
   report$route <- ifelse(!keep[pending], "withheld",
     ifelse(substitute, "existing_pending_validation", "conversion"))
   run <- file.path(scfg$metadata$log_directory, "runs", sequence_id)
@@ -197,4 +200,27 @@ screen_pending_dicoms <- function(scfg, subjects, steps, sequence_id, work_units
   message("DICOM preflight report saved to ", path)
   if (!any(keep)) stop("DICOM preflight withheld all selected inputs. See dicom-preflight.json.")
   subjects[keep, , drop = FALSE]
+}
+
+#' Check that selected conversion directories cannot overlap
+#' @param subjects Selected participants and sessions before dispatch.
+#' @param duplicates Whether to reject identical targets here. Screening can
+#'   quarantine those targets first when it is enabled.
+#' @return NULL invisibly, or an error for ambiguous or invalid BIDS labels.
+#' @noRd
+check_conversion_targets <- function(subjects, duplicates = TRUE) {
+  targets <- subjects[c("sub_id", "ses_id")]
+  targets$ses_id[targets$ses_id %in% ""] <- NA_character_
+  session <- !is.na(targets$ses_id)
+  labels <- c(as.character(targets$sub_id), as.character(targets$ses_id[session]))
+  if (anyNA(labels) || any(!grepl("^[A-Za-z0-9]+$", labels))) {
+    stop("BIDS participant and session labels must contain only letters and digits. Check the directory matching rules.")
+  }
+  if (any(targets$sub_id[session] %in% targets$sub_id[!session])) {
+    stop("Cannot combine sessionless and session-specific inputs for the same BIDS participant.")
+  }
+  if (duplicates && anyDuplicated(targets)) {
+    stop("Multiple inputs map to the same BIDS participant and session. Check the directory matching rules.")
+  }
+  invisible(NULL)
 }
