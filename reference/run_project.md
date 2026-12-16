@@ -43,10 +43,16 @@ run_project(
   `"flywheel_sync"`, `"bids_conversion"`, `"mriqc"`, `"fmriprep"`,
   `"aroma"`, `"postprocess"`, and `"extract_rois"`. Use `"all"` to run
   all enabled stages. If `NULL`, the user will be prompted for which
-  stages to run. BIDS validation is configured with the project but
-  submitted separately through
-  [`run_bids_validation()`](https://hallquistlab.github.io/BrainGnomes/reference/run_bids_validation.md);
-  it is not a `run_project()` stage.
+  stages to run. With conversion and downstream stages together, the
+  default `bids_conversion.preprocessing_start` is `after_all`.
+  BrainGnomes waits for all conversions and validates the combined
+  dataset before preprocessing. This requires Python 3.9 or later with
+  POSIX fcntl. For an existing dataset with maintained shared metadata,
+  use `per_participant` to start each participant independently and
+  receive a validation report after conversion. Both schedules require
+  an executable `compute_environment.bids_validator`. Use
+  [`run_bids_validation()`](https://hallquistlab.github.io/BrainGnomes/reference/run_bids_validation.md)
+  for standalone validation.
 
 - subject_filter:
 

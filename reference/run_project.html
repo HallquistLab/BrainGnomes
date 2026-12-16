@@ -19,7 +19,7 @@ for. Explicit choices, including dry_run = TRUE, are always retained."><meta pro
 
     <a class="navbar-brand me-2" href="../index.html">BrainGnomes</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.0-2</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.1</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -97,8 +97,14 @@ directory.</p></dd>
 are <code>"flywheel_sync"</code>, <code>"bids_conversion"</code>, <code>"mriqc"</code>, <code>"fmriprep"</code>,
 <code>"aroma"</code>, <code>"postprocess"</code>, and <code>"extract_rois"</code>. Use <code>"all"</code> to run all
 enabled stages. If <code>NULL</code>, the user will be prompted for which stages to run.
-BIDS validation is configured with the project but submitted separately
-through <code><a href="run_bids_validation.html">run_bids_validation()</a></code>; it is not a <code>run_project()</code> stage.</p></dd>
+With conversion and downstream stages together, the default
+<code>bids_conversion.preprocessing_start</code> is <code>after_all</code>. BrainGnomes waits
+for all conversions and validates the combined dataset before preprocessing.
+This requires Python 3.9 or later with POSIX fcntl. For an existing dataset
+with maintained shared metadata, use <code>per_participant</code> to start each
+participant independently and receive a validation report after conversion.
+Both schedules require an executable <code>compute_environment.bids_validator</code>.
+Use <code><a href="run_bids_validation.html">run_bids_validation()</a></code> for standalone validation.</p></dd>
 
 
 <dt id="arg-subject-filter">subject_filter<a class="anchor" aria-label="anchor" href="#arg-subject-filter"></a></dt>

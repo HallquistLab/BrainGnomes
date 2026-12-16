@@ -181,7 +181,7 @@ for the decision guide and safe recovery examples.
 |----|----|
 | Flywheel synchronization | Flywheel CLI (`flyw` or legacy `fw`) and account access |
 | DICOM-to-BIDS conversion | HeuDiConv container, DICOM inputs, and Python heuristic |
-| BIDS validation | BIDS validator; configured with the project and submitted separately through [`run_bids_validation()`](https://hallquistlab.github.io/BrainGnomes/reference/run_bids_validation.md) |
+| BIDS validation | An executable validator is required by default for conversion with downstream processing. Standalone checks are submitted separately through [`run_bids_validation()`](https://hallquistlab.github.io/BrainGnomes/reference/run_bids_validation.md) |
 | MRIQC | MRIQC container |
 | fMRIPrep | fMRIPrep container, BIDS inputs, TemplateFlow cache, and FreeSurfer license |
 | ICA-AROMA | fMRIPost-AROMA container |

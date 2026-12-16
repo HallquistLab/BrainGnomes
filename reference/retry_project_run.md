@@ -18,7 +18,8 @@ retry_project_run(
   input = getwd(),
   run_id = "latest",
   include_blocked = FALSE,
-  dry_run = TRUE
+  dry_run = TRUE,
+  include_withheld = FALSE
 )
 ```
 
@@ -46,6 +47,14 @@ retry_project_run(
 
   If `TRUE`, return a plan without submitting jobs. If `FALSE`, submit
   the new run immediately.
+
+- include_withheld:
+
+  Also retry inputs withheld by DICOM preflight after correcting the
+  input or heuristic. This repeats full screening and selects the
+  original affected sessions and downstream stages and streams. Sessions
+  superseded by newer attempts are excluded. Review partial recoveries
+  manually.
 
 ## Value
 

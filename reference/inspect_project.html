@@ -15,7 +15,7 @@ inspect only one submission."><meta property="og:image" content="https://hallqui
 
     <a class="navbar-brand me-2" href="../index.html">BrainGnomes</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.0-2</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.1</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -106,7 +106,11 @@ the scheduler.</p></dd>
     <p>A <code>bg_project_inspection</code> object. Its <code>overview</code>, <code>stages</code>,
 <code>active</code>, <code>reconciliation</code>, <code>subjects</code>, <code>subject_stages</code>, <code>runs</code>,
 <code>attempts</code>, <code>submissions</code>, and <code>jobs</code> elements are data frames suitable for programmatic
-queries.
+queries. The <code>withheld</code> table lists DICOM inputs excluded before scheduling and
+participants excluded at publication (<code>publication_rejected</code>, no session),
+with run, subject, session and issue code. <code>overview$n_withheld</code> counts
+distinct affected participants. Unscheduled sessions have no job or attempt.
+Use <code>summary(x, by = "withheld")</code> or select a historical run to review them.
 <code>submission_preflight</code> contains the saved report for the selected run (or
 latest tracked run in project scope), preferring the controller's final
 report over the initial deferred assessment. It is historical evidence,

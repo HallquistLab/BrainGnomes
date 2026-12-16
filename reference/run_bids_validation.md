@@ -1,8 +1,9 @@
 # Run BIDS validation on the project BIDS directory
 
-Submit validation independently for the configured BIDS dataset. A mixed
-run with cohort publication enabled also uses this function to validate
-its published dataset snapshot before releasing downstream work.
+Submit validation independently for the configured BIDS dataset. Runs
+combining conversion and preprocessing also use this function once. By
+default validation must succeed before preprocessing starts. With
+`preprocessing_start = "per_participant"` the report is informational.
 
 ## Usage
 

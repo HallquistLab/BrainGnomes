@@ -24,7 +24,7 @@
 
     <a class="navbar-brand me-2" href="../index.html">BrainGnomes</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.0-2</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.1</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -575,6 +575,27 @@ guard. Keep the configured log directory’s <code>runs/</code> tree
 together with SQLite when backing up or moving a project.</p>
 </div>
 <div class="section level3">
+<h3 id="recover-inputs-withheld-before-submission">Recover inputs withheld before submission<a class="anchor" aria-label="anchor" href="#recover-inputs-withheld-before-submission"></a>
+</h3>
+<p>Inspect <code>inspect_project(scfg, run_id)$withheld</code> for the
+subject, session and reason. A single conflicting session can withhold
+the whole participant when a downstream stage will read all sessions.
+These rows have no scheduler job ID.
+<code>diagnose_project(scfg, run_id, interactive = FALSE)$withheld</code>
+shows them separately from failed jobs. The original run keeps this
+history after a newer conversion supersedes the exclusion in project
+status.</p>
+<p>After fixing the raw inputs or heuristic, use the original run ID to
+preview the retry. It includes ordinary failed jobs and repeats full
+DICOM screening for the corrected inputs. Review the exact sessions and
+streams before submitting the plan.</p>
+<div class="sourceCode" id="cb26"><pre class="downlit sourceCode r">
+<code class="sourceCode R"><span><span class="va">status</span> <span class="op">&lt;-</span> <span class="fu"><a href="../reference/inspect_project.html">inspect_project</a></span><span class="op">(</span><span class="va">scfg</span>, <span class="va">run_id</span><span class="op">)</span></span>
+<span><span class="fu"><a href="https://rdrr.io/r/base/summary.html" class="external-link">summary</a></span><span class="op">(</span><span class="va">status</span>, by <span class="op">=</span> <span class="st">"withheld"</span><span class="op">)</span></span>
+<span><span class="va">retry</span> <span class="op">&lt;-</span> <span class="fu"><a href="../reference/retry_project_run.html">retry_project_run</a></span><span class="op">(</span><span class="va">scfg</span>, <span class="va">run_id</span>, include_withheld <span class="op">=</span> <span class="cn">TRUE</span><span class="op">)</span></span>
+<span><span class="va">retry</span><span class="op">$</span><span class="va">request</span><span class="op">$</span><span class="va">work_units</span></span></code></pre></div>
+</div>
+<div class="section level3">
 <h3 id="keep-input-and-environment-problems-separate">Keep input and environment problems separate<a class="anchor" aria-label="anchor" href="#keep-input-and-environment-problems-separate"></a>
 </h3>
 <p>A BIDS-root <code>heudiconv.lock</code> blocks relevant work.
@@ -596,7 +617,7 @@ automatic submission gate nor performs either recovery action.</p>
 </h2>
 <p>Before deciding what to rerun, inspect the settings and scope that
 produced the selected run:</p>
-<div class="sourceCode" id="cb26"><pre class="downlit sourceCode r">
+<div class="sourceCode" id="cb27"><pre class="downlit sourceCode r">
 <code class="sourceCode R"><span><span class="va">provenance</span> <span class="op">&lt;-</span> <span class="fu"><a href="../reference/get_run_provenance.html">get_run_provenance</a></span><span class="op">(</span><span class="va">scfg</span>, <span class="va">run_id</span><span class="op">)</span></span>
 <span><span class="va">provenance</span><span class="op">$</span><span class="va">request</span></span>
 <span><span class="va">provenance</span><span class="op">$</span><span class="va">execution</span><span class="op">$</span><span class="va">subjects</span></span>
@@ -617,17 +638,17 @@ run-based retry below for recorded failed or cancelled work.</p>
 <p>A retry creates a <strong>new run</strong>. It does not restart
 scheduler jobs in place and does not change the original run. Always
 preview it first:</p>
-<div class="sourceCode" id="cb27"><pre class="downlit sourceCode r">
+<div class="sourceCode" id="cb28"><pre class="downlit sourceCode r">
 <code class="sourceCode R"><span><span class="va">retry_plan</span> <span class="op">&lt;-</span> <span class="fu"><a href="../reference/retry_project_run.html">retry_project_run</a></span><span class="op">(</span><span class="va">scfg</span>, <span class="va">run_id</span>, dry_run <span class="op">=</span> <span class="cn">TRUE</span><span class="op">)</span></span>
 <span><span class="va">retry_plan</span><span class="op">$</span><span class="va">jobs</span></span>
 <span><span class="va">retry_plan</span><span class="op">$</span><span class="va">subjects</span></span></code></pre></div>
 <p>After correcting the underlying cause, submit the retry
 explicitly:</p>
-<div class="sourceCode" id="cb28"><pre class="downlit sourceCode r">
+<div class="sourceCode" id="cb29"><pre class="downlit sourceCode r">
 <code class="sourceCode R"><span><span class="va">retry_run</span> <span class="op">&lt;-</span> <span class="fu"><a href="../reference/retry_project_run.html">retry_project_run</a></span><span class="op">(</span><span class="va">scfg</span>, <span class="va">run_id</span>, dry_run <span class="op">=</span> <span class="cn">FALSE</span><span class="op">)</span></span></code></pre></div>
 <p>Jobs marked <code>FAILED_BY_EXT</code> were blocked by an earlier
 failure and are excluded by default. Include them when appropriate:</p>
-<div class="sourceCode" id="cb29"><pre class="downlit sourceCode r">
+<div class="sourceCode" id="cb30"><pre class="downlit sourceCode r">
 <code class="sourceCode R"><span><span class="va">retry_plan</span> <span class="op">&lt;-</span> <span class="fu"><a href="../reference/retry_project_run.html">retry_project_run</a></span><span class="op">(</span></span>
 <span>  <span class="va">scfg</span>, <span class="va">run_id</span>, include_blocked <span class="op">=</span> <span class="cn">TRUE</span>, dry_run <span class="op">=</span> <span class="cn">TRUE</span></span>
 <span><span class="op">)</span></span></code></pre></div>
@@ -640,7 +661,7 @@ unconfirmed dependency-blocked jobs that may still be queued or running.
 It does not delete data, logs, or completed outputs. Preview the
 scheduler commands before making a separate explicit cancellation
 request:</p>
-<div class="sourceCode" id="cb30"><pre class="downlit sourceCode r">
+<div class="sourceCode" id="cb31"><pre class="downlit sourceCode r">
 <code class="sourceCode R"><span><span class="fu"><a href="../reference/cancel_project_run.html">cancel_project_run</a></span><span class="op">(</span><span class="va">scfg</span>, <span class="va">run_id</span>, dry_run <span class="op">=</span> <span class="cn">TRUE</span><span class="op">)</span></span>
 <span><span class="fu"><a href="../reference/cancel_project_run.html">cancel_project_run</a></span><span class="op">(</span><span class="va">scfg</span>, <span class="va">run_id</span>, dry_run <span class="op">=</span> <span class="cn">FALSE</span><span class="op">)</span></span></code></pre></div>
 <p>A successful cancellation command returns
@@ -658,28 +679,28 @@ cancellation request itself never bypasses the gate.</p>
 <h2 id="command-line-inspection-and-recovery">Command-line inspection and recovery<a class="anchor" aria-label="anchor" href="#command-line-inspection-and-recovery"></a>
 </h2>
 <p>The command line exposes the same inspection resolutions:</p>
-<div class="sourceCode" id="cb31"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb31-1"><a href="#cb31-1" tabindex="-1"></a><span class="co"># Replace this value with the run ID reported by BrainGnomes status.</span></span>
-<span id="cb31-2"><a href="#cb31-2" tabindex="-1"></a><span class="va">run_id</span><span class="op">=</span><span class="st">"REPLACE_WITH_RUN_ID"</span></span>
-<span id="cb31-3"><a href="#cb31-3" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study</span>
-<span id="cb31-4"><a href="#cb31-4" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--view</span><span class="op">=</span>stages</span>
-<span id="cb31-5"><a href="#cb31-5" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--view</span><span class="op">=</span>subjects</span>
-<span id="cb31-6"><a href="#cb31-6" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--sub-id</span><span class="op">=</span>540294</span>
-<span id="cb31-7"><a href="#cb31-7" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--view</span><span class="op">=</span>active <span class="at">--refresh</span></span>
-<span id="cb31-8"><a href="#cb31-8" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--view</span><span class="op">=</span>reconciliation</span>
-<span id="cb31-9"><a href="#cb31-9" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--run</span><span class="op">=</span>latest <span class="at">--watch</span></span>
-<span id="cb31-10"><a href="#cb31-10" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--view</span><span class="op">=</span>jobs <span class="at">--format</span><span class="op">=</span>csv</span>
-<span id="cb31-11"><a href="#cb31-11" tabindex="-1"></a></span>
-<span id="cb31-12"><a href="#cb31-12" tabindex="-1"></a><span class="ex">BrainGnomes</span> diagnose /project/my_study</span>
-<span id="cb31-13"><a href="#cb31-13" tabindex="-1"></a><span class="ex">BrainGnomes</span> diagnose /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--interactive</span></span>
-<span id="cb31-14"><a href="#cb31-14" tabindex="-1"></a><span class="ex">BrainGnomes</span> diagnose /project/my_study <span class="at">--subject-id</span><span class="op">=</span>540294 <span class="at">--interactive</span></span>
-<span id="cb31-15"><a href="#cb31-15" tabindex="-1"></a><span class="ex">BrainGnomes</span> diagnose /project/my_study <span class="at">--job-id</span><span class="op">=</span>66273010 <span class="at">--interactive</span></span>
-<span id="cb31-16"><a href="#cb31-16" tabindex="-1"></a><span class="ex">BrainGnomes</span> logs /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--failed-only</span> <span class="at">--tail</span><span class="op">=</span>50</span>
-<span id="cb31-17"><a href="#cb31-17" tabindex="-1"></a><span class="ex">BrainGnomes</span> provenance /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--format</span><span class="op">=</span>json</span>
-<span id="cb31-18"><a href="#cb31-18" tabindex="-1"></a></span>
-<span id="cb31-19"><a href="#cb31-19" tabindex="-1"></a><span class="ex">BrainGnomes</span> retry /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--dry-run</span></span>
-<span id="cb31-20"><a href="#cb31-20" tabindex="-1"></a><span class="ex">BrainGnomes</span> retry /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--yes</span></span>
-<span id="cb31-21"><a href="#cb31-21" tabindex="-1"></a><span class="ex">BrainGnomes</span> cancel /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--dry-run</span></span>
-<span id="cb31-22"><a href="#cb31-22" tabindex="-1"></a><span class="ex">BrainGnomes</span> cancel /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--yes</span></span></code></pre></div>
+<div class="sourceCode" id="cb32"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb32-1"><a href="#cb32-1" tabindex="-1"></a><span class="co"># Replace this value with the run ID reported by BrainGnomes status.</span></span>
+<span id="cb32-2"><a href="#cb32-2" tabindex="-1"></a><span class="va">run_id</span><span class="op">=</span><span class="st">"REPLACE_WITH_RUN_ID"</span></span>
+<span id="cb32-3"><a href="#cb32-3" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study</span>
+<span id="cb32-4"><a href="#cb32-4" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--view</span><span class="op">=</span>stages</span>
+<span id="cb32-5"><a href="#cb32-5" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--view</span><span class="op">=</span>subjects</span>
+<span id="cb32-6"><a href="#cb32-6" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--sub-id</span><span class="op">=</span>540294</span>
+<span id="cb32-7"><a href="#cb32-7" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--view</span><span class="op">=</span>active <span class="at">--refresh</span></span>
+<span id="cb32-8"><a href="#cb32-8" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--view</span><span class="op">=</span>reconciliation</span>
+<span id="cb32-9"><a href="#cb32-9" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--run</span><span class="op">=</span>latest <span class="at">--watch</span></span>
+<span id="cb32-10"><a href="#cb32-10" tabindex="-1"></a><span class="ex">BrainGnomes</span> status /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--view</span><span class="op">=</span>jobs <span class="at">--format</span><span class="op">=</span>csv</span>
+<span id="cb32-11"><a href="#cb32-11" tabindex="-1"></a></span>
+<span id="cb32-12"><a href="#cb32-12" tabindex="-1"></a><span class="ex">BrainGnomes</span> diagnose /project/my_study</span>
+<span id="cb32-13"><a href="#cb32-13" tabindex="-1"></a><span class="ex">BrainGnomes</span> diagnose /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--interactive</span></span>
+<span id="cb32-14"><a href="#cb32-14" tabindex="-1"></a><span class="ex">BrainGnomes</span> diagnose /project/my_study <span class="at">--subject-id</span><span class="op">=</span>540294 <span class="at">--interactive</span></span>
+<span id="cb32-15"><a href="#cb32-15" tabindex="-1"></a><span class="ex">BrainGnomes</span> diagnose /project/my_study <span class="at">--job-id</span><span class="op">=</span>66273010 <span class="at">--interactive</span></span>
+<span id="cb32-16"><a href="#cb32-16" tabindex="-1"></a><span class="ex">BrainGnomes</span> logs /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--failed-only</span> <span class="at">--tail</span><span class="op">=</span>50</span>
+<span id="cb32-17"><a href="#cb32-17" tabindex="-1"></a><span class="ex">BrainGnomes</span> provenance /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--format</span><span class="op">=</span>json</span>
+<span id="cb32-18"><a href="#cb32-18" tabindex="-1"></a></span>
+<span id="cb32-19"><a href="#cb32-19" tabindex="-1"></a><span class="ex">BrainGnomes</span> retry /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--dry-run</span></span>
+<span id="cb32-20"><a href="#cb32-20" tabindex="-1"></a><span class="ex">BrainGnomes</span> retry /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--yes</span></span>
+<span id="cb32-21"><a href="#cb32-21" tabindex="-1"></a><span class="ex">BrainGnomes</span> cancel /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--dry-run</span></span>
+<span id="cb32-22"><a href="#cb32-22" tabindex="-1"></a><span class="ex">BrainGnomes</span> cancel /project/my_study <span class="at">--run</span><span class="op">=</span><span class="st">"</span><span class="va">$run_id</span><span class="st">"</span> <span class="at">--yes</span></span></code></pre></div>
 <p>Retry and cancellation require either a dry-run preview or explicit
 confirmation. Neither routine inspection nor diagnosis changes scheduler
 state. The two explicit reconciliation/resolution functions above are R

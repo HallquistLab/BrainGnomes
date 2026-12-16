@@ -53,7 +53,8 @@ process_subject(
 
 ## Value
 
-A logical value indicating whether the preprocessing was successful
+TRUE for ordinary dispatch, a staged conversion job ID, or the
+conversion IDs needed for the per-participant validation report.
 
 ## Details
 

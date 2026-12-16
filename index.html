@@ -28,7 +28,7 @@
 
     <a class="navbar-brand me-2" href="index.html">BrainGnomes</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.0-2</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.1</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -76,7 +76,7 @@
 
 <p><img src="reference/figures/braingnomes-header.png" class="img-fluid" width="2172" height="724" alt="BrainGnomes: a team of distinct gnomes handing off brain models and working at parallel processing stations."></p>
 <p>BrainGnomes is an R package for configuring, submitting, and monitoring reproducible fMRI workflows on high-performance computing (HPC) systems. It coordinates containerized neuroimaging tools and scheduler jobs from one project configuration, while retaining logs and job-tracking information for each run.</p>
-<p>The package supports the parts of a workflow that you need: optional Flywheel synchronization, DICOM-to-BIDS conversion with HeuDiConv, MRIQC, fMRIPrep, ICA-AROMA, postprocessing, and ROI time-series/connectivity extraction. Use <code><a href="reference/run_bids_validation.html">run_bids_validation()</a></code> for standalone validation, or enable cohort publication to validate a mixed run’s snapshot before downstream processing. You can begin with raw DICOMs or use it only for later steps when BIDS or fMRIPrep outputs already exist.</p>
+<p>The package supports the parts of a workflow that you need: optional Flywheel synchronization, DICOM-to-BIDS conversion with HeuDiConv, MRIQC, fMRIPrep, ICA-AROMA, postprocessing, and ROI time-series/connectivity extraction. By default, preprocessing waits for all conversions and one successful BIDS validation. Use <code><a href="reference/run_bids_validation.html">run_bids_validation()</a></code> for standalone validation. You can begin with raw DICOMs or use it only for later steps when BIDS or fMRIPrep outputs already exist.</p>
 <div class="section level2">
 <h2 id="is-braingnomes-a-good-fit">Is BrainGnomes a good fit?<a class="anchor" aria-label="anchor" href="#is-braingnomes-a-good-fit"></a>
 </h2>
@@ -102,7 +102,7 @@
 </tr>
 <tr>
 <td>Flywheel synchronization</td>
-<td>Flywheel CLI (<code>flyw</code> or legacy <code>fw</code>) and account access</td>
+<td>Flywheel CLI (<code>flyw</code> or legacy <code>fw</code>), <code>base64</code> and account access</td>
 </tr>
 <tr>
 <td>DICOM-to-BIDS conversion</td>
@@ -110,7 +110,7 @@
 </tr>
 <tr>
 <td>BIDS validation</td>
-<td>BIDS validator executable for standalone validation and cohort publication</td>
+<td>BIDS validator executable for combined runs and standalone checks</td>
 </tr>
 <tr>
 <td>MRIQC</td>
@@ -161,16 +161,16 @@
 </h3>
 <p>To install a particular tagged release rather than the latest development version, supply its tag with <code>ref</code>. For example:</p>
 <div class="sourceCode" id="cb2"><pre class="downlit sourceCode r">
-<code class="sourceCode R"><span><span class="fu">remotes</span><span class="fu">::</span><span class="fu">install_github</span><span class="op">(</span><span class="st">"HallquistLab/BrainGnomes"</span>, ref <span class="op">=</span> <span class="st">"1.0-2"</span><span class="op">)</span></span></code></pre></div>
+<code class="sourceCode R"><span><span class="fu">remotes</span><span class="fu">::</span><span class="fu">install_github</span><span class="op">(</span><span class="st">"HallquistLab/BrainGnomes"</span>, ref <span class="op">=</span> <span class="st">"1.1"</span><span class="op">)</span></span></code></pre></div>
 <p>See the <a href="https://github.com/HallquistLab/BrainGnomes/tags" class="external-link">available tags</a> to choose an available tag.</p>
 </div>
 <div class="section level3">
 <h3 id="upgrading-from-the-former-101-release">Upgrading from the former 1.01 release<a class="anchor" aria-label="anchor" href="#upgrading-from-the-former-101-release"></a>
 </h3>
-<p>The GitHub release formerly labeled <code>1.01</code> is now <code>1.0-1</code>; the next release is <code>1.0-2</code>. R compares version components numerically, so it considers the old <code>1.01</code> version newer than either corrected version. To replace an installation that still reports <code>1.01</code>, explicitly install the desired published tag:</p>
+<p>R compares version numbers numerically, so it treats the old <code>1.01</code> and the new <code>1.1</code> as equal. If your installed package reports <code>1.01</code>, force a reinstall and check the literal version in the package description.</p>
 <div class="sourceCode" id="cb3"><pre class="downlit sourceCode r">
-<code class="sourceCode R"><span><span class="fu">remotes</span><span class="fu">::</span><span class="fu">install_github</span><span class="op">(</span><span class="st">"HallquistLab/BrainGnomes"</span>, ref <span class="op">=</span> <span class="st">"1.0-2"</span>, force <span class="op">=</span> <span class="cn">TRUE</span><span class="op">)</span></span>
-<span><span class="fu"><a href="https://rdrr.io/r/utils/packageDescription.html" class="external-link">packageVersion</a></span><span class="op">(</span><span class="st">"BrainGnomes"</span><span class="op">)</span>  <span class="co"># 1.0.2 (R normalizes hyphens to dots)</span></span></code></pre></div>
+<code class="sourceCode R"><span><span class="fu">remotes</span><span class="fu">::</span><span class="fu">install_github</span><span class="op">(</span><span class="st">"HallquistLab/BrainGnomes"</span>, ref <span class="op">=</span> <span class="st">"1.1"</span>, force <span class="op">=</span> <span class="cn">TRUE</span><span class="op">)</span></span>
+<span><span class="fu"><a href="https://rdrr.io/r/utils/packageDescription.html" class="external-link">packageDescription</a></span><span class="op">(</span><span class="st">"BrainGnomes"</span>, fields <span class="op">=</span> <span class="st">"Version"</span><span class="op">)</span>  <span class="co"># "1.1"</span></span></code></pre></div>
 </div>
 <div class="section level3">
 <h3 id="use-the-command-line-interface">Use the command-line interface<a class="anchor" aria-label="anchor" href="#use-the-command-line-interface"></a>
@@ -285,7 +285,6 @@
 <p>Workers bind the scheduler ID and record <code>STARTED</code> directly in <code>job_tracking</code> in one SQLite transaction before launching the payload (after verifying runtime checksums outside the database lock). Status updates and the final exit code commit directly to SQLite, so readers can see them without a running controller. For a busy or locked database, each operation waits up to 250 ms for a lock. Between attempts the worker sleeps for a random duration from zero to 0.5 seconds, doubling the upper bound to a maximum of four seconds (clamped to the remaining budget). Each update has a retry budget of 40 seconds and at most 40 attempts. Signal handlers cap database retries at five seconds. Scheduler termination can still interrupt the reporter. Set <code>BG_SQLITE_RETRY_SECONDS</code> to a smaller value to shorten the worker budget.</p>
 <p>If delivery or bootstrap fails, the worker tries to save one emergency JSON file per failed update under <code>&lt;sqlite_db&gt;.fallback/</code>. Tracking failures leave the payload’s exit code intact. Inspection and read-only status queries show committed rows and warn about pending updates. Live preflight reconciles matching work. To reconcile the whole project, run <code>reconcile_project_jobs(scfg, dry_run = FALSE)</code>. Reconciliation removes files after commit and keeps the directory available for concurrent writers. Bootstrap diagnostics are retained beside the job manifest.</p>
 <p>Scheduler repairs check the observed execution and restart before applying changes. A postprocessing sentinel owns the aggregate outcome independently of the controller’s exit code. Conflicting results from the same execution appear as <code>STATUS_CONFLICT</code>. If both delivery paths fail, SQLite may lag until scheduler and output checks establish the outcome.</p>
-<p><strong>Upgrading development builds</strong> — Let workers from earlier builds finish and use their original package version to reconcile outstanding <code>receipts-v1/</code> and TSV files before upgrading. The new reader only imports emergency JSON files and submission acknowledgements. Existing historical event tables may stay in the database. Workers no longer use them.</p>
 </div>
 <div class="section level3">
 <h3 id="check-dicom-identities-and-repeated-t1w-scans">Check DICOM identities and repeated T1w scans<a class="anchor" aria-label="anchor" href="#check-dicom-identities-and-repeated-t1w-scans"></a>
@@ -303,18 +302,50 @@
 <span id="cb17-3"><a href="#cb17-3" tabindex="-1"></a><span class="at">  </span><span class="fu">dicom_preflight</span><span class="kw">:</span><span class="at"> </span><span class="st">"full"</span></span></code></pre></div>
 <p>The <code>submit_subjects</code> controller runs on a compute node after any Flywheel sync. It inspects one directory at a time. Increase the top-level <code>submit_subjects.nhours</code> from its 30-minute default for large cohorts. Dry runs and debug runs skip header inspection. Check the controller log and the owner-only <code>runs/&lt;run_id&gt;/dicom-preflight.json</code> under the configured log directory. Treat the paths in both the standalone result and run report as sensitive.</p>
 <p>Full-mode failures withhold the affected conversion. When downstream work is requested the whole participant is withheld to avoid consuming stale sessions. Other participants proceed. Sample findings and repeat warnings alone do not block submission. Two actual input directories resolving to the same configured subject and session are blocked in either mode.</p>
-<p>Existing BIDS data never automatically replaces a failed raw input. To allow a matching existing session for specific participants, set <code>bids_conversion.preflight_existing_bids: ["01", "02"]</code> with quoted subject IDs. This requires cohort publication and downstream processing. The report records the existing directory and release requires the cohort validator to succeed. Exact retries and duplicate directory identities cannot use this fallback.</p>
+<p>Use <code>inspect_project(scfg, run_id)$withheld</code> or <code>BrainGnomes status /project/my_study --view=withheld</code> to see excluded sessions and their issue codes. The overview counts affected participants in <code>n_withheld</code>. A withheld session has no scheduler job. The current project view follows subsequent conversion attempts, while the original run retains its exclusions. <code><a href="reference/diagnose_project.html">diagnose_project()</a></code> includes the same table.</p>
+<p>After correcting the inputs or heuristic, preview the original run with <code>retry_project_run(scfg, run_id, include_withheld = TRUE)</code> or <code>BrainGnomes retry /project/my_study --run=RUN_ID --include-withheld --dry-run</code>. This adds unresolved exclusions to ordinary failed-job retries. It repeats full screening and restores the affected downstream work. Check the scope before submitting, especially if the run also had unrelated job failures.</p>
+<p>Existing BIDS data never automatically replaces a failed raw input. To allow a matching existing session for specific participants, set <code>bids_conversion.preflight_existing_bids: ["01", "02"]</code> with quoted subject IDs. This requires the default <code>after_all</code> schedule with downstream processing. The report records the existing directory. Validation must pass before processing. Exact retries and duplicate directory identities cannot use this fallback.</p>
 <p>The check runs the trusted project heuristic against an empty output directory. It cannot predict decisions based on existing BIDS files or cached conversions, or detect failures during dcm2niix conversion. Input, identity and anonymization overrides in extra CLI options are unsupported.</p>
 </div>
 <div class="section level3">
-<h3 id="concurrent-bids-conversion-and-validation">Concurrent BIDS conversion and validation<a class="anchor" aria-label="anchor" href="#concurrent-bids-conversion-and-validation"></a>
+<h3 id="when-should-preprocessing-start">When should preprocessing start?<a class="anchor" aria-label="anchor" href="#when-should-preprocessing-start"></a>
 </h3>
-<p>Set <code>bids_conversion.cohort_publication</code> in the project YAML to opt into cohort publication during rollout. With this setting, conversions can run in parallel in private directories. The publisher records the generation, job contract and execution in each publication marker. A staged conversion needs a matching marker before it can be reused as a published input. The legacy route takes an exclusive lock while a conversion writes to the shared BIDS root. Cohort publication requires Python 3.9 or later with the POSIX <code>fcntl</code> module on worker and publisher nodes. Shell readers use <code>flock</code> when available and Python otherwise.</p>
+<p>When a run combines DICOM conversion with MRIQC, fMRIPrep, ICA-AROMA, postprocessing or ROI extraction, setup offers two choices. <strong>Both convert participants in parallel.</strong> You can change the choice under BIDS Conversion in <code><a href="reference/edit_project.html">edit_project()</a></code> and preview the schedule with <code>run_project(..., dry_run = TRUE)</code>.</p>
+<table class="table">
+<colgroup>
+<col width="33%">
+<col width="33%">
+<col width="33%">
+</colgroup>
+<thead><tr>
+<th>Choose</th>
+<th>When preprocessing can start</th>
+<th>Best suited to</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>
+<code>after_all</code> (default)</td>
+<td>After all conversions finish and the combined BIDS dataset passes validation</td>
+<td>New datasets and studies that need a consistent, validated view</td>
+</tr>
+<tr>
+<td><code>per_participant</code></td>
+<td>After that participant’s selected sessions succeed, while others may still be converting</td>
+<td>Existing datasets where you maintain the shared metadata</td>
+</tr>
+</tbody>
+</table>
+<p>For example, to start preprocessing each participant as soon as possible:</p>
 <div class="sourceCode" id="cb18"><pre class="sourceCode yaml"><code class="sourceCode yaml"><span id="cb18-1"><a href="#cb18-1" tabindex="-1"></a><span class="fu">bids_conversion</span><span class="kw">:</span></span>
 <span id="cb18-2"><a href="#cb18-2" tabindex="-1"></a><span class="at">  </span><span class="fu">enable</span><span class="kw">:</span><span class="at"> </span><span class="ch">true</span></span>
-<span id="cb18-3"><a href="#cb18-3" tabindex="-1"></a><span class="at">  </span><span class="fu">cohort_publication</span><span class="kw">:</span><span class="at"> </span><span class="ch">true</span></span></code></pre></div>
-<p>Use the usual <code><a href="reference/run_project.html">run_project()</a></code> entry point. A run combining conversion with downstream work requires an executable <code>compute_environment.bids_validator</code>. The publisher waits for all selected conversions to settle and excludes a participant if any selected session failed. The run directory contains <code>bids-generation.rds</code> with the exact attempts, <code>publication.json</code> with eligible and excluded participants, and the validation report. fMRIPrep uses the validated snapshot and skips its internal whole-dataset scan. Standalone <code><a href="reference/run_bids_validation.html">run_bids_validation()</a></code> continues to validate the configured dataset.</p>
-<p>The hidden sibling directory <code>.&lt;bids-directory-name&gt;.braingnomes/</code> must be shared and on the same filesystem as the canonical BIDS directory. Budget space for private conversions, changed files and directory entries. Reader views and reusable stages share unchanged files through hard links. Keep them through consumption and recovery. Switching back to legacy conversion requires Python 3.9 or later and enough space to copy shared files once before HeuDiConv can edit them in place. A restarted publisher replays an interrupted swap before opening a new generation. Conflicting metadata and symbolic links require review.</p>
+<span id="cb18-3"><a href="#cb18-3" tabindex="-1"></a><span class="at">  </span><span class="fu">preprocessing_start</span><span class="kw">:</span><span class="at"> per_participant</span></span></code></pre></div>
+<p><strong>After all conversions.</strong> BrainGnomes converts in private directories, excludes participants with failed sessions, merges the successful outputs and validates the resulting snapshot once. A validation failure stops all downstream work. Shared metadata conflicts, such as different descriptions of the same task, require review. The run directory contains <code>bids-generation.rds</code> with conversion attempts and <code>publication.json</code> with eligible and excluded participants. A staged conversion needs a matching publication marker before it can be reused as a published input.</p>
+<p>An excluded participant appears in the <code>withheld</code> view with the issue <code>publication_rejected</code> even if their conversion job succeeded. Review <code>publication.json</code> in the run directory, correct the cause and use <code><a href="reference/run_project.html">run_project()</a></code> with the affected selection. A later publication decision supersedes the earlier one in the project view. The <code>include_withheld</code> retry option applies only to DICOM preflight exclusions.</p>
+<p><strong>Per participant.</strong> BrainGnomes writes directly to each participant’s BIDS directory and leaves shared metadata alone. Prepare <code>dataset_description.json</code> with <code>Name</code> and <code>BIDSVersion</code> first. Maintain any <code>participants.tsv</code> and shared task descriptions yourself. Use a heuristic that writes only the requested participant’s files. Sessions for the same participant share a lock. A failed conversion blocks that participant’s dependent jobs and may leave partial output. Other participants can start even though the dataset is changing. BrainGnomes checks the whole dataset once after conversion, including when a conversion fails. Check <code>logs/runs/&lt;run-id&gt;/bids-validation.html</code> before using results. Errors may be discovered after preprocessing starts.</p>
+<p>BrainGnomes sets the conversion and fMRIPrep options for you. Both schedules require an executable <code>compute_environment.bids_validator</code>, even when you decline standalone validation. It must accept the dataset path and <code>--outfile</code> and exit unsuccessfully on validation errors. Use <code><a href="reference/run_bids_validation.html">run_bids_validation()</a></code> for a separate check. The default schedule also needs Python 3.9 or later with POSIX <code>fcntl</code> on submission and worker hosts.</p>
+<p><strong>Upgrading an existing project.</strong> Finish active runs before replacing the package used by their workers. Combined runs now default to <code>after_all</code>. Check your validator and Python setup, then preview the selected workflow before submitting it. Conversion alone keeps its dataset-wide write lock. Runs without conversion do not use this setting.</p>
+<p>The hidden sibling directory <code>.&lt;bids-directory-name&gt;.braingnomes/</code> must be shared and on the same filesystem as the canonical BIDS directory. Budget space for private conversions, changed files and directory entries. Reader views and reusable stages share unchanged files through hard links. Keep them through consumption and recovery. Switching to direct conversion requires Python 3.9 or later and space to copy linked files before editing them. The per-participant schedule copies only the affected participant’s files. A restarted publisher replays an interrupted swap before opening a new generation. Conflicting metadata and symbolic links require review.</p>
 <p>External dataset writers must take an exclusive <code>flock</code> on the sibling directory’s <code>lock</code> file, respect an outstanding <code>publication.json</code> journal and replace files by rename. In-place edits change active views even under the lock. Use a separate root for such writers. For multi-user datasets, provision the coordination directory and lock with group access before submission.</p>
 <p>For a Flywheel run, the initial plan and run record mark subject scope as deferred. After synchronization succeeds, BrainGnomes saves <code>scope-realization.json</code> with the subjects and sessions it found, then creates the downstream job manifests. This permits new Flywheel data to enter the run without treating the earlier plan as an exact job roster.</p>
 <p><code>inspect_project(scfg)</code> reports the current effective project state across runs, using the newest attempt for each subject, stage, and stream. Its <code>overview</code>, <code>active</code>, <code>reconciliation</code>, <code>stages</code>, <code>subjects</code>, <code>subject_stages</code>, <code>runs</code>, <code>attempts</code>, <code>submissions</code>, and <code>jobs</code> elements are ordinary data frames. Supply <code>subject_id</code> to focus every view on one subject, or <code>run_id = "latest"</code>/an explicit ID to restrict inspection to one submission. The default uses stored tracking state and saved preflight evidence without contacting the scheduler; <code>refresh = TRUE</code> adds a read-only scheduler comparison for jobs recorded as queued or running.</p>

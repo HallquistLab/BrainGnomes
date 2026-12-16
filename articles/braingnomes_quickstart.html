@@ -24,7 +24,7 @@
 
     <a class="navbar-brand me-2" href="../index.html">BrainGnomes</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.0-2</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.1</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -72,7 +72,7 @@
                         <h4 data-toc-skip class="author">Michael
 Hallquist</h4>
             
-            <h4 data-toc-skip class="date">14 Dec 2026</h4>
+            <h4 data-toc-skip class="date">15 Dec 2026</h4>
       
       <small class="dont-index">Source: <a href="https://github.com/HallquistLab/BrainGnomes/blob/main/vignettes/braingnomes_quickstart.Rmd" class="external-link"><code>vignettes/braingnomes_quickstart.Rmd</code></a></small>
       <div class="d-none name"><code>braingnomes_quickstart.Rmd</code></div>
@@ -89,16 +89,17 @@ serves as a wrapper around common fMRI processing tools such as
 HeuDiConv (for DICOM-to-BIDS conversion), BIDS Validator, MRIQC (quality
 control), fMRIPrep (preprocessing pipeline), and ICA-AROMA (automatic
 removal of motion artifacts), orchestrating their execution in a
-coherent pipeline. BIDS validation is configured with the project but
-submitted separately through <code><a href="../reference/run_bids_validation.html">run_bids_validation()</a></code>. The
-package also provides additional processing steps for preparing fMRI
-data for analysis, such as spatial smoothing, temporal filtering, and
-confound regression. BrainGnomes uses containerized software
-(Singularity images) to ensure reproducible environments for imaging
-tools and it manages job submission to HPC schedulers (SLURM or TORQUE).
-In this tutorial, we will walk through the full workflow of setting up
-and running an fMRI preprocessing study using BrainGnomes. We will cover
-the three key functions:</p>
+coherent pipeline. By default, preprocessing waits for all conversions
+and one successful BIDS check. Standalone validation is submitted
+separately through <code><a href="../reference/run_bids_validation.html">run_bids_validation()</a></code>. The package also
+provides additional processing steps for preparing fMRI data for
+analysis, such as spatial smoothing, temporal filtering, and confound
+regression. BrainGnomes uses containerized software (Singularity images)
+to ensure reproducible environments for imaging tools and it manages job
+submission to HPC schedulers (SLURM or TORQUE). In this tutorial, we
+will walk through the full workflow of setting up and running an fMRI
+preprocessing study using BrainGnomes. We will cover the three key
+functions:</p>
 <ul>
 <li>setup_project(): Initialize a new study configuration (either from
 scratch or from an existing YAML configuration file)</li>
@@ -217,9 +218,8 @@ account access</td>
 </tr>
 <tr class="odd">
 <td>BIDS validation</td>
-<td>BIDS validator; submitted separately through
-<code><a href="../reference/run_bids_validation.html">run_bids_validation()</a></code>
-</td>
+<td>An executable BIDS validator for mixed runs and standalone
+checks</td>
 </tr>
 <tr class="even">
 <td>MRIQC</td>
@@ -688,16 +688,40 @@ out ROI time series and correlation matrices to the project’s
 details about ROI reduction choices and correlation options, see the <a href="extract_rois.html">Extracting ROIs vignette</a>.</p>
 </div>
 <div class="section level3">
-<h3 id="bids-validation-setup">BIDS validation setup<a class="anchor" aria-label="anchor" href="#bids-validation-setup"></a>
+<h3 id="when-should-preprocessing-start">When should preprocessing start?<a class="anchor" aria-label="anchor" href="#when-should-preprocessing-start"></a>
 </h3>
-<p>BIDS validation is configured with the project, but it is not a
-<code><a href="../reference/run_project.html">run_project()</a></code> stage. Submit it separately through
-<code><a href="../reference/run_bids_validation.html">run_bids_validation()</a></code> whenever validation of the BIDS
-directory is desired, usually after BIDS conversion. Saying yes to the
-prompt
-<code>Enable BIDS validation? (yes/no; Press enter to accept default: yes)</code>
-records the validator settings for that later submission. You will be
-asked for:</p>
+<p>When you select conversion and downstream stages together, setup asks
+when to start preprocessing. Both choices convert participants in
+parallel.</p>
+<ol style="list-style-type: decimal">
+<li>
+<strong>After all conversions finish</strong> (recommended).
+BrainGnomes combines successful conversions and validates the dataset
+before preprocessing starts. This is the default,
+<code>bids_conversion.preprocessing_start: after_all</code>.</li>
+<li>
+<strong>As each participant is ready</strong>
+(<code>per_participant</code>). Preprocessing can start once that
+participant’s selected sessions succeed. Use this for an existing
+dataset with a <code>dataset_description.json</code> where you maintain
+shared metadata such as the participant table. BrainGnomes sets the
+software options automatically. Check the validation report after all
+conversions finish. Preprocessing can start before errors are
+reported.</li>
+</ol>
+<p>Configure <code>compute_environment.bids_validator</code> for either
+choice, even when you decline standalone validation. The default also
+requires Python 3.9 or later with POSIX <code>fcntl</code>. Use
+<code><a href="../reference/edit_project.html">edit_project()</a></code> to change the schedule under BIDS
+Conversion. Runs that select conversion alone use a dataset-wide write
+lock. Existing BIDS inputs can still be processed separately.</p>
+</div>
+<div class="section level3">
+<h3 id="standalone-bids-validation">Standalone BIDS validation<a class="anchor" aria-label="anchor" href="#standalone-bids-validation"></a>
+</h3>
+<p>Use <code><a href="../reference/run_bids_validation.html">run_bids_validation()</a></code> for an independent check.
+Enabling standalone validation lets you configure the following
+settings.</p>
 <ol style="list-style-type: decimal">
 <li>Location of the bids-validator program</li>
 <li>Resource requirements: Defaults for BrainGnomes bids-validator are
@@ -758,9 +782,9 @@ internally; no separate inspection step is required.</p>
 <p>The available submitted stages are <code>"flywheel_sync"</code>,
 <code>"bids_conversion"</code>, <code>"mriqc"</code>,
 <code>"fmriprep"</code>, <code>"aroma"</code>,
-<code>"postprocess"</code>, and <code>"extract_rois"</code>. BIDS
-validation is configured with the project but scheduled independently
-through <code><a href="../reference/run_bids_validation.html">run_bids_validation()</a></code>.</p>
+<code>"postprocess"</code>, and <code>"extract_rois"</code>. The
+validation job in a mixed run is automatic. For an independent check,
+use <code><a href="../reference/run_bids_validation.html">run_bids_validation()</a></code>.</p>
 <p>Every live run automatically checks pending tracking metadata for the
 resolved request before directory preparation, container fingerprinting,
 or job submission. It reports automatic repairs when scheduler

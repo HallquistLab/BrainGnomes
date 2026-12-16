@@ -8,8 +8,9 @@ serves as a wrapper around common fMRI processing tools such as
 HeuDiConv (for DICOM-to-BIDS conversion), BIDS Validator, MRIQC (quality
 control), fMRIPrep (preprocessing pipeline), and ICA-AROMA (automatic
 removal of motion artifacts), orchestrating their execution in a
-coherent pipeline. BIDS validation is configured with the project but
-submitted separately through
+coherent pipeline. By default, preprocessing waits for all conversions
+and one successful BIDS check. Standalone validation is submitted
+separately through
 [`run_bids_validation()`](https://hallquistlab.github.io/BrainGnomes/reference/run_bids_validation.md).
 The package also provides additional processing steps for preparing fMRI
 data for analysis, such as spatial smoothing, temporal filtering, and
@@ -125,7 +126,7 @@ plan to enable:
 | Any scheduled stage | SLURM or TORQUE/PBS, Bash, and accessible project, scratch, and log storage |
 | Flywheel synchronization | Flywheel CLI (`flyw` or legacy `fw`) and account access |
 | DICOM-to-BIDS conversion | HeuDiConv container, DICOM inputs, and a study heuristic |
-| BIDS validation | BIDS validator; submitted separately through [`run_bids_validation()`](https://hallquistlab.github.io/BrainGnomes/reference/run_bids_validation.md) |
+| BIDS validation | An executable BIDS validator for mixed runs and standalone checks |
 | MRIQC | MRIQC container |
 | fMRIPrep | fMRIPrep container, BIDS inputs, TemplateFlow cache, and FreeSurfer license |
 | ICA-AROMA | fMRIPost-AROMA container |
@@ -536,17 +537,38 @@ BIDS-style filenames. For more details about ROI reduction choices and
 correlation options, see the [Extracting ROIs
 vignette](https://hallquistlab.github.io/BrainGnomes/articles/extract_rois.md).
 
-### BIDS validation setup
+### When should preprocessing start?
 
-BIDS validation is configured with the project, but it is not a
-[`run_project()`](https://hallquistlab.github.io/BrainGnomes/reference/run_project.md)
-stage. Submit it separately through
+When you select conversion and downstream stages together, setup asks
+when to start preprocessing. Both choices convert participants in
+parallel.
+
+1.  **After all conversions finish** (recommended). BrainGnomes combines
+    successful conversions and validates the dataset before
+    preprocessing starts. This is the default,
+    `bids_conversion.preprocessing_start: after_all`.
+2.  **As each participant is ready** (`per_participant`). Preprocessing
+    can start once that participant’s selected sessions succeed. Use
+    this for an existing dataset with a `dataset_description.json` where
+    you maintain shared metadata such as the participant table.
+    BrainGnomes sets the software options automatically. Check the
+    validation report after all conversions finish. Preprocessing can
+    start before errors are reported.
+
+Configure `compute_environment.bids_validator` for either choice, even
+when you decline standalone validation. The default also requires Python
+3.9 or later with POSIX `fcntl`. Use
+[`edit_project()`](https://hallquistlab.github.io/BrainGnomes/reference/edit_project.md)
+to change the schedule under BIDS Conversion. Runs that select
+conversion alone use a dataset-wide write lock. Existing BIDS inputs can
+still be processed separately.
+
+### Standalone BIDS validation
+
+Use
 [`run_bids_validation()`](https://hallquistlab.github.io/BrainGnomes/reference/run_bids_validation.md)
-whenever validation of the BIDS directory is desired, usually after BIDS
-conversion. Saying yes to the prompt
-`Enable BIDS validation? (yes/no; Press enter to accept default: yes)`
-records the validator settings for that later submission. You will be
-asked for:
+for an independent check. Enabling standalone validation lets you
+configure the following settings.
 
 1.  Location of the bids-validator program
 2.  Resource requirements: Defaults for BrainGnomes bids-validator are
@@ -614,8 +636,8 @@ run <- run_project(
 
 The available submitted stages are `"flywheel_sync"`,
 `"bids_conversion"`, `"mriqc"`, `"fmriprep"`, `"aroma"`,
-`"postprocess"`, and `"extract_rois"`. BIDS validation is configured
-with the project but scheduled independently through
+`"postprocess"`, and `"extract_rois"`. The validation job in a mixed run
+is automatic. For an independent check, use
 [`run_bids_validation()`](https://hallquistlab.github.io/BrainGnomes/reference/run_bids_validation.md).
 
 Every live run automatically checks pending tracking metadata for the
